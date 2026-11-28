@@ -272,8 +272,8 @@ def configure_httpfs_and_s3(
     extension repository on every call.
 
     Idempotent, and now cheap about it: a connection that already carries this
-    exact configuration returns immediately.  ``DuckDBEngine`` has a
-    thread-local gate for the same purpose, but the per-alias call sites in the
+    exact configuration returns immediately.  ``DuckDBEngine`` has a gate
+    of its own for the same purpose, one per database, but the per-alias call sites in the
     view chain sit outside it and re-ran the whole setup — ~16 ms each — for
     every table a query names.  Holding the record here covers those, the
     presign retry, and the write-side pooled probe alike.  The fingerprint is

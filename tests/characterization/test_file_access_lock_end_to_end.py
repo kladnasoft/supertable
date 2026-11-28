@@ -142,9 +142,62 @@ def test_the_file_is_there_to_be_read(lake, secret):
         "SELECT content FROM read_text(?)", [secret]).fetchone()[0].strip() == SENTINEL
 
 
-def test_each_threads_connection_is_locked(lake, secret):
-    """The engine keeps one connection per thread; each is locked by its own
-    first query."""
+def _on_another_thread(lake, secret, main_con):
+    """A read on a thread of its own, and what its connection then does with
+    a file outside the lake."""
+    seen = {}
+
+    def other():
+        seen["rows"] = lake.read("SELECT id FROM emp ORDER BY id")
+        con, seen["file_access"] = _connection()
+        seen["same"] = con is main_con
+        try:
+            con.execute(f"SELECT content FROM read_text('{secret}')").fetchall()
+            seen["outside"] = "read"
+        except duckdb.PermissionException:
+            seen["outside"] = "refused"
+
+    thread = threading.Thread(target=other)
+    thread.start()
+    thread.join()
+    return seen
+
+
+def test_every_database_of_the_pool_is_locked(lake, secret):
+    """The engine keeps its databases in a pool; each one's connection is
+    locked by the first query that runs on it, whichever thread that is."""
+    lake.read("SELECT id FROM emp")
+    main_con, _ = _connection()
+    rows = [{"id": 1}, {"id": 2}, {"id": 3}]
+
+    # nothing is open: another thread's read is handed the same database,
+    # which the first query locked
+    assert _on_another_thread(lake, secret, main_con) == {
+        "rows": rows, "file_access": engine_common.FILE_ACCESS_LOCAL,
+        "same": True, "outside": "refused"}
+
+    # a stream of this thread is open on it: another thread's read is handed
+    # a database of its own, locked by that read
+    handle = DataReader(super_name=lake.sup, organization=ORG, query="SELECT id FROM emp").stream(
+        role_name=READER, engine=Engine.DUCKDB)
+    try:
+        assert _on_another_thread(lake, secret, main_con) == {
+            "rows": rows, "file_access": engine_common.FILE_ACCESS_LOCAL,
+            "same": False, "outside": "refused"}
+    finally:
+        handle.close()
+    assert [(entry["reads"], entry["file_access"]) for entry in engine_duckdb.pool_snapshot()] == [
+        (0, engine_common.FILE_ACCESS_LOCAL), (0, engine_common.FILE_ACCESS_LOCAL)]
+
+
+def test_with_a_database_for_each_thread_each_threads_connection_is_locked(lake, secret, monkeypatch):
+    """``SUPERTABLE_DUCKDB_POOL_ENABLED=false``: one connection per thread;
+    each is locked by its own first query."""
+    import dataclasses
+
+    monkeypatch.setattr(engine_duckdb, "settings", dataclasses.replace(
+        engine_duckdb.settings, SUPERTABLE_DUCKDB_POOL_ENABLED=False))
+    engine_duckdb.reset_shared_duckdb_state()
     lake.read("SELECT id FROM emp")
     main_con, _ = _connection()
     seen = {}

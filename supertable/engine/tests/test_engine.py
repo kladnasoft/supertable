@@ -1542,9 +1542,9 @@ class TestDuckDBEngine:
         assert dt._tombstone_cache.ttl_seconds == _settings.SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC
 
     def test_reset_clears_tombstone_cache(self):
-        # The connection and the DV cache live in per-THREAD shared state, not
-        # on the instance: data_reader builds a fresh Executor (and engine) per
-        # query, so instance-held state was rebuilt every time.
+        # The connection and the DV cache live in a database of the read
+        # pool, not on the instance: data_reader builds a fresh Executor (and
+        # engine) per query, so instance-held state was rebuilt every time.
         from supertable.engine.duckdb import _shared_state, reset_shared_duckdb_state
 
         reset_shared_duckdb_state()

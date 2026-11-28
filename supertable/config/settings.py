@@ -259,6 +259,30 @@ class Settings:
     # Idle TTL (seconds): a kept view is dropped once no query has read through
     # it for this long.  <= 0 keeps a view only while a query reads through it.
     SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC: int = 300  # SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC
+    # The DuckDB databases reads run on are a pool (engine/duckdb.py): a read is
+    # handed the database its thread already reads on (its overlapping reads
+    # share one), else the first database no read is open on, and a new one is
+    # made only when every database has a read open on it.  A process then
+    # holds as many databases as it has had reads open at once, not one for
+    # every thread that ever read.  Each database has the memory limit, the
+    # engine threads, the deletion-vector tables and the kept views to itself.
+    # False: a database per reader thread, for as long as the thread lives, as
+    # in releases before the pool.
+    SUPERTABLE_DUCKDB_POOL_ENABLED: bool = True     # SUPERTABLE_DUCKDB_POOL_ENABLED
+    # The most databases the pool makes.  At the bound, a read that finds every
+    # database in use shares the one with the fewest reads open on it: the
+    # reads on one database share its memory limit and its engine threads, so
+    # the process's reads together stay under this many times the limit (a
+    # connection that had to be replaced while reads were open on it is one
+    # more until they close).  1 is one database for the whole process.
+    # <= 0: no bound, and no read ever shares a database with another
+    # thread's.
+    SUPERTABLE_DUCKDB_POOL_MAX: int = 0             # SUPERTABLE_DUCKDB_POOL_MAX
+    # Idle time (seconds) after which a database no read is open on is closed,
+    # with its deletion-vector tables and kept views, when the next read
+    # starts or ends.  The first database of the pool is never closed for
+    # being idle.  <= 0: closed as soon as its last read closes.
+    SUPERTABLE_DUCKDB_POOL_TTL_SEC: int = 300       # SUPERTABLE_DUCKDB_POOL_TTL_SEC
     SUPERTABLE_DEBUG_TIMINGS: bool = False          # SUPERTABLE_DEBUG_TIMINGS
 
     # ── Engine Routing / Executor ────────────────────────────────────
@@ -617,6 +641,9 @@ def _build_settings() -> Settings:
         SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS=_env_int(
             "SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS", 4 * 1024 * 1024),
         SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC", 300),
+        SUPERTABLE_DUCKDB_POOL_ENABLED=_env_bool("SUPERTABLE_DUCKDB_POOL_ENABLED", True),
+        SUPERTABLE_DUCKDB_POOL_MAX=_env_int("SUPERTABLE_DUCKDB_POOL_MAX", 0),
+        SUPERTABLE_DUCKDB_POOL_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_POOL_TTL_SEC", 300),
         SUPERTABLE_DEBUG_TIMINGS=_env_bool("SUPERTABLE_DEBUG_TIMINGS", False),
 
         # ── Engine Routing ───────────────────────────────────────────

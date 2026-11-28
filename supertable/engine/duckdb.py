@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import collections
+import contextlib
+import os
 import threading
+import time
 import uuid as _uuid
-from typing import Optional, List
+import weakref
+from typing import Dict, Optional, List
 
 import duckdb
 
@@ -41,7 +46,7 @@ from supertable.engine.engine_common import (
 )
 
 
-# Shared per-thread engine state.
+# Shared engine state: a pool of DuckDB databases.
 #
 # `data_reader` builds a fresh Executor — and therefore a fresh DuckDBEngine —
 # for every query, which is fine in itself: the engine object is cheap. What is
@@ -51,53 +56,641 @@ from supertable.engine.engine_common import (
 # at a measured 51.6ms/query — 18% of read wall — and the deletion-vector
 # table cache was thrown away with it.
 #
-# So the state lives here instead, keyed per thread. Thread-local rather than
-# process-global because a DuckDB connection is not safe to share across
-# threads; this mirrors the write path's pooled probe connection. The stats
-# artifact cache already works this way (a module-level cache in processing),
-# which is why it never had this problem.
-_SHARED = threading.local()
+# So the state lives here instead.  It used to be keyed per thread
+# (``threading.local``): every thread that ever read had a DuckDB database of
+# its own for as long as the thread lived, with its own engine threads, its
+# own buffer pool, its own copy of every deletion-vector table and its own
+# kept views.  A server with 64 worker threads held 64 databases whatever its
+# load, and a thread's first read met a database that had never seen its
+# table.
+#
+# The databases are now a pool, and a read is handed one for as long as its
+# stream is open (``_DatabasePool``):
+#
+#   1. the database this thread already has a read open on, when no other
+#      thread reads on it: a thread's overlapping reads share one database,
+#      as they always did;
+#   2. else the first database no read is open on;
+#   3. else a new one, while the pool is under SUPERTABLE_DUCKDB_POOL_MAX
+#      (0, the default: no bound);
+#   4. else, at the bound, the database with the fewest reads open on it.
+#
+# A process therefore holds as many databases as it has had reads open at
+# once, not as many as it has threads.  A database nothing has read on for
+# SUPERTABLE_DUCKDB_POOL_TTL_SEC is closed when the next read starts or ends
+# (never the first one, and not by a timer: a process that stops reading
+# keeps what it has).  With no bound, no read shares a database with another
+# thread's read, so each has the memory limit and the engine threads to
+# itself, as when the database was the thread's.  A bound trades that for a
+# ceiling: the reads on one database share its limit and its threads, and
+# their set-up (creating a view opens every file of a table) takes turns.
+#
+# A DuckDB connection is not to be used by two threads at once, and a pooled
+# database's connection is used by whichever thread reads on it, or closes a
+# stream that was opened on it.  Each database therefore has a lock
+# (``_Database.lock``) that is held for everything done on the connection
+# itself: creating it, configuring it, building a query's views, dropping
+# them.  The query runs on a cursor of the connection, which is a DuckDB
+# connection of its own, outside the lock.
+#
+# A connection that other reads may still be using is never closed under
+# them: it is let go (``_Database.discard(close=False)``), and DuckDB closes
+# it when the last stream that reads through it has closed.
+#
+# SUPERTABLE_DUCKDB_POOL_ENABLED=false keeps a database per thread, as before.
 
 
-def _shared_state():
-    """Per-thread holder for the connection and the deletion-vector cache."""
-    st = getattr(_SHARED, "state", None)
-    if st is None:
+def _setting_int(name: str, default: int) -> int:
+    try:
+        return int(getattr(settings, name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+class _Leftovers:
+    """What a read made on its database's connection and has to undo: its own
+    views and tables to drop, and the kept views and deletion-vector tables it
+    holds to hand back.
+
+    The stream undoes it when it closes, if the connection is free at that
+    moment.  The next read on the database undoes it otherwise: for a stream
+    that closed while the connection was in use (a close never waits for
+    it), and for a stream of a pooled database that was collected without
+    having been closed (the database used to go with its thread, and what
+    was left on it with it; a pooled database stays).  Either way once, and
+    under the database's lock.  ``broken`` gives the kept views up instead
+    of handing them back: the query failed.
+    """
+
+    __slots__ = ("con", "views", "tables", "kept_views", "keeper", "dv_keys",
+                 "cache", "broken", "done")
+
+    def __init__(self, con, views, tables, kept_views, keeper, dv_keys, cache):
+        self.con = con
+        self.views = views
+        self.tables = tables
+        self.kept_views = kept_views
+        self.keeper = keeper
+        self.dv_keys = dv_keys
+        self.cache = cache
+        self.broken = False
+        self.done = False
+
+    def clear(self) -> None:
+        if self.done:
+            return
+        self.done = True
+        try:
+            self._undo()
+        finally:
+            # Whoever keeps this (a closed stream somebody holds on to) must
+            # not keep the connection with it.
+            self.con = None
+
+    def _undo(self) -> None:
+        broken = self.broken
+        # Views last: the reader was reading through them.
+        for view in reversed(self.views):
+            try:
+                self.con.execute(f"DROP VIEW IF EXISTS {view};")
+            except Exception:
+                pass
+        # Then the tables those views stood on.  DROP VIEW does not drop a
+        # table; left behind, each one kept its rows in the connection for
+        # as long as the process ran.
+        for table in reversed(self.tables):
+            try:
+                self.con.execute(f"DROP TABLE IF EXISTS {table};")
+            except Exception:
+                pass
+        # The kept views are handed back, a role's view before the one it is
+        # made over; the connection keeps them or drops them (KeptViews).
+        for view in reversed(self.kept_views):
+            try:
+                self.keeper.release(self.con, view, broken=broken)
+            except Exception:
+                pass
+        for key in self.dv_keys:
+            try:
+                self.cache.release(self.con, key)
+            except Exception:
+                pass
+
+
+class _ConnectionLock:
+    """The lock of a database's connection.
+
+    Re-entrant, for the code that sets a read up: it calls helpers that take
+    the lock themselves.  And it can be asked for without waiting and without
+    re-entering (``acquire_if_free``), which is how a stream's close and the
+    pool's idle sweep ask.  Both can run where the collector runs: on a
+    thread that holds any lock at all, with another thread holding this one
+    and about to need that one; or inside this very thread's own set-up, in
+    the middle of a registry call, where going on with a teardown would wait
+    for a lock the thread itself holds.  So neither waits, and neither goes
+    in on top of what the thread is already doing here.
+    """
+
+    __slots__ = ("_lock", "_depth")
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        # How often the thread that has the lock has taken it.  Read and
+        # written by that thread only.
+        self._depth = 0
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._depth += 1
+        return self
+
+    def __exit__(self, *_):
+        self._depth -= 1
+        self._lock.release()
+        return False
+
+    def acquire_if_free(self) -> bool:
+        """Take the lock if nobody has it, this thread included."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        if self._depth:
+            self._lock.release()
+            return False
+        self._depth = 1
+        return True
+
+    def release(self) -> None:
+        self._depth -= 1
+        self._lock.release()
+
+    def held_here(self) -> bool:
+        """True when the calling thread has the lock."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return self._depth > 0
+        finally:
+            self._lock.release()
+
+
+class _Database:
+    """One DuckDB database reads run on, and what lives in it.
+
+    ``state`` is what used to be a thread's: the connection, whether httpfs
+    is configured on it, what ``lock_file_access`` did to it, and the two
+    registries of what the connection keeps between queries (deletion-vector
+    tables, views).  ``lock`` is held for every statement sent on the
+    connection itself.  ``leftovers`` is what streams left on the connection
+    without undoing it (``_Leftovers``), for the next read to undo.  ``holders``
+    counts the open reads by the thread that opened them; it and
+    ``last_used`` are the pool's, read and written under the pool's lock.
+    """
+
+    __slots__ = ("state", "lock", "holders", "last_used", "leftovers")
+
+    def __init__(self, now: float = 0.0):
         # "file_access" is what lock_file_access did to "con": None until the
         # connection's first query has locked it.
         # "kept_views" are the views "con" keeps from one query to the next
         # (KeptViews); like the deletion-vector tables, they live on the
         # connection and are forgotten with it.
-        st = {"con": None, "httpfs": False, "file_access": None,
-              "tombstone_cache": None, "kept_views": None}
-        _SHARED.state = st
-    return st
+        self.state = {"con": None, "httpfs": False, "file_access": None,
+                      "tombstone_cache": None, "kept_views": None}
+        self.lock = _ConnectionLock()
+        self.holders: Dict[object, int] = {}
+        self.last_used = now
+        self.leftovers: "collections.deque[_Leftovers]" = collections.deque()
+
+    def registries(self):
+        """The database's deletion-vector cache and kept views, made on first
+        use from the settings of that moment."""
+        st = self.state
+        with self.lock:
+            if st["tombstone_cache"] is None:
+                # Per-table eviction (idle TTL + per-table version cap),
+                # bounded by config.  Tables live on the persistent connection
+                # and are forgotten when it resets.
+                st["tombstone_cache"] = TombstoneCache(
+                    settings.SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE,
+                    settings.SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC,
+                )
+            if st.get("kept_views") is None:
+                # Views kept between queries, on the same connection as those
+                # tables.
+                st["kept_views"] = KeptViews(
+                    settings.SUPERTABLE_DUCKDB_VIEW_CACHE_MAX,
+                    settings.SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC,
+                    settings.SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS,
+                )
+            return st["tombstone_cache"], st["kept_views"]
+
+    def clear_leftovers(self) -> None:
+        """Undo what streams left on the connection without undoing it.
+        Called with the lock held."""
+        while True:
+            try:
+                left = self.leftovers.popleft()
+            except IndexError:
+                return
+            if left is not None:
+                left.clear()
+
+    def discard(self, close: bool = True) -> None:
+        """Forget the connection and what lived on it.
+
+        *close* closes the connection, which closes every cursor made from
+        it: for a database nothing reads on.  Without it the connection is
+        let go: a read still open on it keeps its cursor and tears down on
+        the connection it was set up on, new registries are made for the
+        connection that comes after (an old stream hands its tables and views
+        back to the old ones), and DuckDB closes the old connection, and the
+        database with it, when the last such stream has closed.
+        """
+        st = self.state
+        con = st.get("con")
+        st["con"] = None
+        st["httpfs"] = False
+        st["file_access"] = None
+        st["tombstone_cache"] = None
+        st["kept_views"] = None
+        self.leftovers.clear()
+        if close and con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+
+class _Hold:
+    """One read's place in a database's count of open reads."""
+
+    __slots__ = ("database", "holder", "given_back", "leftovers")
+
+    def __init__(self, database: _Database, holder: object):
+        self.database = database
+        self.holder = holder
+        self.given_back = False
+        #: What the read's stream has made on the connection and not yet
+        #: undone (``_Leftovers``); None before there is a stream and after
+        #: it has closed.
+        self.leftovers: Optional[_Leftovers] = None
+
+
+class _Lease:
+    """A read's hold on a database, given back once.
+
+    The stream gives it back when it closes, and ``DuckDBEngine.stream`` when
+    it fails before there is a stream (``release``).  A lease that is simply
+    lost gives it back when it is collected: its stream was dropped without
+    being closed, or an interrupt arrived before there was a stream.  What
+    that stream left on the connection is then undone by the next read on
+    the database.
+    """
+
+    __slots__ = ("database", "_hold", "_pool", "_lost", "__weakref__")
+
+    def __init__(self, database: _Database, hold: Optional[_Hold] = None, pool=None):
+        self.database = database
+        self._hold = hold
+        self._pool = pool
+        self._lost = None
+        if pool is not None:
+            # Runs where the collector runs, which can be inside one of the
+            # pool's own methods on the same thread with the pool's lock
+            # held: it appends to a queue and takes no lock.
+            self._lost = weakref.finalize(self, pool.returned.append, hold)
+            self._lost.atexit = False
+
+    def leaves(self, leftovers: Optional[_Leftovers]) -> None:
+        if self._hold is not None:
+            self._hold.leftovers = leftovers
+
+    def release(self) -> None:
+        if self._pool is not None:
+            self._lost.detach()
+            self._pool.give_back(self._hold)
+
+
+def _thread_token() -> object:
+    """What stands for the calling thread in a database's count of reads.
+
+    Not the thread's identifier: that is handed to a new thread once its
+    owner has ended, and a stream can outlive the thread that opened it, so
+    a new thread would pass for the one whose read is still open.
+    """
+    token = getattr(_THREAD, "token", None)
+    if token is None:
+        token = _THREAD.token = object()
+    return token
+
+
+class _DatabasePool:
+    """The databases of a process's reads; the module comment has the rules."""
+
+    def __init__(self, time_fn=time.monotonic, ident_fn=_thread_token):
+        self._lock = threading.Lock()
+        self._databases: List[_Database] = []
+        self._time = time_fn
+        self._ident = ident_fn
+        #: Holds to give back.  Appended without the lock (``give_back``, and
+        #: the finalizer of a lost lease), counted off under it.
+        self.returned: "collections.deque[_Hold]" = collections.deque()
+        #: True in a forked child for the pool it inherited: nothing is
+        #: counted off it or closed in it there.
+        self.inert = False
+
+    def _drain_locked(self) -> None:
+        while True:
+            try:
+                hold = self.returned.popleft()
+            except IndexError:
+                return
+            if hold.given_back:
+                continue
+            hold.given_back = True
+            database = hold.database
+            left = database.holders.get(hold.holder, 0) - 1
+            if left > 0:
+                database.holders[hold.holder] = left
+            else:
+                database.holders.pop(hold.holder, None)
+            database.last_used = self._time()
+            # Read once: a stream that closes this moment on another thread
+            # (its lease was collected just before its iterator was) takes
+            # its leftovers back.
+            left, hold.leftovers = hold.leftovers, None
+            if left is not None:
+                # Its stream never closed: the next read on the database
+                # undoes what it made there.
+                database.leftovers.append(left)
+
+    def _pick_locked(self, me: object) -> _Database:
+        mine = free = None
+        for db in self._databases:
+            if not db.holders:
+                if free is None:
+                    free = db
+            elif mine is None and len(db.holders) == 1 and me in db.holders:
+                mine = db
+        if mine is not None:
+            return mine
+        if free is not None:
+            return free
+        cap = _setting_int("SUPERTABLE_DUCKDB_POOL_MAX", 0)
+        if cap <= 0 or len(self._databases) < cap:
+            db = _Database(self._time())
+            self._databases.append(db)
+            return db
+        # Every database has a read open on it and no more may be made: the
+        # one with the fewest (the first of them).
+        return min(self._databases, key=lambda d: sum(d.holders.values()))
+
+    def _idle_locked(self) -> List[_Database]:
+        """Take out of the pool every database but the first that no read is
+        open on and that has been idle for the pool's idle time.  They are
+        returned with their locks held, for ``_close``."""
+        if len(self._databases) < 2:
+            return []
+        ttl = _setting_int("SUPERTABLE_DUCKDB_POOL_TTL_SEC", 300)
+        now = self._time()
+        keep, idle = [self._databases[0]], []
+        for db in self._databases[1:]:
+            if db.holders or (ttl > 0 and now - db.last_used < ttl):
+                keep.append(db)
+                continue
+            # No read is counted on it, but its connection may be in use all
+            # the same: by an engine helper called outside a read (on this
+            # thread too, when this runs where the collector runs), or by a
+            # stream whose lease was collected a moment before its iterator
+            # closed it.  It is not waited for and stays for the next time.
+            if not db.lock.acquire_if_free():
+                keep.append(db)
+                continue
+            idle.append(db)
+        self._databases = keep
+        return idle
+
+    @staticmethod
+    def _close(idle: List[_Database]) -> None:
+        """Close what ``_idle_locked`` took out.  Outside the pool's lock:
+        closing a database takes as long as freeing what it holds, and nobody
+        asking for a database should wait for that."""
+        for db in idle:
+            try:
+                db.discard()
+                logger.debug("[duckdb.pool] idle database closed")
+            finally:
+                db.lock.release()
+
+    def peek(self) -> _Database:
+        """The database a read on this thread would be handed now, without a
+        hold on it (an empty one is added to the pool when none is free): for
+        the engine's helpers when no read is under way."""
+        with self._lock:
+            self._drain_locked()
+            db = self._pick_locked(self._ident())
+        db.registries()
+        return db
+
+    def checkout(self) -> _Lease:
+        me = self._ident()
+        with self._lock:
+            self._drain_locked()
+            db = self._pick_locked(me)
+            db.holders[me] = db.holders.get(me, 0) + 1
+            db.last_used = self._time()
+            hold = _Hold(db, me)
+            idle = self._idle_locked()
+        # The lease exists before anything else is done: from here on a read
+        # that is interrupted gives its hold back when the lease is collected.
+        lease = _Lease(db, hold, self)
+        self._close(idle)
+        return lease
+
+    def give_back(self, hold: _Hold) -> None:
+        """Count *hold*'s read off its database.
+
+        The pool's lock is not waited for.  A stream can be closed where the
+        collector runs (an iterator over its batches that is dropped), which
+        can be inside one of the pool's own methods on the same thread, with
+        the lock held.  When the lock is taken, the hold is counted off the
+        next time the pool is asked for anything.
+        """
+        if self.inert:
+            return
+        self.returned.append(hold)
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            self._drain_locked()
+            idle = self._idle_locked()
+        finally:
+            self._lock.release()
+        self._close(idle)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._drain_locked()
+            databases, self._databases = self._databases, []
+            in_use = [bool(db.holders) for db in databases]
+        for db, read_on in zip(databases, in_use):
+            with db.lock:
+                # One that reads are open on is not closed under them.
+                db.discard(close=not read_on)
+
+    def snapshot(self) -> List[Dict]:
+        """Diagnostics: one entry per database, in the pool's order."""
+        with self._lock:
+            self._drain_locked()
+            now = self._time()
+            out, registries = [], []
+            for db in self._databases:
+                registries.append((db.state["tombstone_cache"], db.state["kept_views"]))
+                out.append({
+                    "connected": db.state["con"] is not None,
+                    "reads": sum(db.holders.values()),
+                    "threads": len(db.holders),
+                    "idle_seconds": 0.0 if db.holders else max(0.0, now - db.last_used),
+                    "file_access": db.state["file_access"],
+                })
+        # The registries are asked outside the pool's lock: each has a lock of
+        # its own, held for as long as a deletion vector takes to read, and
+        # nobody waiting for a database should wait for that.
+        for entry, (tombstones, kept) in zip(out, registries):
+            entry["vector_tables"] = len(tombstones.snapshot()) if tombstones is not None else 0
+            entry["kept_views"] = len(kept.snapshot()) if kept is not None else 0
+        return out
+
+
+# With SUPERTABLE_DUCKDB_POOL_ENABLED=false: each thread's own database.  And
+# always: the thread's token (``_thread_token``).
+_THREAD = threading.local()
+
+# The database ``DuckDBEngine.stream`` is setting a read up on, on this thread.
+_ACTIVE = threading.local()
+
+_POOL = _DatabasePool()
+
+# The pools of the processes this one was forked from, kept so that nothing
+# of them is closed or collected here (``_start_a_pool_of_its_own``).
+_INHERITED: List[_DatabasePool] = []
+
+
+def _start_a_pool_of_its_own() -> None:
+    """After a fork, in the child: start with an empty pool.
+
+    The parent's pooled databases are not the child's to use.  Their engine
+    threads did not come along, a lock that another thread held at the moment
+    of the fork stays held for ever, and the reads counted on them are the
+    parent's.  The parent's pool is kept as it is and made inert, so that
+    nothing in it is counted off, closed or collected in the child.  (With
+    the pool off, the forking thread goes on with its own database in the
+    child, as it always did.)
+    """
+    global _POOL
+    _POOL.inert = True
+    _INHERITED.append(_POOL)
+    _POOL = _DatabasePool()
+    _ACTIVE.database = None
+
+
+if hasattr(os, "register_at_fork"):  # pragma: no branch - always true on POSIX
+    os.register_at_fork(after_in_child=_start_a_pool_of_its_own)
+
+
+def _pool_enabled() -> bool:
+    return bool(getattr(settings, "SUPERTABLE_DUCKDB_POOL_ENABLED", True))
+
+
+def _thread_database() -> _Database:
+    db = getattr(_THREAD, "database", None)
+    if db is None:
+        db = _Database()
+        _THREAD.database = db
+    db.registries()
+    return db
+
+
+def _checkout() -> _Lease:
+    """Hand this thread's next read its database."""
+    if not _pool_enabled():
+        return _Lease(_thread_database())
+    return _POOL.checkout()
+
+
+def _current_database() -> _Database:
+    """The database of the read being set up on this thread; with none under
+    way, the one a read would be handed now (asked anew by every call: the
+    engine's helpers are called outside a read by tests only)."""
+    db = getattr(_ACTIVE, "database", None)
+    if db is not None:
+        return db
+    if not _pool_enabled():
+        return _thread_database()
+    return _POOL.peek()
+
+
+def _shared_state():
+    """What lives in the database a read on this thread is handed: the
+    connection, its configuration flags and its two registries."""
+    return _current_database().state
+
+
+def pool_snapshot() -> List[Dict]:
+    """Diagnostics: the pool's databases and what each holds."""
+    return _POOL.snapshot()
 
 
 def reset_shared_duckdb_state() -> None:
-    """Drop this thread's connection and caches (tests / eviction hook)."""
-    st = _shared_state()
-    con = st.get("con")
-    st["con"] = None
-    st["httpfs"] = False
-    st["file_access"] = None
-    st["tombstone_cache"] = None
-    st["kept_views"] = None
-    if con is not None:
-        try:
-            con.close()
-        except Exception:
-            pass
+    """Forget the read databases and what lived in them (tests / eviction
+    hook): every database of the pool, and this thread's own when the pool
+    is off.  A pooled database no read is open on is closed at once.  One
+    that reads are open on is let go instead: those reads finish on it, and
+    DuckDB closes it when the last of their streams has closed.  The
+    thread's own database (pool off) is closed whatever is open on it, as it
+    always was: only that thread reads on it."""
+    _POOL.reset()
+    db = getattr(_THREAD, "database", None)
+    if db is not None:
+        _THREAD.database = None
+        with db.lock:
+            db.discard()
+
+
+def _invalidated(error: BaseException) -> bool:
+    """True for the error DuckDB raises once a database is of no more use: a
+    fatal error invalidates it, and every statement after that fails with
+    the same kind of error.  Known by its type alone: the words of DuckDB's
+    message can be in any query's text, and so in any query's error."""
+    return type(error).__name__ == "FatalException"
+
+
+def _let_go_if_invalidated(database: Optional[_Database], con, error: BaseException) -> None:
+    """Have the next read on *database* make a new connection when *error*
+    says DuckDB has given up on the one a read just failed on.  A pooled
+    database serves every thread, so one that stays broken fails every read
+    of the process that is not open at the same time as another."""
+    if database is None or not _invalidated(error):
+        return
+    with database.lock:
+        if con is not None and database.state["con"] is con:
+            database.discard(close=False)
+            logger.warning(
+                f"[duckdb] DuckDB invalidated a read database ({error}); "
+                f"the next read on it makes a new connection")
 
 
 class DuckDBEngine:
     """
-    Per-query DuckDB executor backed by a single persistent connection.
+    Per-query DuckDB executor backed by a pooled, persistent connection.
 
-    The connection is created once (lazily) and reused across all queries so
+    A connection is created once (lazily) and reused across queries so
     that DuckDB's HTTP metadata cache, external file cache, and httpfs
     configuration survive between requests.  This eliminates the per-query
     overhead of re-fetching parquet footer metadata from remote storage.
+    Each read is handed a database of the pool for as long as its stream is
+    open (the module comment has the rules); "the connection" below is that
+    database's.
 
     Query isolation is preserved: VIEWs are created with unique names, and a
     view that is a query's own is dropped when its handle closes.  A view
@@ -114,32 +707,42 @@ class DuckDBEngine:
       3. ParquetMetadataCache        -- module-level Python dict, version-aware
 
     Thread safety:
-      A lock guards connection creation and httpfs initialisation only.
-      DuckDB allows concurrent reads on the same connection so query execution
-      runs outside the lock.
+      The database's lock is held for everything sent on its connection:
+      creating and configuring it, building a query's views, dropping them.
+      The query itself runs on a cursor of the connection, outside the lock,
+      so reads on one database run side by side.
     """
 
     def __init__(self, storage: Optional[object] = None):
         self.storage = storage
+        # Kept for whoever reached for it; a connection is guarded by its
+        # database's lock (``_Database.lock``), which this never was: the
+        # engine object is made for one query.
         self._lock = threading.Lock()
-        # Shared deletion-vector table cache: per-table eviction (idle TTL +
-        # per-table version cap), bounded by config. Tables live on the
-        # persistent connection and are forgotten when it resets.
-        st = _shared_state()
-        if st["tombstone_cache"] is None:
-            st["tombstone_cache"] = TombstoneCache(
-                settings.SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE,
-                settings.SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC,
-            )
-        self._tombstone_cache = st["tombstone_cache"]
-        # Views kept between queries, on the same connection as those tables.
-        if st.get("kept_views") is None:
-            st["kept_views"] = KeptViews(
-                settings.SUPERTABLE_DUCKDB_VIEW_CACHE_MAX,
-                settings.SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC,
-                settings.SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS,
-            )
-        self._kept_views = st["kept_views"]
+
+    # The two registries are the database's (``_Database.registries``): the
+    # one this thread's read is being set up on, or would be handed.  An
+    # engine can be given a registry of its own in their place.
+
+    @property
+    def _tombstone_cache(self) -> TombstoneCache:
+        """Deletion-vector table cache of the database this engine reads on."""
+        own = self.__dict__.get("_own_tombstone_cache")
+        return own if own is not None else _current_database().registries()[0]
+
+    @_tombstone_cache.setter
+    def _tombstone_cache(self, cache: TombstoneCache) -> None:
+        self.__dict__["_own_tombstone_cache"] = cache
+
+    @property
+    def _kept_views(self) -> KeptViews:
+        """Views kept between queries in the database this engine reads on."""
+        own = self.__dict__.get("_own_kept_views")
+        return own if own is not None else _current_database().registries()[1]
+
+    @_kept_views.setter
+    def _kept_views(self, keeper: KeptViews) -> None:
+        self.__dict__["_own_kept_views"] = keeper
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -147,20 +750,22 @@ class DuckDBEngine:
 
     def _get_connection(self, temp_dir: str) -> duckdb.DuckDBPyConnection:
         """Return the persistent connection, creating and configuring it once."""
-        st = _shared_state()
-        if st["con"] is not None:
-            return st["con"]
+        database = _current_database()
+        st = database.state
+        with database.lock:
+            if st["con"] is not None:
+                return st["con"]
 
-        con = duckdb.connect()
-        init_connection(con, temp_dir=temp_dir)
-        # httpfs (and both cache settings) are configured lazily on the first
-        # query via _ready_connection → configure_httpfs_and_s3.  They cannot be
-        # applied here because the httpfs extension is not loaded yet.
-        st["con"] = con
-        st["httpfs"] = False
-        st["file_access"] = None
-        logger.info("[duckdb] persistent connection created")
-        return con
+            con = duckdb.connect()
+            init_connection(con, temp_dir=temp_dir)
+            # httpfs (and both cache settings) are configured lazily on the first
+            # query via _ready_connection → configure_httpfs_and_s3.  They cannot be
+            # applied here because the httpfs extension is not loaded yet.
+            st["con"] = con
+            st["httpfs"] = False
+            st["file_access"] = None
+            logger.info("[duckdb] persistent connection created")
+            return con
 
     def _ready_connection(
             self,
@@ -173,15 +778,17 @@ class DuckDBEngine:
         Returns the connection the query is to run on, which is *con* unless
         *con* was locked before it had httpfs and *paths* now hold a URL.  An
         extension cannot be loaded into a locked connection, so that one is
-        replaced: streams still open on it keep the cursors they read through,
-        and its views and deletion-vector tables go when the last one closes.
+        replaced.  The old one is let go, not closed: streams still open on
+        it keep the cursors they read through, and its views and
+        deletion-vector tables go when the last one closes.
 
         The order is the lock's condition: what ``configure_httpfs_and_s3``
         loads has to be loaded before ``lock_file_access``, and the spill
         directory ``_get_connection`` set cannot be changed after it.
         """
-        st = _shared_state()
-        with self._lock:
+        database = _current_database()
+        st = database.state
+        with database.lock:
             if st["file_access"] == FILE_ACCESS_LOCAL and has_remote_path(paths):
                 logger.warning(
                     "[duckdb.lock] this connection was locked for local files "
@@ -197,22 +804,29 @@ class DuckDBEngine:
         return con
 
     def _reset_connection(self) -> None:
-        """Close and discard the connection on unrecoverable error."""
-        st = _shared_state()
-        if st["con"] is not None:
-            try:
-                st["con"].close()
-            except Exception:
-                pass
-            st["con"] = None
-            st["httpfs"] = False
-            st["file_access"] = None
-            # Tables died with the connection — just forget the registry.
-            # The kept views went the same way, and first: one of them may
-            # hold a table the other registry is about to forget.
-            self._kept_views.clear_registry()
-            self._tombstone_cache.clear_registry()
-            logger.warning("[duckdb] connection reset")
+        """Discard the connection on unrecoverable error; the next call of
+        ``_get_connection`` makes a new one.
+
+        The connection is let go, not closed (``_Database.discard``).  Other
+        reads may be open on it: this thread's own earlier streams, and at a
+        pool bound other threads', some of them between making their cursor
+        and running their query on it.  Closing it would close those cursors
+        under them.  The registries go with it and new ones are made for the
+        new connection: a stream that is still open on the old one hands its
+        tables and views back to the old registries, on the old connection,
+        and cannot take a count off a table of the new one.
+        """
+        database = _current_database()
+        with database.lock:
+            if database.state["con"] is not None:
+                database.discard(close=False)
+                # A registry this engine was given in place of the database's
+                # is its own to keep: what it held is gone with the connection.
+                for own in (self.__dict__.get("_own_kept_views"),
+                            self.__dict__.get("_own_tombstone_cache")):
+                    if own is not None:
+                        own.clear_registry()
+                logger.warning("[duckdb] connection reset")
 
     # ------------------------------------------------------------------
     # Core execution
@@ -572,9 +1186,9 @@ class DuckDBEngine:
     ) -> "StreamHandle":
         """Execute and return an Arrow reader instead of a materialised frame.
 
-        ``execute`` calls ``fetchdf()``, which builds the WHOLE result in memory
-        before the caller sees a row — the reason unbounded queries needed a
-        LIMIT. This returns a ``pyarrow.RecordBatchReader`` that DuckDB fills
+        A buffered read builds the WHOLE result in memory before the caller
+        sees a row — the reason unbounded queries needed a LIMIT.  This
+        returns a ``pyarrow.RecordBatchReader`` that DuckDB fills
         incrementally: measured on a 5M-row query, the first batch arrived in
         13.7ms out of 541ms total.
 
@@ -587,17 +1201,150 @@ class DuckDBEngine:
 
         The caller must close the returned handle. Views and deletion-vector
         references stay alive until it does — they are what the reader is
-        reading through.
+        reading through.  So does the read's hold on its database: until the
+        handle is closed (or collected), the pool counts a read open on it.
         """
-        with self._lock:
-            try:
-                con = self._get_connection(temp_dir=query_manager.temp_dir)
-            except Exception:
-                self._reset_connection()
-                con = self._get_connection(temp_dir=query_manager.temp_dir)
+        lease = None
+        previous = getattr(_ACTIVE, "database", None)
+        try:
+            lease = _checkout()
+            _ACTIVE.database = lease.database
+            return self._stream(
+                lease, reflection, parser, query_manager, timer_capture,
+                log_prefix, engine_config, batch_rows, explain,
+                explain_options, expose_rowid,
+            )
+        except BaseException:
+            # Whatever failed, and wherever: the database is handed back.
+            # (Where a teardown ran, its handle has done so already.)
+            if lease is not None:
+                lease.release()
+            raise
+        finally:
+            _ACTIVE.database = previous
 
-        timer_capture("CONNECTING")
+    def _stream(
+            self,
+            lease: _Lease,
+            reflection: Reflection,
+            parser: SQLParser,
+            query_manager: QueryPlanManager,
+            timer_capture,
+            log_prefix: str,
+            engine_config,
+            batch_rows: int,
+            explain: bool,
+            explain_options: str,
+            expose_rowid: bool,
+    ) -> "StreamHandle":
+        """``stream`` on the database of *lease*."""
+        database = lease.database
+        con = None
+        cursor = None
+        st_file_access = None
+        # The registries of the connection this query is set up on.  Taken
+        # once, under the lock: the database has others once its connection
+        # is replaced, and this query's tables and views are in these.
+        tombstones = keeper = None
+        created_views: List[str] = []
+        created_tables: List[str] = []
+        acquired_dv_keys: List[str] = []
+        # Views this query reads through that stay on the connection for the
+        # next one: released at teardown, not dropped (KeptViews).
+        kept_views: List[str] = []
+        try:
+            # Everything sent on the database's own connection is sent under
+            # its lock; the query is not (it runs on the cursor).
+            with database.lock:
+                try:
+                    con = self._get_connection(temp_dir=query_manager.temp_dir)
+                except Exception:
+                    self._reset_connection()
+                    con = self._get_connection(temp_dir=query_manager.temp_dir)
 
+                timer_capture("CONNECTING")
+
+                (alias_to_table_name, alias_to_files, alias_to_columns,
+                 alias_to_column_types, alias_to_filter_only,
+                 alias_to_version, paths) = self._query_tables(
+                    reflection, parser, log_prefix)
+                con = self._ready_connection(con, query_manager.temp_dir, paths)
+                st_file_access = database.state["file_access"]
+                tombstones, keeper = self._tombstone_cache, self._kept_views
+                # What earlier streams left here without undoing it.
+                database.clear_leftovers()
+
+                executing_query, _ = self._build_view_chain(
+                    con, reflection, parser, alias_to_table_name, alias_to_files,
+                    alias_to_columns, alias_to_column_types, created_views, acquired_dv_keys,
+                    timer_capture, log_prefix, explain, explain_options,
+                    expose_rowid, alias_to_filter_only,
+                    created_tables=created_tables,
+                    kept_views=kept_views, alias_to_version=alias_to_version,
+                )
+                apply_runtime_pragmas(con, engine_config)
+
+                cursor = con.cursor()
+                # And what streams that closed during this set-up left: they
+                # did not wait for the connection.
+                database.clear_leftovers()
+            rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
+            logger.debug(f"{log_prefix}[duckdb.stream] {executing_query}")
+            result = cursor.execute(executing_query)
+            reader = (result.to_arrow_reader(rows)
+                      if hasattr(result, "to_arrow_reader")
+                      else result.fetch_record_batch(rows))
+            return StreamHandle(
+                reader=reader, cursor=cursor, connection=con,
+                views=created_views, dv_keys=acquired_dv_keys,
+                cache=tombstones, tables=created_tables,
+                kept_views=kept_views, keeper=keeper,
+                lease=lease,
+            )
+        except Exception as e:
+            if (type(e).__name__ == "PermissionException"
+                    and st_file_access not in (None, FILE_ACCESS_OPEN)):
+                # DuckDB names the file and says "disabled by configuration";
+                # which configuration is for the operator's log.
+                logger.warning(
+                    f"{log_prefix}[duckdb.lock] DuckDB refused a file this "
+                    f"connection is locked away from "
+                    f"(SUPERTABLE_DUCKDB_FILE_ACCESS_LOCK; a LOCAL lake outside "
+                    f"SUPERTABLE_HOME is named in "
+                    f"SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES): {e}"
+                )
+            # Nothing will close the handle if we never return one.  The
+            # kept views this query took are given up with it: whatever
+            # failed, the next read makes its views anew.
+            StreamHandle(
+                reader=None, cursor=cursor, connection=con,
+                views=created_views, dv_keys=acquired_dv_keys,
+                cache=tombstones, tables=created_tables,
+                kept_views=kept_views, keeper=keeper,
+                kept_broken=True, lease=lease,
+            ).close()
+            _let_go_if_invalidated(database, con, e)
+            raise
+        except BaseException:
+            # An interrupt (Ctrl-C in a notebook) is no ``Exception``.  What
+            # this query took of the connection's kept views has to be handed
+            # back all the same: a view left held is never dropped, and
+            # neither is the vector table it holds.
+            StreamHandle(
+                reader=None, cursor=cursor, connection=con,
+                views=created_views, dv_keys=acquired_dv_keys,
+                cache=tombstones, tables=created_tables,
+                kept_views=kept_views, keeper=keeper,
+                kept_broken=True, lease=lease,
+            ).close()
+            raise
+
+    def _query_tables(self, reflection: Reflection, parser: SQLParser,
+                      log_prefix: str = ""):
+        """What each table of the query is read as: per alias the hashed
+        name, the files, the columns, the column types, the columns read for
+        a row filter only and the snapshot version; and every path the query
+        hands DuckDB.  Nothing here touches a connection."""
         snapshots_by_key = {
             (sup.super_name, sup.simple_name): sup for sup in reflection.supers
         }
@@ -680,76 +1427,9 @@ class DuckDBEngine:
             tomb_path = getattr(tomb_def, "tombstone_path", None)
             paths.extend([tomb_path] if isinstance(tomb_path, str)
                          else [x for x in (tomb_path or []) if x])
-        con = self._ready_connection(con, query_manager.temp_dir, paths)
-        st_file_access = _shared_state()["file_access"]
-
-        created_views: List[str] = []
-        created_tables: List[str] = []
-        acquired_dv_keys: List[str] = []
-        # Views this query reads through that stay on the connection for the
-        # next one: released at teardown, not dropped (KeptViews).
-        kept_views: List[str] = []
-        cursor = None
-        try:
-            executing_query, _ = self._build_view_chain(
-                con, reflection, parser, alias_to_table_name, alias_to_files,
-                alias_to_columns, alias_to_column_types, created_views, acquired_dv_keys,
-                timer_capture, log_prefix, explain, explain_options,
-                expose_rowid, alias_to_filter_only,
-                created_tables=created_tables,
-                kept_views=kept_views, alias_to_version=alias_to_version,
-            )
-            apply_runtime_pragmas(con, engine_config)
-
-            cursor = con.cursor()
-            rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
-            logger.debug(f"{log_prefix}[duckdb.stream] {executing_query}")
-            result = cursor.execute(executing_query)
-            reader = (result.to_arrow_reader(rows)
-                      if hasattr(result, "to_arrow_reader")
-                      else result.fetch_record_batch(rows))
-            return StreamHandle(
-                reader=reader, cursor=cursor, connection=con,
-                views=created_views, dv_keys=acquired_dv_keys,
-                cache=self._tombstone_cache, tables=created_tables,
-                kept_views=kept_views, keeper=self._kept_views,
-            )
-        except Exception as e:
-            if (type(e).__name__ == "PermissionException"
-                    and st_file_access not in (None, FILE_ACCESS_OPEN)):
-                # DuckDB names the file and says "disabled by configuration";
-                # which configuration is for the operator's log.
-                logger.warning(
-                    f"{log_prefix}[duckdb.lock] DuckDB refused a file this "
-                    f"connection is locked away from "
-                    f"(SUPERTABLE_DUCKDB_FILE_ACCESS_LOCK; a LOCAL lake outside "
-                    f"SUPERTABLE_HOME is named in "
-                    f"SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES): {e}"
-                )
-            # Nothing will close the handle if we never return one.  The
-            # kept views this query took are given up with it: whatever
-            # failed, the next read makes its views anew.
-            StreamHandle(
-                reader=None, cursor=cursor, connection=con,
-                views=created_views, dv_keys=acquired_dv_keys,
-                cache=self._tombstone_cache, tables=created_tables,
-                kept_views=kept_views, keeper=self._kept_views,
-                kept_broken=True,
-            ).close()
-            raise
-        except BaseException:
-            # An interrupt (Ctrl-C in a notebook) is no ``Exception``.  What
-            # this query took of the connection's kept views has to be handed
-            # back all the same: a view left held is never dropped, and
-            # neither is the vector table it holds.
-            StreamHandle(
-                reader=None, cursor=cursor, connection=con,
-                views=created_views, dv_keys=acquired_dv_keys,
-                cache=self._tombstone_cache, tables=created_tables,
-                kept_views=kept_views, keeper=self._kept_views,
-                kept_broken=True,
-            ).close()
-            raise
+        return (alias_to_table_name, alias_to_files, alias_to_columns,
+                alias_to_column_types, alias_to_filter_only,
+                alias_to_version, paths)
 
 
 class StreamHandle:
@@ -766,11 +1446,20 @@ class StreamHandle:
     """
 
     def __init__(self, reader, cursor, connection, views, dv_keys, cache,
-                 tables=None, kept_views=None, keeper=None, kept_broken=False):
+                 tables=None, kept_views=None, keeper=None, kept_broken=False,
+                 lease=None):
         self.reader = reader
         self._cursor = cursor
         self._con = connection
         self._views = views
+        #: The read's hold on its database (``_Lease``): handed back when the
+        #: stream closes.  A stream that is dropped without being closed hands
+        #: it back when it is collected, so the pool does not count a read
+        #: open for ever on a database nothing reads on; what it left on the
+        #: connection is then undone by the next read on that database.  The
+        #: database's lock is held for the statements teardown sends on its
+        #: connection.
+        self._lease = lease
         #: Views read through that the connection keeps for the next query
         #: (``KeptViews``): released on close, where ``_views`` are dropped.
         #: ``_kept_broken`` gives them up instead: the query failed.
@@ -800,6 +1489,13 @@ class StreamHandle:
         self.rows_streamed = 0
         #: Called once with (rows, columns) when the stream is closed.
         self.on_close = None
+        #: What ``close`` has to undo on the connection.  The lease is told,
+        #: so that it is undone for a stream that never closes as well.
+        self._leftovers = _Leftovers(
+            self._con, self._views, self._tables, self._kept_views,
+            self._keeper, self._dv_keys, self._cache)
+        if lease is not None:
+            lease.leaves(self._leftovers)
 
     @property
     def schema(self):
@@ -876,6 +1572,7 @@ class StreamHandle:
         """
         if self.reader is None:
             return
+        failed = None
         try:
             target, cast_needed = self._prepare()
             if self._pending is not None:
@@ -900,14 +1597,18 @@ class StreamHandle:
                         "holds it."
                     )
                 yield conformed
-        except Exception:
+        except Exception as e:
             # The read failed under way (a file gone, an interrupt): the kept
             # views it went through are given up, as for a query that failed
             # before its first batch.
             self._kept_broken = True
+            failed = e
             raise
         finally:
+            con = self._con
             self.close()
+            if failed is not None and self._lease is not None:
+                _let_go_if_invalidated(self._lease.database, con, failed)
 
     @staticmethod
     def _conform(batch, target):
@@ -944,38 +1645,47 @@ class StreamHandle:
             # Set INSIDE the lock so a concurrent cancel() either interrupts a
             # live cursor or sees closed — never interrupts one being freed.
             self._closed = True
-        for obj in (self.reader, self._cursor):
-            try:
-                if obj is not None and hasattr(obj, "close"):
-                    obj.close()
-            except Exception:
-                pass
-        # Views last: the reader was reading through them.
-        for view in reversed(self._views):
-            try:
-                self._con.execute(f"DROP VIEW IF EXISTS {view};")
-            except Exception:
-                pass
-        # Then the tables those views stood on.  DROP VIEW does not drop a
-        # table; left behind, each one kept its rows in the connection for
-        # as long as the process ran.
-        for table in reversed(self._tables):
-            try:
-                self._con.execute(f"DROP TABLE IF EXISTS {table};")
-            except Exception:
-                pass
-        # The kept views are handed back, a role's view before the one it is
-        # made over; the connection keeps them or drops them (KeptViews).
-        for view in reversed(self._kept_views):
-            try:
-                self._keeper.release(self._con, view, broken=self._kept_broken)
-            except Exception:
-                pass
-        for key in self._dv_keys:
-            try:
-                self._cache.release(self._con, key)
-            except Exception:
-                pass
+        database = self._lease.database if self._lease is not None else None
+        try:
+            for obj in (self.reader, self._cursor):
+                try:
+                    if obj is not None and hasattr(obj, "close"):
+                        obj.close()
+                except Exception:
+                    pass
+            self._leftovers.broken = self._kept_broken
+            if database is None:
+                self._leftovers.clear()
+            elif database.lock.acquire_if_free():
+                # What follows is sent on the database's own connection: one
+                # thread at a time.
+                try:
+                    self._leftovers.clear()
+                    # And what streams that could not have the connection
+                    # when they closed left on it.
+                    database.clear_leftovers()
+                finally:
+                    database.lock.release()
+            else:
+                # The connection is in use: another thread is setting a read
+                # up on it or tearing one down, or this thread is, and this
+                # close runs where the collector runs.  It is not waited for
+                # (see ``_ConnectionLock``): what this stream made is left
+                # for whoever has the connection, or for the next read on
+                # the database, to undo.
+                database.leftovers.append(self._leftovers)
+        finally:
+            # After the teardown: until here the pool counts this read open
+            # on its database, so the database is not closed for being idle
+            # while this stream tears down on it.
+            if self._lease is not None:
+                # Its leftovers are undone, or queued just above.
+                self._lease.leaves(None)
+                self._lease.release()
+            # A closed stream that somebody keeps must not keep its
+            # connection: one that was let go while this stream read on it is
+            # closed by DuckDB when nothing refers to it any more.
+            self._con = None
         if self.on_close is not None:
             try:
                 ncols = len(self.reader.schema) if self.reader is not None else 0
@@ -983,6 +1693,12 @@ class StreamHandle:
             except Exception:
                 # Monitoring must never break a query that already succeeded.
                 pass
+
+    def _tear_down(self) -> None:
+        """Drop what was this query's own and hand back what the connection
+        keeps.  Under the database's lock."""
+        self._leftovers.broken = self._kept_broken
+        self._leftovers.clear()
 
     def __enter__(self):
         return self

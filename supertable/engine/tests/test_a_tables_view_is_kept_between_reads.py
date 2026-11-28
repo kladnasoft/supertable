@@ -1229,15 +1229,40 @@ def test_the_state_of_a_thread_is_reset_with_its_views(lake):
     assert len(_read(engine, lake, IDS)) == 10 and len(con.created()) == 1
 
 
-def test_each_thread_keeps_its_own_views(lake):
+def test_another_thread_reads_through_the_view_this_one_left(lake):
+    """The views are kept in a database, and a database is handed to
+    whichever thread reads next (the pool): a thread's first read of a table
+    another thread has read creates no view."""
     engine, con = _engine(lake)
     assert len(_read(engine, lake, IDS)) == 10
     seen = {}
 
     def other_thread():
+        other = engine_duckdb.DuckDBEngine()
+        seen["same registry"] = other._kept_views is engine._kept_views
+        seen["rows"] = len(_read(other, lake, IDS))
+        seen["held"] = len(other._kept_views.snapshot())
+
+    thread = threading.Thread(target=other_thread)
+    thread.start()
+    thread.join()
+    assert seen == {"same registry": True, "rows": 10, "held": 1}
+    assert len(con.created()) == 1 and len(_held(engine)) == 1
+
+
+def test_with_a_database_for_each_thread_each_thread_keeps_its_own_views(lake):
+    _settings(lake.monkeypatch, SUPERTABLE_DUCKDB_POOL_ENABLED=False)
+    engine, con = _engine(lake)
+    assert len(_read(engine, lake, IDS)) == 10
+    seen = {}
+    # an engine's registry is that of the database its thread reads on, so
+    # this thread's is taken here
+    mine = engine._kept_views
+
+    def other_thread():
         try:
             other = engine_duckdb.DuckDBEngine()
-            seen["same registry"] = other._kept_views is engine._kept_views
+            seen["same registry"] = other._kept_views is mine
             seen["rows"] = len(_read(other, lake, IDS))
             seen["held"] = len(other._kept_views.snapshot())
         finally:
