@@ -240,6 +240,25 @@ class Settings:
     # <= 0 keeps an entry only while a query references it (no persistence).
     # Defaults to SUPERTABLE_ENGINE_FRESHNESS_SEC (300 s / 5 min).
     SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC: int = 300  # SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC
+    # Views kept on the read connection between queries (engine_common.KeptViews).
+    # A read makes a view over its table's files, and creating it is a whole
+    # pass over those files; a view over LOCAL files that the next read would
+    # create again with the same SELECT (the same snapshot, columns, file
+    # order, deletion vector and role) is kept and read through instead.
+    # At most this many views per connection, the least recently used dropped
+    # first; a view of an older snapshot of a table goes when a newer one is
+    # read.  Views over object-store URLs are never kept.
+    # <= 0 keeps none: every view is created for its query and dropped with it.
+    SUPERTABLE_DUCKDB_VIEW_CACHE_MAX: int = 64  # SUPERTABLE_DUCKDB_VIEW_CACHE_MAX
+    # What the kept views of a connection may hold together, in characters of
+    # their SELECT text (a file takes the length of its path).  DuckDB keeps
+    # a view parsed, about six times its text in memory: the default is about
+    # 24 MiB a connection, 8 views of a 4,000-file table.  A view whose text
+    # is longer than this is dropped when its query ends.  <= 0: no bound.
+    SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS: int = 4 * 1024 * 1024  # SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS
+    # Idle TTL (seconds): a kept view is dropped once no query has read through
+    # it for this long.  <= 0 keeps a view only while a query reads through it.
+    SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC: int = 300  # SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC
     SUPERTABLE_DEBUG_TIMINGS: bool = False          # SUPERTABLE_DEBUG_TIMINGS
 
     # ── Engine Routing / Executor ────────────────────────────────────
@@ -594,6 +613,10 @@ def _build_settings() -> Settings:
         SUPERTABLE_DUCKDB_WRITE_PROBE=_env_bool("SUPERTABLE_DUCKDB_WRITE_PROBE", False),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE=_env_int("SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE", 8),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC", 300),
+        SUPERTABLE_DUCKDB_VIEW_CACHE_MAX=_env_int("SUPERTABLE_DUCKDB_VIEW_CACHE_MAX", 64),
+        SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS=_env_int(
+            "SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS", 4 * 1024 * 1024),
+        SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC", 300),
         SUPERTABLE_DEBUG_TIMINGS=_env_bool("SUPERTABLE_DEBUG_TIMINGS", False),
 
         # ── Engine Routing ───────────────────────────────────────────

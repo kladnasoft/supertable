@@ -25,11 +25,15 @@ from supertable.engine.engine_common import (
     init_connection,
     apply_runtime_pragmas,
     create_rbac_view,
+    rbac_view_select,
     create_tombstone_view,
+    reflection_view_select,
     tombstone_select,
     vector_parts,
     widen_projection_for_row_filter,
     TombstoneCache,
+    KeptViews,
+    kept_view_table_id,
     lock_file_access,
     has_remote_path,
     FILE_ACCESS_LOCAL,
@@ -61,8 +65,11 @@ def _shared_state():
     if st is None:
         # "file_access" is what lock_file_access did to "con": None until the
         # connection's first query has locked it.
+        # "kept_views" are the views "con" keeps from one query to the next
+        # (KeptViews); like the deletion-vector tables, they live on the
+        # connection and are forgotten with it.
         st = {"con": None, "httpfs": False, "file_access": None,
-              "tombstone_cache": None}
+              "tombstone_cache": None, "kept_views": None}
         _SHARED.state = st
     return st
 
@@ -75,6 +82,7 @@ def reset_shared_duckdb_state() -> None:
     st["httpfs"] = False
     st["file_access"] = None
     st["tombstone_cache"] = None
+    st["kept_views"] = None
     if con is not None:
         try:
             con.close()
@@ -91,9 +99,14 @@ class DuckDBEngine:
     configuration survive between requests.  This eliminates the per-query
     overhead of re-fetching parquet footer metadata from remote storage.
 
-    Query isolation is preserved: VIEWs are created with unique names and
-    dropped in the finally block after each query.  No materialised TABLE
-    state is retained between queries.
+    Query isolation is preserved: VIEWs are created with unique names, and a
+    view that is a query's own is dropped when its handle closes.  A view
+    over local files is kept on the connection instead and read through by
+    the next query that would create it with the same SELECT
+    (``engine_common.KeptViews``); it is found by that whole text only, so no
+    query reads through a view of other files, columns or role than its own.
+    Of TABLE state only the deletion-vector tables are retained between
+    queries (``TombstoneCache``).
 
     Cache layers (innermost to outermost):
       1. DuckDB external file cache  -- disk-level data block cache (DuckDB >= 1.3)
@@ -119,6 +132,14 @@ class DuckDBEngine:
                 settings.SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC,
             )
         self._tombstone_cache = st["tombstone_cache"]
+        # Views kept between queries, on the same connection as those tables.
+        if st.get("kept_views") is None:
+            st["kept_views"] = KeptViews(
+                settings.SUPERTABLE_DUCKDB_VIEW_CACHE_MAX,
+                settings.SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC,
+                settings.SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS,
+            )
+        self._kept_views = st["kept_views"]
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -187,6 +208,9 @@ class DuckDBEngine:
             st["httpfs"] = False
             st["file_access"] = None
             # Tables died with the connection — just forget the registry.
+            # The kept views went the same way, and first: one of them may
+            # hold a table the other registry is about to forget.
+            self._kept_views.clear_registry()
             self._tombstone_cache.clear_registry()
             logger.warning("[duckdb] connection reset")
 
@@ -230,6 +254,8 @@ class DuckDBEngine:
             expose_rowid: bool = False,
             alias_to_filter_only: Optional[dict] = None,
             created_tables: Optional[List[str]] = None,
+            kept_views: Optional[List[str]] = None,
+            alias_to_version: Optional[dict] = None,
     ):
         """Build reflection -> tombstone -> RBAC views and rewrite the query.
 
@@ -267,6 +293,17 @@ class DuckDBEngine:
         dropped by ``DROP VIEW``, so the caller's teardown has to know which
         is which.
 
+        ``kept_views`` takes the views this query reads through that are kept
+        on the connection for the next query (``KeptViews``): the one view of
+        a table's files and vector, and a role's view over it, when the files
+        and the vector's parts are local.  Such a view is created only when
+        the connection holds none made with the same SELECT, and the caller
+        RELEASES it at teardown instead of dropping it.  Without the list
+        (``None``) nothing is kept and every view is in ``created_views``, as
+        it was.  ``alias_to_version`` says which snapshot version each alias
+        reads; a kept view of an older version of the same table is dropped
+        when one of a newer version is kept.
+
         Returns ``(executing_query, tried_presign)``.
         """
         # Per-query suffix so concurrent requests on the same table do not
@@ -292,6 +329,24 @@ class DuckDBEngine:
         folded: dict = {}
         folded_from: dict = {}
 
+        keeper = self._kept_views if kept_views is not None else None
+        if keeper is not None and not keeper.enabled:
+            keeper = None
+        versions = alias_to_version or {}
+
+        def free_name(wanted: str, named) -> str:
+            """*wanted*, or the same name with another suffix when a view the
+            connection keeps is called that.  A view is never created under
+            the name of a kept one: ``CREATE OR REPLACE`` would put another
+            SELECT where a later query, or one reading now, expects the
+            first.  (The suffix is random; two views of one table meet on it
+            once in four billion, and a table named twice in a query whose
+            two readings differ meets its own first view.)"""
+            name = wanted
+            while keeper is not None and keeper.has_name(name):
+                name = named(_uuid.uuid4().hex[:8])
+            return name
+
         tried_presign = False
         for alias, table_name in alias_to_table_name.items():
             files = alias_to_files[alias]
@@ -305,8 +360,8 @@ class DuckDBEngine:
                 cache_key = getattr(tomb_def, "cache_key", None) if tomb_def else None
                 tomb_path = getattr(tomb_def, "tombstone_path", None) if tomb_def else None
                 made_of = (files, cols, cache_key, tomb_path)
-                if folded_from.get(view) == made_of:
-                    folded[alias] = view
+                if view in folded_from and folded_from[view][0] == made_of:
+                    folded[alias] = folded_from[view][1]
                     continue
                 # A table the cache already holds, or parts on the local disk:
                 # nothing here asks an object store for the vector.
@@ -324,13 +379,47 @@ class DuckDBEngine:
                         dv_table=_dv, parts=_parts, expose_rowid=expose_rowid,
                     )
 
+                # A view over local files that the connection already holds,
+                # made with this very SELECT, is read through as it is: the
+                # SELECT names every file in order, the columns, the vector
+                # and what is stripped, so the view found is the one that
+                # would be created.  Files or parts that are URLs are never
+                # kept: a signed URL differs with every read.
+                # Nor is a view that reads a vector table its cache keeps
+                # only for the length of a query (an idle time of nothing):
+                # the view would hold the table for its own lifetime.
+                body = None
+                if (keeper is not None and files
+                        and not has_remote_path(files)
+                        and not has_remote_path(parts)
+                        and not (dv_table and getattr(
+                            self._tombstone_cache, "ttl_seconds", 0) <= 0)):
+                    body = over(reflection_view_select(
+                        view, files, cols, alias_to_column_types.get(alias)))
+                    held = keeper.acquire(con, body)
+                    if held:
+                        kept_views.append(held)
+                        folded[alias] = held
+                        folded_from[view] = (made_of, held)
+                        continue
+
+                name = free_name(view, lambda suffix: f"{table_name}_{suffix}")
                 used_presign = create_reflection_view_with_presign_retry(
-                    con, self.storage, view, files, cols, log_prefix,
+                    con, self.storage, name, files, cols, log_prefix,
                     column_types=alias_to_column_types.get(alias), over=over,
                 )
-                created_views.append(view)
-                folded[alias] = view
-                folded_from[view] = made_of
+                if (body is not None and not used_presign and keeper.keep(
+                        con, name, body,
+                        table_id=kept_view_table_id(files),
+                        version=versions.get(alias),
+                        tombstones=self._tombstone_cache,
+                        dv_key=cache_key if dv_table else None,
+                        dv_path=tomb_path)):
+                    kept_views.append(name)
+                else:
+                    created_views.append(name)
+                folded[alias] = name
+                folded_from[view] = (made_of, name)
                 if used_presign:
                     tried_presign = True
                 continue
@@ -404,12 +493,32 @@ class DuckDBEngine:
                 if view_def:
                     source = query_alias_to_name[alias]
                     view = f"rbac_{source}_{query_suffix}"
+                    # Over a kept view the role's view is kept too, found by
+                    # its SELECT like the one underneath: the SELECT names
+                    # that view, the role's columns and its row filter.
+                    body = None
+                    if keeper is not None and keeper.holds(source):
+                        body = rbac_view_select(
+                            source, view_def,
+                            projected_columns=alias_to_columns.get(alias),
+                            filter_only_columns=filter_only.get(alias),
+                        )
+                        held = keeper.acquire(con, body)
+                        if held:
+                            kept_views.append(held)
+                            query_alias_to_name[alias] = held
+                            continue
+                    view = free_name(view, lambda suffix: f"rbac_{source}_{suffix}")
                     create_rbac_view(
                         con, source, view, view_def,
                         projected_columns=alias_to_columns.get(alias),
                         filter_only_columns=filter_only.get(alias),
                     )
-                    created_views.append(view)
+                    if body is not None and keeper.keep(
+                            con, view, body, source=source):
+                        kept_views.append(view)
+                    else:
+                        created_views.append(view)
                     query_alias_to_name[alias] = view
 
         executing_query = rewrite_query_with_hashed_tables(
@@ -496,6 +605,7 @@ class DuckDBEngine:
         alias_to_table_name, alias_to_files, alias_to_columns = {}, {}, {}
         alias_to_column_types: dict = {}
         alias_to_filter_only: dict = {}
+        alias_to_version: dict = {}
         for td in parser.get_table_tuples():
             sup = snapshots_by_key.get((td.super_name, td.simple_name))
             if not sup:
@@ -561,6 +671,7 @@ class DuckDBEngine:
             # Only consulted when the file list is empty: an existing
             # table with no resources has no footer to take a schema from.
             alias_to_column_types[td.alias] = dict(sup.column_types or {})
+            alias_to_version[td.alias] = sup.simple_version
 
         # Every path this query hands DuckDB: the data files, and the parts of
         # each deletion vector, which are resolved as the data files are.
@@ -575,6 +686,9 @@ class DuckDBEngine:
         created_views: List[str] = []
         created_tables: List[str] = []
         acquired_dv_keys: List[str] = []
+        # Views this query reads through that stay on the connection for the
+        # next one: released at teardown, not dropped (KeptViews).
+        kept_views: List[str] = []
         cursor = None
         try:
             executing_query, _ = self._build_view_chain(
@@ -583,6 +697,7 @@ class DuckDBEngine:
                 timer_capture, log_prefix, explain, explain_options,
                 expose_rowid, alias_to_filter_only,
                 created_tables=created_tables,
+                kept_views=kept_views, alias_to_version=alias_to_version,
             )
             apply_runtime_pragmas(con, engine_config)
 
@@ -597,6 +712,7 @@ class DuckDBEngine:
                 reader=reader, cursor=cursor, connection=con,
                 views=created_views, dv_keys=acquired_dv_keys,
                 cache=self._tombstone_cache, tables=created_tables,
+                kept_views=kept_views, keeper=self._kept_views,
             )
         except Exception as e:
             if (type(e).__name__ == "PermissionException"
@@ -610,11 +726,28 @@ class DuckDBEngine:
                     f"SUPERTABLE_HOME is named in "
                     f"SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES): {e}"
                 )
-            # Nothing will close the handle if we never return one.
+            # Nothing will close the handle if we never return one.  The
+            # kept views this query took are given up with it: whatever
+            # failed, the next read makes its views anew.
             StreamHandle(
                 reader=None, cursor=cursor, connection=con,
                 views=created_views, dv_keys=acquired_dv_keys,
                 cache=self._tombstone_cache, tables=created_tables,
+                kept_views=kept_views, keeper=self._kept_views,
+                kept_broken=True,
+            ).close()
+            raise
+        except BaseException:
+            # An interrupt (Ctrl-C in a notebook) is no ``Exception``.  What
+            # this query took of the connection's kept views has to be handed
+            # back all the same: a view left held is never dropped, and
+            # neither is the vector table it holds.
+            StreamHandle(
+                reader=None, cursor=cursor, connection=con,
+                views=created_views, dv_keys=acquired_dv_keys,
+                cache=self._tombstone_cache, tables=created_tables,
+                kept_views=kept_views, keeper=self._kept_views,
+                kept_broken=True,
             ).close()
             raise
 
@@ -633,11 +766,17 @@ class StreamHandle:
     """
 
     def __init__(self, reader, cursor, connection, views, dv_keys, cache,
-                 tables=None):
+                 tables=None, kept_views=None, keeper=None, kept_broken=False):
         self.reader = reader
         self._cursor = cursor
         self._con = connection
         self._views = views
+        #: Views read through that the connection keeps for the next query
+        #: (``KeptViews``): released on close, where ``_views`` are dropped.
+        #: ``_kept_broken`` gives them up instead: the query failed.
+        self._kept_views = list(kept_views or []) if keeper is not None else []
+        self._keeper = keeper
+        self._kept_broken = bool(kept_broken)
         #: Reflections materialised as tables for this query alone
         #: (SUPERTABLE_DUCKDB_MATERIALIZE=table); dropped after the views.
         self._tables = list(tables or [])
@@ -761,6 +900,12 @@ class StreamHandle:
                         "holds it."
                     )
                 yield conformed
+        except Exception:
+            # The read failed under way (a file gone, an interrupt): the kept
+            # views it went through are given up, as for a query that failed
+            # before its first batch.
+            self._kept_broken = True
+            raise
         finally:
             self.close()
 
@@ -817,6 +962,13 @@ class StreamHandle:
         for table in reversed(self._tables):
             try:
                 self._con.execute(f"DROP TABLE IF EXISTS {table};")
+            except Exception:
+                pass
+        # The kept views are handed back, a role's view before the one it is
+        # made over; the connection keeps them or drops them (KeptViews).
+        for view in reversed(self._kept_views):
+            try:
+                self._keeper.release(self._con, view, broken=self._kept_broken)
             except Exception:
                 pass
         for key in self._dv_keys:

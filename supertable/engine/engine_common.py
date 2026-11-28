@@ -2094,37 +2094,18 @@ def widen_projection_for_row_filter(
     return widened, filter_only
 
 
-def create_rbac_view(
-        con: duckdb.DuckDBPyConnection,
+def rbac_view_select(
         base_table_name: str,
-        view_name: str,
         rbac_view_def,
         projected_columns: Optional[List[str]] = None,
         filter_only_columns: Optional[List[str]] = None,
-) -> None:
-    """
-    Create a filtered view on top of a reflection table for RBAC enforcement.
+) -> str:
+    """The SELECT a role's view stands for: the columns the role may see of
+    *base_table_name*, and the rows its filter lets through.
 
-    The view applies:
-    - Column-level filtering: only allowed columns are visible
-    - Row-level filtering: WHERE clause from role filters
-
-    Args:
-        con: DuckDB connection
-        base_table_name: the underlying reflection table name
-        view_name: the view name to create (query will reference this)
-        rbac_view_def: RbacViewDef with allowed_columns and where_clause
-        projected_columns: the columns the reflection underneath actually
-            projects.  Empty/None means the reflection is ``SELECT *`` and
-            every column of the table is reachable — then the role's allowed
-            list is emitted verbatim, as it always was.  When the reflection
-            is narrowed to the query's columns, the allowed list is
-            intersected with it: emitting an allowed column the reflection
-            never read is a bind error, which is why a column-masked role
-            could not run ``SELECT <one of its allowed columns>``.
-        filter_only_columns: columns present in the reflection ONLY so the
-            ``WHERE`` clause can bind.  They are removed from this view's
-            output, so a widened projection never reaches the caller.
+    ``create_rbac_view`` says what each argument means; this is the one place
+    that writes the statement, so that a view can be told from its SELECT
+    whether one like it already exists (``KeptViews``).
     """
     hidden = {c.lower() for c in (filter_only_columns or [])}
     reflected = [c for c in (projected_columns or []) if c.lower() not in hidden]
@@ -2163,11 +2144,47 @@ def create_rbac_view(
     if rbac_view_def.where_clause:
         where_sql = f" WHERE {rbac_view_def.where_clause}"
 
-    sql = (
-        f"CREATE OR REPLACE VIEW {view_name} AS "
-        f"SELECT {select_cols} FROM {base_table_name}{where_sql};"
+    return f"SELECT {select_cols} FROM {base_table_name}{where_sql}"
+
+
+def create_rbac_view(
+        con: duckdb.DuckDBPyConnection,
+        base_table_name: str,
+        view_name: str,
+        rbac_view_def,
+        projected_columns: Optional[List[str]] = None,
+        filter_only_columns: Optional[List[str]] = None,
+) -> None:
+    """
+    Create a filtered view on top of a reflection table for RBAC enforcement.
+
+    The view applies:
+    - Column-level filtering: only allowed columns are visible
+    - Row-level filtering: WHERE clause from role filters
+
+    Args:
+        con: DuckDB connection
+        base_table_name: the underlying reflection table name
+        view_name: the view name to create (query will reference this)
+        rbac_view_def: RbacViewDef with allowed_columns and where_clause
+        projected_columns: the columns the reflection underneath actually
+            projects.  Empty/None means the reflection is ``SELECT *`` and
+            every column of the table is reachable — then the role's allowed
+            list is emitted verbatim, as it always was.  When the reflection
+            is narrowed to the query's columns, the allowed list is
+            intersected with it: emitting an allowed column the reflection
+            never read is a bind error, which is why a column-masked role
+            could not run ``SELECT <one of its allowed columns>``.
+        filter_only_columns: columns present in the reflection ONLY so the
+            ``WHERE`` clause can bind.  They are removed from this view's
+            output, so a widened projection never reaches the caller.
+    """
+    select = rbac_view_select(
+        base_table_name, rbac_view_def,
+        projected_columns=projected_columns,
+        filter_only_columns=filter_only_columns,
     )
-    con.execute(sql)
+    con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
 
 
 def rbac_view_name(base_table_name: str) -> str:
@@ -2659,6 +2676,350 @@ class TombstoneCache:
                 }
                 for e in self._registry.values()
             ]
+
+
+# =========================================================
+# Views kept between queries
+# =========================================================
+
+@dataclass
+class _KeptView:
+    """One view ``KeptViews`` holds on a connection."""
+    name: str                       # the view's name in DuckDB
+    body: str                       # the SELECT it was created with
+    table_id: str                   # the table it is a view of
+    version: Any                    # the snapshot version of that table it reads
+    source: Optional[str] = None    # the kept view it is made over (a role's view)
+    pin: Optional[tuple] = None     # (TombstoneCache, cache key) of the vector table it reads
+    ref_count: int = 0              # queries reading through it now
+    last_used: int = 0              # tick of the last query that took it
+    expires_at: float = 0.0         # idle deadline, refreshed whenever it is taken
+    broken: bool = False            # a query that read through it failed
+
+
+def kept_view_table_id(files: List[str]) -> str:
+    """Which table a view over *files* is of: the folder its data files are in.
+
+    Every data file of a table is written under one folder, in
+    ``year=/month=/day=`` folders below it; those are left out, as
+    ``dv_table_id`` leaves them out for a deletion vector's parts.  Used only
+    to tell that a newer snapshot of a table has been read (``KeptViews``
+    then drops the views of the older one), never to tell two views apart.
+    """
+    first = str(files[0]) if files else ""
+    idx = max(first.rfind("/"), first.rfind("\\"))
+    if idx <= 0:
+        return first
+    directory = first[:idx].rstrip("/\\")
+    return _DV_PARTITION_TAIL.sub("", directory) or directory
+
+
+class KeptViews:
+    """The views a connection keeps from one query to the next.
+
+    A read builds a view over its table's files (and a second one for a role
+    with a column list or a row filter) and reads through it.  DuckDB resolves
+    a view's files when the view is created and again when the query is bound,
+    and opens every file each time: creating the view is a whole pass over the
+    table's files, one more than the query needs, and on a connection whose
+    file access is locked every open has its path resolved folder by folder
+    (``lock_file_access``).  A view that the next query would create again
+    with the same SELECT is therefore kept, and that query reads through it
+    instead of creating and dropping its own.
+
+    What makes this safe is that a view is found by the SELECT it was created
+    with, the whole text of it, and by nothing else.  That text names every
+    file, in order, every column, the deletion-vector table and the role's
+    filter; the files and the vector's parts are immutable.  A view found is
+    the view that would have been created.  Nothing here can be stale: a
+    write makes a new snapshot, whose view has another text.
+
+    Only views over local files are kept (the caller decides: ``DuckDBEngine``
+    keeps none whose files or vector parts are URLs).  A URL may be presigned,
+    and then differs with every read.
+
+    A kept view is dropped
+
+      * when no query has read through it for ``ttl_seconds``, counted from
+        when its last reader finished;
+      * when a view of another snapshot of its table is kept: the older
+        snapshot is not read again by a reader of the current one, and its
+        view would hold the older version of the deletion-vector table;
+      * when more than ``capacity`` views are held, or their SELECTs are
+        together longer than ``max_chars``, the least recently used first.
+        The text is what a view costs: DuckDB keeps it parsed, about six
+        times its length in memory (2.7 MiB for a view of 4,000 files,
+        0.15 MiB for one of 100), so the second bound is the one that holds
+        for tables of many files;
+      * when a query that read through it failed (``release(broken=True)``):
+        the next read creates its view anew, whatever the failure was;
+
+    and never while a query reads through it.  A role's view is dropped with
+    the view it is made over.  A view that anti-joins a deletion-vector table
+    holds that table in its ``TombstoneCache`` for as long as it lives.
+
+    ``capacity <= 0`` keeps nothing: every view is then created for its query
+    and dropped with it.  ``ttl_seconds <= 0`` keeps a view only while a query
+    reads through it.  A view whose SELECT alone is longer than ``max_chars``
+    is not taken in; ``max_chars <= 0`` is no bound on the text.
+
+    Thread-safe as ``TombstoneCache`` is: the registry and the statements it
+    sends are guarded by one lock, taken after the engine's own and before
+    the ``TombstoneCache``'s, never the other way round.
+    """
+
+    def __init__(
+            self,
+            capacity: int,
+            ttl_seconds: int = 0,
+            max_chars: int = 0,
+            *,
+            time_fn: Callable[[], float] = time.monotonic,
+    ):
+        self.capacity = capacity
+        self.ttl_seconds = ttl_seconds
+        self.max_chars = max_chars
+        self._time = time_fn
+        self._lock = threading.Lock()
+        self._by_name: Dict[str, _KeptView] = {}
+        self._by_body: Dict[str, _KeptView] = {}
+        self._tick = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.capacity > 0
+
+    def holds(self, name: Optional[str]) -> bool:
+        """True when *name* is a view kept here (and not one that failed)."""
+        if not self.enabled or not name:
+            return False
+        with self._lock:
+            entry = self._by_name.get(name)
+            return entry is not None and not entry.broken
+
+    def has_name(self, name: Optional[str]) -> bool:
+        """True when a view called *name* is on the connection because of this
+        registry: kept, or failed and still read through.
+
+        Nothing may be created under such a name.  ``CREATE OR REPLACE VIEW``
+        would put another SELECT under a name that a later query is handed
+        for the first one, and under a query that is reading through it now.
+        """
+        if not name:
+            return False
+        with self._lock:
+            return name in self._by_name
+
+    def acquire(self, con: duckdb.DuckDBPyConnection, body: str) -> Optional[str]:
+        """The name of the kept view created with exactly *body*, for one more
+        query to read through, or ``None`` when there is none.
+
+        Every ``acquire`` that returns a name is answered by one ``release``.
+        """
+        if not self.enabled or not body:
+            return None
+        with self._lock:
+            entry = self._by_body.get(body)
+            if entry is None:
+                self._sweep_locked(con)
+                return None
+            self._touch_locked(entry)
+            entry.ref_count += 1
+            self._sweep_locked(con)
+            return entry.name
+
+    def keep(
+            self,
+            con: duckdb.DuckDBPyConnection,
+            name: str,
+            body: str,
+            *,
+            table_id: Optional[str] = None,
+            version: Any = None,
+            source: Optional[str] = None,
+            tombstones: Optional["TombstoneCache"] = None,
+            dv_key: Optional[str] = None,
+            dv_path: Any = None,
+    ) -> bool:
+        """Take the view *name*, just created with *body*, into keeping, read
+        through by the query that created it.
+
+        Returns False when it is not kept; the caller then drops it with its
+        query as it always did.  True is answered by one ``release``.
+
+        *source* is the kept view *name* is made over; its table and version
+        are then that view's.  *dv_key* (with *tombstones* and *dv_path*) is
+        the deletion-vector table the view anti-joins: it is held in
+        *tombstones* until the view is dropped.
+        """
+        if not self.enabled or not name or not body:
+            return False
+        if 0 < self.max_chars < len(body):
+            # Too long to be held by itself.  Taken in, it would push every
+            # other idle view out before its own turn came.
+            return False
+        with self._lock:
+            if name in self._by_name or body in self._by_body:
+                return False
+            if source is not None:
+                under = self._by_name.get(source)
+                if under is None or under.broken:
+                    return False
+                table_id, version = under.table_id, under.version
+            if not table_id:
+                return False
+            pin = None
+            if dv_key:
+                if tombstones is None:
+                    return False
+                try:
+                    held = tombstones.acquire(con, dv_key, dv_path)
+                except Exception:
+                    return False
+                if not held:
+                    return False
+                pin = (tombstones, dv_key)
+            entry = _KeptView(
+                name=name, body=body, table_id=table_id, version=version,
+                source=source, pin=pin, ref_count=1,
+            )
+            # The views of another snapshot of this table, before this one is
+            # entered: what they hold is not held twice.
+            for other in list(self._by_name.values()):
+                if (other.table_id == table_id and other.version != version
+                        and other.name in self._by_name):
+                    self._drop_locked(con, other)
+            self._by_name[name] = entry
+            self._by_body[body] = entry
+            self._touch_locked(entry)
+            self._sweep_locked(con)
+            return True
+
+    def release(
+            self,
+            con: duckdb.DuckDBPyConnection,
+            name: Optional[str],
+            broken: bool = False,
+    ) -> bool:
+        """One query has finished reading through *name*.
+
+        With *broken* the query failed: the view is found by no later query
+        and is dropped once nothing reads through it.  Returns False when
+        *name* is not a view kept here.
+        """
+        if not name:
+            return False
+        with self._lock:
+            entry = self._by_name.get(name)
+            if entry is None:
+                return False
+            entry.ref_count = max(0, entry.ref_count - 1)
+            if broken:
+                self._forget_body_locked(entry)
+                entry.broken = True
+            else:
+                # Idle from now: a read that took longer than the idle time
+                # leaves a view that was in use until this moment.
+                self._touch_locked(entry)
+            self._sweep_locked(con)
+            return True
+
+    def _touch_locked(self, entry: _KeptView) -> None:
+        self._tick += 1
+        entry.last_used = self._tick
+        now = self._time()
+        entry.expires_at = now if self.ttl_seconds <= 0 else now + self.ttl_seconds
+
+    def _forget_body_locked(self, entry: _KeptView) -> None:
+        if self._by_body.get(entry.body) is entry:
+            del self._by_body[entry.body]
+
+    def _in_use_locked(self, entry: _KeptView) -> bool:
+        """True when a query reads through *entry* or through a view over it."""
+        if entry.ref_count > 0:
+            return True
+        return any(e.source == entry.name and self._in_use_locked(e)
+                   for e in self._by_name.values())
+
+    def _drop_locked(self, con: duckdb.DuckDBPyConnection, entry: _KeptView) -> bool:
+        """Drop *entry* and the views made over it; False while one is read."""
+        if self._in_use_locked(entry):
+            return False
+        for over in [e for e in self._by_name.values() if e.source == entry.name]:
+            self._drop_locked(con, over)
+        try:
+            con.execute(f"DROP VIEW IF EXISTS {entry.name};")
+        except Exception:
+            pass
+        self._by_name.pop(entry.name, None)
+        self._forget_body_locked(entry)
+        if entry.pin is not None:
+            tombstones, dv_key = entry.pin
+            try:
+                tombstones.release(con, dv_key)
+            except Exception:
+                pass
+        return True
+
+    def _sweep_locked(self, con: duckdb.DuckDBPyConnection) -> None:
+        """Drop what is no longer to be kept; never a view a query reads
+        through.
+
+          1. A view whose query failed.
+          2. A view that has not been taken for ``ttl_seconds``.
+          3. Beyond ``capacity`` views, or ``max_chars`` of SELECT text, the
+             least recently used.
+        """
+        now = self._time()
+        for e in list(self._by_name.values()):
+            if e.name in self._by_name and (e.broken or now >= e.expires_at):
+                self._drop_locked(con, e)
+
+        def over() -> bool:
+            if len(self._by_name) > self.capacity:
+                return True
+            return self.max_chars > 0 and sum(
+                len(e.body) for e in self._by_name.values()) > self.max_chars
+
+        if not over():
+            return
+        for e in sorted(self._by_name.values(), key=lambda e: e.last_used):
+            if not over():
+                break
+            if e.name in self._by_name:
+                self._drop_locked(con, e)
+
+    def clear_registry(self) -> None:
+        """Forget every view *without* dropping any.
+
+        Called when the connection has been closed or replaced: its views
+        went with it.  A deletion-vector table held for a view went with it
+        too, and its ``TombstoneCache`` is told to forget in the same breath
+        (``DuckDBEngine._reset_connection``).
+        """
+        with self._lock:
+            self._by_name.clear()
+            self._by_body.clear()
+
+    def snapshot(self) -> List[Dict]:
+        """Diagnostics: a copy of what is held."""
+        with self._lock:
+            return [
+                {
+                    "name": e.name,
+                    "table_id": e.table_id,
+                    "version": e.version,
+                    "source": e.source,
+                    "dv_key": e.pin[1] if e.pin else None,
+                    "ref_count": e.ref_count,
+                    "last_used": e.last_used,
+                    "expires_at": e.expires_at,
+                    "broken": e.broken,
+                    "body_chars": len(e.body),
+                }
+                for e in self._by_name.values()
+            ]
+
 
 # (ParquetMetadataCache removed: was write-only dead weight.
 #  DuckDB's built-in enable_http_metadata_cache on the persistent connection

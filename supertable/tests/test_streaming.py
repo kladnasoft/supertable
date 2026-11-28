@@ -215,16 +215,23 @@ def test_handle_can_be_closed_early_without_leaking_views():
                         query="SELECT * FROM facts", source="sdk",
                         ).stream(role_name=D.ROLE, batch_rows=1_000)
     next(handle.batches())
-    views = list(handle._views)
+    views, kept = list(handle._views), list(handle._kept_views)
     handle.close()
 
     con = duck._shared_state().get("con")
-    assert con is not None and views
+    assert con is not None and (views or kept)
+    # a view that was this query's own is gone
     for v in views:
         left = con.execute(
             "SELECT count(*) FROM duckdb_views() WHERE view_name = ?", [v],
         ).fetchone()[0]
         assert left == 0, f"view {v} survived close()"
+    # a view the connection keeps for the next read (KeptViews) is handed
+    # back: nothing holds it, so it is read through again or dropped in turn
+    held = {entry["name"]: entry["ref_count"]
+            for entry in duck._shared_state()["kept_views"].snapshot()}
+    for v in kept:
+        assert held.get(v) == 0, f"view {v} is still held after close()"
 
 
 # --------------------------------------------------------------------------

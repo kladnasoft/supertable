@@ -96,11 +96,15 @@ def test_every_read_says_the_same_materialised_as_it_does_through_views(lake, mo
     through_views = [lake.read(sql) for sql in QUERIES]
     assert through_views[0] == [
         {"id": 1, "region": "eu"}, {"id": 2, "region": "apac"}, {"id": 3, "region": "eu"}]
+    # the reads through views left the views the connection keeps, and no table
+    tables, kept_views = _left_on_the_connection()
+    assert tables == 0 and 0 < kept_views <= settings.SUPERTABLE_DUCKDB_VIEW_CACHE_MAX
     _materialise(monkeypatch)
     # twice: the second read of a table on the connection is the one that failed
     for _ in range(2):
         assert [lake.read(sql) for sql in QUERIES] == through_views
-    assert _left_on_the_connection() == (0, 0)
+    # a materialised read leaves nothing of its own: no table, and no view more
+    assert _left_on_the_connection() == (0, kept_views)
 
 
 def test_a_role_reads_its_own_rows_and_columns_from_a_materialised_table(lake, monkeypatch):

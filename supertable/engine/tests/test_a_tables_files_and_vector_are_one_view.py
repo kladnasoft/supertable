@@ -347,6 +347,12 @@ def lake(tmp_path, monkeypatch, table):
         SUPERTABLE_DUCKDB_EXTERNAL_CACHE_SIZE="",
         SUPERTABLE_DUCKDB_MATERIALIZE="view",
     ))
+    # The connection keeps no view here, so that every read sends the views
+    # it reads through and they can be counted read by read.  What a
+    # connection keeps between reads is in
+    # test_a_tables_view_is_kept_between_reads.py.
+    monkeypatch.setattr(engine_duckdb, "settings", dataclasses.replace(
+        real_settings, SUPERTABLE_DUCKDB_VIEW_CACHE_MAX=0))
     engine_duckdb.reset_shared_duckdb_state()
     ec.reset_httpfs_configuration()
     yield SimpleNamespace(tmp=tmp_path, files=table.files, parts=table.parts)

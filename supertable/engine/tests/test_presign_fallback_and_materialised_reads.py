@@ -805,4 +805,9 @@ def test_the_default_is_still_a_view_under_the_reflections_own_name(lake):
     views = _reflection_views()
     assert any(name.startswith("st_") for name in views)
     handle.close()
-    assert _reflection_views() == []
+    # Nothing is a table afterwards either.  The view of these local files
+    # stays on the connection for the next read (KeptViews), held by nobody.
+    assert _reflection_tables() == []
+    assert _reflection_views() == views
+    assert [(entry["name"], entry["ref_count"])
+            for entry in engine._kept_views.snapshot()] == [(views[0], 0)]

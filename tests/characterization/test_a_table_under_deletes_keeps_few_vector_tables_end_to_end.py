@@ -97,7 +97,13 @@ def test_a_read_after_every_delete_keeps_the_cap_not_every_version(lake):
     assert len(entries) == cap
     assert names == {entry["table_name"] for entry in entries}
     assert len({entry["table_id"] for entry in entries}) == 1
-    assert all(entry["ref_count"] == 0 for entry in entries)
+    # No query reads now.  The newest version is held once, by the view the
+    # connection keeps of the table's current snapshot (KeptViews); the view
+    # of each snapshot before it went when the next was read, and with it
+    # what it held, so that the cap above counts every older version.
+    held = [entry for entry in entries if entry["ref_count"]]
+    assert [entry["ref_count"] for entry in held] == [1]
+    assert held[0]["last_used"] == max(entry["last_used"] for entry in entries)
     # ... and a read still sees every delete
     assert _count(lake.name, "orders") == ROWS - deletes
 

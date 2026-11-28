@@ -12,10 +12,16 @@ Here the real writer writes and deletes and the real reader reads, over the
 hermetic fake Redis.  What is checked is that every read is right, for the
 administrator and for a role with a column list and a row filter, and what is
 counted is what the reading thread's connection is sent.
+
+The connection keeps no view here (``SUPERTABLE_DUCKDB_VIEW_CACHE_MAX=0``), so
+that every read sends the views it reads through and what a read makes can be
+counted read by read.  What a connection keeps between reads is in
+``test_a_tables_view_is_kept_between_reads_end_to_end.py``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import uuid
 from types import SimpleNamespace
@@ -23,6 +29,7 @@ from types import SimpleNamespace
 import polars as pl
 import pytest
 
+from supertable.config.settings import settings
 from supertable.data_reader import DataReader, Status
 from supertable.data_writer import DataWriter
 from supertable.engine import duckdb as engine_duckdb
@@ -68,7 +75,9 @@ def _region(i: int) -> str:
 
 
 @pytest.fixture
-def lake(hermetic_fakeredis):
+def lake(hermetic_fakeredis, monkeypatch):
+    monkeypatch.setattr(engine_duckdb, "settings", dataclasses.replace(
+        settings, SUPERTABLE_DUCKDB_VIEW_CACHE_MAX=0))
     engine_duckdb.reset_shared_duckdb_state()
     name = f"oneview_{uuid.uuid4().hex[:10]}"
     SuperTable(name, ORG)

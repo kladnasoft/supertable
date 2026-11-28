@@ -13,6 +13,12 @@ and the real reader reads, over the hermetic fake Redis.  Every read of the
 shape is compared with the same read under ``fullscan``, which hands every
 file over as listed: the rows, their order and the columns have to be the
 same.  What the engine was handed is taken from the statement it was sent.
+
+The connection keeps no view here (``SUPERTABLE_DUCKDB_VIEW_CACHE_MAX=0``):
+every read then sends the view it reads through, and the order of the files
+can be read off it.  A read through a kept view is handed the same files in
+the same order, since a view is found by its files in their order
+(``test_a_tables_view_is_kept_between_reads_end_to_end.py``).
 """
 
 from __future__ import annotations
@@ -76,6 +82,8 @@ class _Recording:
 
 @pytest.fixture
 def lake(hermetic_fakeredis, monkeypatch):
+    monkeypatch.setattr(engine_duckdb, "settings", dataclasses.replace(
+        settings, SUPERTABLE_DUCKDB_VIEW_CACHE_MAX=0))
     engine_duckdb.reset_shared_duckdb_state()
     processing._STATS_CACHE.clear()
     processing.forget_stats_derived()
