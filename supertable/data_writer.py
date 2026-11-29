@@ -46,6 +46,7 @@ from supertable.processing import (
     write_parquet_and_collect_resources,
     compact_resources,
     compact_tombstones,
+    undrained_vector,
     should_compact_small_files,
     select_small_files_to_merge,
     count_small_files,
@@ -281,6 +282,38 @@ class DataWriter:
         "timestamp": "Datetime",
         "binary":    "Binary",
     }
+
+    def _reserve_rowids_above(self, simple_name: str, count: int, floor: int) -> tuple[int, bool]:
+        """Reserve *count* contiguous row ids, all above *floor*.
+
+        *floor* is the highest row id the table's snapshot records as ever
+        reserved; the caller holds the table's lock.  Returns ``(start,
+        behind)``: the first id of the block, and whether the counter was
+        behind the floor.
+
+        One more reservation is enough unless the counter is behind: it has
+        counted every id that came from it, so what it hands out now is above
+        them all.  When that block is not above the floor either, the counter
+        was lost: a block that reaches past the floor is reserved and its
+        tail used, which also leaves the counter where it belongs.  Each
+        reservation is one INCRBY, the block it returns is this writer's
+        alone, and only ids above the floor are used, whatever other writers
+        reserve meanwhile: they find this write's ids under their own floor.
+
+        Made with ``reserve_rowids`` alone, so that a catalog that stands in
+        for ``RedisCatalog`` needs nothing new.
+        """
+        org, sup = self.super_table.organization, self.super_table.super_name
+        start = int(self.catalog.reserve_rowids(org, sup, simple_name, count))
+        if start > floor:
+            return start, False
+        # The ids between this block's end and the floor: none when the block
+        # reaches past the floor itself.  Never negative: only ids of the
+        # block reserved next are used, and an id below its start may be
+        # another writer's, reserved between the two.
+        short = max(0, floor - (start + count - 1))
+        start = int(self.catalog.reserve_rowids(org, sup, simple_name, short + count))
+        return start + short, True
 
     def _build_compact_model_df(
         self, new_resources: list, last_snapshot: dict,
@@ -591,6 +624,41 @@ class DataWriter:
             last_simple_table, last_simple_table_path = simple_table.get_simple_table_snapshot()
             mark("snapshot")
 
+            # --- Row ids above every id the table has handed out ---------------
+            # The ids were reserved from the Redis counter before the lock.
+            # The snapshot records the highest id ever reserved for the table,
+            # and it is the table: a counter that is behind it (the key was
+            # lost, evicted or restored from an older copy) hands out ids that
+            # rows of the table already have.  Two rows with one id are one
+            # row to the deletion vector, which knows rows by their id alone:
+            # deleting either hides both.  So ids at or below the mark are not
+            # used; a new range is reserved above it.  (A range can also be
+            # below the mark for no fault at all, when another writer reserved
+            # later and committed first.  It is given up the same way: which of
+            # the two it is cannot be told from here.)
+            if not delete_only and incoming_rows > 0:
+                _mark = row_identity.snapshot_watermark(last_simple_table)
+                if _mark is not None and start_rowid <= _mark:
+                    start_rowid, _behind = self._reserve_rowids_above(
+                        simple_name, incoming_rows, _mark)
+                    dataframe = dataframe.with_columns(
+                        polars.int_range(
+                            start_rowid, start_rowid + incoming_rows, dtype=polars.Int64
+                        ).alias("__rowid__")
+                    )
+                    if _behind:
+                        logger.warning(lp(
+                            f"the row-id counter of '{simple_name}' was behind the "
+                            f"table's high-water mark {_mark} and has been raised; "
+                            f"this write's rows are numbered from {start_rowid}"
+                        ))
+                    else:
+                        logger.debug(lp(
+                            f"row ids reserved again above the high-water mark {_mark}: "
+                            f"from {start_rowid}"
+                        ))
+                    mark("rowid_above_mark")
+
             # --- Detect overlaps ----------------------------------------------
             # The candidates are used below only when there are overwrite
             # columns to match on.  Without them the step still records its
@@ -767,9 +835,15 @@ class DataWriter:
                 new_resources = []
                 sunset_files = set()
 
-                # Load the current deletion-vector once: used both to exclude
-                # already-tombstoned rows from this write's deletes (below) and,
-                # via prev_df, to extend the vector without a second read.
+                # The current deletion-vector, loaded once and only by a write
+                # that needs it: to exclude already-tombstoned rows from this
+                # write's deletes and, via prev_df, to extend the vector without
+                # a second read (below, once the write is known to delete
+                # anything), or to drain it (Phase A, which loads it when no
+                # one has).  A write that deletes nothing and drains nothing
+                # carries the pointer forward and never opens the vector: an
+                # append from a process that had not written the table read
+                # every part of it, under the table's lock, to use none.
                 # required=True: a DV that exists but cannot be read must abort
                 # the write, never be treated as empty — silently dropping the
                 # carried-forward vector would resurrect previously deleted rows.
@@ -778,12 +852,7 @@ class DataWriter:
                 # (seeded below after the pointer is pinned), so this is a hit
                 # with no storage round-trip.  required=True preserves the
                 # carry-forward safety on a genuine miss (abort, never truncate).
-                prev_dv_df = (
-                    stale_dv_df if stale_dv_df is not None
-                    else (load_tombstone(prev_tombstone_path, allow_cache=True,
-                                         required=True, profiler=profiler)
-                          if prev_tombstone_path else None)
-                )
+                prev_dv_df = stale_dv_df
                 # 1. Identify which existing rows this write deletes/replaces.
                 #    overwrite_columns drives the anti-join key (delete + upsert);
                 #    pure appends (no overwrite_columns) tombstone nothing.  The
@@ -818,6 +887,11 @@ class DataWriter:
                 # case.  Only run it when this write tombstones anything —
                 # a pure append has no pairs to filter.
                 dv_excluded = 0
+                if (new_delete_pairs.height and prev_dv_df is None
+                        and prev_tombstone_path):
+                    prev_dv_df = load_tombstone(
+                        prev_tombstone_path, allow_cache=True, required=True,
+                        profiler=profiler)
                 if (new_delete_pairs.height and prev_dv_df is not None
                         and ROWID_COL in prev_dv_df.columns):
                     dv_excluded = prev_dv_df.height
@@ -1012,6 +1086,7 @@ class DataWriter:
                 _cio_br0 = profiler.counts.get("bytes_read", 0)
                 _live_before = len(post_write_resources)
                 _tomb_phase_ran = False
+                _drained_this_write = False
                 _tomb_removed = 0
                 _tomb_files_touched = 0
                 _tomb_files_written = 0
@@ -1027,23 +1102,25 @@ class DataWriter:
                     dv_to_drain = combined_tombstone_df
                     if dv_to_drain is None and tombstone_path:
                         # Pure carry-forward: the pointer is unchanged, so the
-                        # live vector is exactly the one already loaded at the
-                        # top of this block — reuse it instead of a second
-                        # storage read (fall back to a read only if it wasn't
-                        # loaded, which shouldn't happen when tombstone_path is
-                        # set, but stays correct if it ever does).
-                        dv_to_drain = (
-                            prev_dv_df
-                            if prev_dv_df is not None
-                            else load_tombstone_parts(
-                                tombstone_parts(tombstone_path), profiler=profiler)
-                        )
+                        # live vector is the one this write found.  It is in
+                        # hand when the write had pairs to check against it
+                        # (and found them all tombstoned already) or a
+                        # newer_than to compute; otherwise it is loaded here,
+                        # from this process's memory when it wrote the table
+                        # last.  required: every part, or no drain — and no
+                        # merge after it of files the vector still names.
+                        if prev_dv_df is None:
+                            prev_dv_df = load_tombstone(
+                                tombstone_path, allow_cache=True, required=True,
+                                profiler=profiler)
+                        dv_to_drain = prev_dv_df
                     if dv_to_drain is not None and dv_to_drain.height > 0:
                         # footer_md_out: the footers of the files both phases
                         # write join the incoming file's in footer_md_cache, so
                         # step 6 and the schema below read none of them back.
                         # Each was fetched whole for step 6, and once more for
                         # the schema when files were merged, under this lock.
+                        _not_drained: list = []
                         removed, tomb_new, tomb_sunset = compact_tombstones(
                             snapshot=last_simple_table,
                             tombstone_df=dv_to_drain,
@@ -1052,11 +1129,23 @@ class DataWriter:
                             table_config=table_config,
                             profiler=profiler,
                             footer_md_out=footer_md_cache,
+                            left_out=_not_drained,
                         )
                         new_resources.extend(tomb_new)
                         sunset_files |= tomb_sunset
-                        tombstone_path = None  # deletion-vector fully consumed
-                        tombstone_rows = 0
+                        # The vector is consumed, apart from the pairs whose
+                        # rows were not where it said: those stay the table's
+                        # vector, or the rows come back (undrained_vector).
+                        tombstone_path, combined_tombstone_df = undrained_vector(
+                            _not_drained, tombstone_dir, compression_level,
+                            profiler=profiler, drained=dv_to_drain,
+                            pointer=tombstone_path,
+                            earlier=prev_dv_df, earlier_pointer=prev_tombstone_path)
+                        tombstone_rows = (
+                            combined_tombstone_df.height
+                            if combined_tombstone_df is not None else 0
+                        )
+                        _drained_this_write = True
                         _tomb_phase_ran = True
                         _tomb_removed = removed
                         _tomb_files_touched = len(tomb_sunset)
@@ -1082,7 +1171,8 @@ class DataWriter:
                 # the vector was fully consumed this write (tombstone_path is None).
                 cache_tombstone(
                     tombstone_path,
-                    combined_tombstone_df if combined_tombstone_df is not None else prev_dv_df,
+                    combined_tombstone_df if (combined_tombstone_df is not None
+                                              or _drained_this_write) else prev_dv_df,
                 )
                 mark("compact_tombstones")
 
@@ -1678,6 +1768,9 @@ class DataWriter:
             footer_md_cache: dict = {}
 
             should_run_tombstones = tombstone_rows > 0
+            # The pairs the drain could not take out (compact_tombstones'
+            # ``left_out``): they stay the table's vector.
+            tomb_not_drained: list = []
             if should_run_tombstones:
                 tomb_compacted_rows, tomb_new_resources, tomb_sunset = compact_tombstones(
                     snapshot=last_simple_table,
@@ -1686,6 +1779,7 @@ class DataWriter:
                     compression_level=compression_level,
                     table_config=table_config,
                     footer_md_out=footer_md_cache,
+                    left_out=tomb_not_drained,
                 )
                 logger.info(lp(
                     f"tombstone compaction removed {tomb_compacted_rows} rows "
@@ -1756,13 +1850,32 @@ class DataWriter:
             result["sunset_files"] = len(all_sunset)
             result["total_rows_written"] = small_total_rows
 
+            # The vector the drain leaves.  None for every table whose pairs
+            # name the file their row is in: the dead rows are off the disk
+            # and the pointer is cleared.  Pairs whose rows were not where the
+            # vector said are not dropped with it: they stay the table's
+            # vector (undrained_vector).  Worked out before the short-circuit
+            # below, because a vector that changed is something to commit
+            # even when no file was rewritten (a pair that is kept under
+            # TOMBSTONE_NO_FILE because its row is not in the file it named).
+            tombstone_after, tombstone_after_df = tombstone_path, tombstone_df
+            if should_run_tombstones:
+                tombstone_after, tombstone_after_df = undrained_vector(
+                    tomb_not_drained,
+                    os.path.join(simple_table.simple_dir, "tombstone"),
+                    compression_level,
+                    drained=tombstone_df,
+                    pointer=tombstone_path,
+                )
+            vector_changed = tombstone_after is not tombstone_path
+
             # Short-circuit: nothing to do, skip the snapshot rewrite
             # and the leaf-CAS / root-bump / mirror path. BUT do
             # NOT return here — execution must fall through to the
             # ``finally`` (which releases the lock) AND the monitoring
             # + audit emission blocks after the try/finally so the
             # compaction attempt is still observable.
-            if not all_new_resources and not all_sunset:
+            if not all_new_resources and not all_sunset and not vector_changed:
                 result["files_after"] = files_before
                 result["duration"] = round(time.time() - t0, 6)
                 result["timings"] = {k: round(v, 6) for k, v in timings.items()}
@@ -1785,11 +1898,15 @@ class DataWriter:
                     }
 
                 # Clear the deletion-vector pointer now that the dead rows
-                # have been physically dropped. ``simple_table.update`` writes
-                # the updated snapshot (with tombstone=None) below.
+                # have been physically dropped (or set it to what the drain
+                # left, see above). ``simple_table.update`` writes the updated
+                # snapshot below.
                 if should_run_tombstones:
-                    last_simple_table["tombstone"] = None
-                    last_simple_table["tombstone_rows"] = 0
+                    last_simple_table["tombstone"] = tombstone_after
+                    last_simple_table["tombstone_rows"] = (
+                        tombstone_after_df.height
+                        if tombstone_after_df is not None else 0
+                    )
 
                 # Carry forward + extend the external column-statistics parquet
                 # for the compacted file set: drop rows of every sunset file and
@@ -1840,9 +1957,19 @@ class DataWriter:
                 #      pre-compaction schema is the right answer.
                 #   2. Empty frame — last resort, only on a pre-compaction
                 #      schema that's already empty / missing.
-                model_df = self._build_compact_model_df(
-                    all_new_resources, last_simple_table,
-                    footer_md_cache=footer_md_cache,
+                #
+                # A compaction that wrote no file (only the deletion vector
+                # changed, or files were only retired) has no file to take a
+                # schema from, and keeps the snapshot's as it is (``None``).
+                # Rebuilt from the snapshot's type names it lost what a name
+                # does not carry: a timestamp's zone and unit, a decimal's
+                # scale, every list and struct column.
+                model_df = (
+                    self._build_compact_model_df(
+                        all_new_resources, last_simple_table,
+                        footer_md_cache=footer_md_cache,
+                    )
+                    if all_new_resources else None
                 )
 
                 new_snapshot_dict, new_snapshot_path = simple_table.update(

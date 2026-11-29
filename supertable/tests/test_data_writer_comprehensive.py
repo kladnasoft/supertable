@@ -287,8 +287,14 @@ def writer(fake_storage, fake_catalog, fake_monitor):
         mock_resolve.side_effect = _resolve_passthrough
         # identify_all_rowids (delete-all path) returns (file, __rowid__) pairs.
         mock_delete_all.return_value = []
-        # build_tombstone_file returns (tombstone_path, combined_df).
-        mock_build_tombstone.return_value = ("/d/tombstone/t.parquet", None)
+        # build_tombstone_file returns (tombstone_path, combined_df): no vector
+        # and no frame for a write that deletes nothing from a table that has
+        # none.  (This used to answer with the path of a vector no file stood
+        # behind.  The snapshot is one object for every write here, so the
+        # next write found that path in it, and a vector the snapshot names
+        # and the storage does not have now fails the write instead of being
+        # taken for an empty one.)
+        mock_build_tombstone.return_value = (None, None)
 
         from supertable.data_writer import DataWriter
         dw = DataWriter.__new__(DataWriter)

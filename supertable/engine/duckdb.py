@@ -34,6 +34,7 @@ from supertable.engine.engine_common import (
     create_tombstone_view,
     reflection_view_select,
     tombstone_select,
+    source_has_no_rowid,
     vector_parts,
     widen_projection_for_row_filter,
     TombstoneCache,
@@ -273,6 +274,8 @@ class _Database:
                 st["tombstone_cache"] = TombstoneCache(
                     settings.SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE,
                     settings.SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC,
+                    incremental=bool(getattr(
+                        settings, "SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_INCREMENTAL", True)),
                 )
             if st.get("kept_views") is None:
                 # Views kept between queries, on the same connection as those
@@ -982,6 +985,7 @@ class DuckDBEngine:
                 dv_table = self._tombstone_cache.acquire(
                     con, cache_key, tomb_path,
                     storage=self.storage, presigned=tried_presign,
+                    parts_key=getattr(tomb_def, "parts_key", None),
                 )
                 if dv_table:
                     acquired_dv_keys.append(cache_key)
@@ -1018,10 +1022,28 @@ class DuckDBEngine:
                         continue
 
                 name = free_name(view, lambda suffix: f"{table_name}_{suffix}")
-                used_presign = create_reflection_view_with_presign_retry(
-                    con, self.storage, name, files, cols, log_prefix,
-                    column_types=alias_to_column_types.get(alias), over=over,
-                )
+                try:
+                    used_presign = create_reflection_view_with_presign_retry(
+                        con, self.storage, name, files, cols, log_prefix,
+                        column_types=alias_to_column_types.get(alias), over=over,
+                    )
+                except duckdb.BinderException as e:
+                    if not (dv_table or parts) or not source_has_no_rowid(e, table_name):
+                        raise
+                    # None of the files this read was given has row ids, so
+                    # none of their rows is named by the vector: the view is
+                    # made without it (``source_has_no_rowid``).  It is this
+                    # query's own and is not kept.
+
+                    def over(select, _name=table_name):
+                        return tombstone_select(
+                            f"({select}) AS {_name}", _name, expose_rowid=expose_rowid)
+
+                    used_presign = create_reflection_view_with_presign_retry(
+                        con, self.storage, name, files, cols, log_prefix,
+                        column_types=alias_to_column_types.get(alias), over=over,
+                    )
+                    body = None
                 if (body is not None and not used_presign and keeper.keep(
                         con, name, body,
                         table_id=kept_view_table_id(files),
@@ -1087,6 +1109,7 @@ class DuckDBEngine:
             dv_table = self._tombstone_cache.acquire(
                 con, cache_key, tomb_path,
                 storage=self.storage, presigned=tried_presign,
+                parts_key=getattr(tomb_def, "parts_key", None),
             )
             if dv_table:
                 acquired_dv_keys.append(cache_key)

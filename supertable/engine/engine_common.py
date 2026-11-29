@@ -10,7 +10,7 @@ import time
 import weakref
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import duckdb
@@ -2232,8 +2232,11 @@ def tombstone_select(
 
     if dv_table:
         # Cached deletion-vector: anti-join the already-materialised table.
-        # Semantically identical to the inline subquery below — the table is
-        # exactly `SELECT DISTINCT __rowid__ FROM read_parquet(...)`.
+        # Semantically identical to the inline subquery below — the table
+        # holds the row ids of `SELECT DISTINCT __rowid__ FROM
+        # read_parquet(...)` (one of them more than once when a later part
+        # names it again and the table was built from an earlier version's,
+        # which an anti-join does not notice; see TombstoneCache).
         return (
             f"SELECT {live_cols} FROM {source} "
             f"ANTI JOIN {dv_table} AS __dv__ "
@@ -2247,6 +2250,27 @@ def tombstone_select(
             f"ON {source_name}.{rid} = __dv__.{rid}"
         )
     return f"SELECT {live_cols} FROM {source}"
+
+
+def source_has_no_rowid(error: BaseException, source_name: str) -> bool:
+    """True when *error* is DuckDB saying that *source_name* has no ``__rowid__``.
+
+    A view that anti-joins the deletion vector names the source's
+    ``__rowid__``, and DuckDB refuses to bind it when the source has no such
+    column: every file the read was given was written before row ids existed
+    (a file that has the column gives it to the whole reflection, which
+    unions its files by name).  Such a read used to fail.  It needs no vector:
+    the writer makes a pair of the vector only from a row it reads with its
+    row id, so no row of those files is named by it, and the caller makes
+    the view without the anti-join.
+
+    Only this one refusal counts, word for word and about this source; any
+    other error, and this one about anything else, is raised as it was.
+    """
+    return (
+        isinstance(error, duckdb.BinderException)
+        and f'"{source_name}" does not have a column named "{ROWID_COL}"' in str(error)
+    )
 
 
 def vector_parts(tombstone_def) -> List[str]:
@@ -2330,20 +2354,37 @@ def create_tombstone_view(
     """
     tomb_parts = vector_parts(tombstone_def)
 
+    def _without_the_vector() -> None:
+        # The source has no __rowid__: none of its rows is named by the
+        # vector (``source_has_no_rowid``).
+        select = tombstone_select(source_table, source_table, expose_rowid=expose_rowid)
+        con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
+
     if not dv_table and tomb_parts:
         def _inline(parts: List[str]) -> None:
             select = tombstone_select(
                 source_table, source_table, parts=parts, expose_rowid=expose_rowid)
             con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
 
-        return read_vector_parts_with_presign_retry(
-            con, storage, tomb_parts, _inline, presigned=presigned,
-            what=f"deletion vector of {view_name}", log_prefix=log_prefix,
-        )
+        try:
+            return read_vector_parts_with_presign_retry(
+                con, storage, tomb_parts, _inline, presigned=presigned,
+                what=f"deletion vector of {view_name}", log_prefix=log_prefix,
+            )
+        except duckdb.BinderException as e:
+            if not source_has_no_rowid(e, source_table):
+                raise
+            _without_the_vector()
+            return False
 
     select = tombstone_select(
         source_table, source_table, dv_table=dv_table, expose_rowid=expose_rowid)
-    con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
+    try:
+        con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
+    except duckdb.BinderException as e:
+        if not dv_table or not source_has_no_rowid(e, source_table):
+            raise
+        _without_the_vector()
     return False
 
 
@@ -2408,6 +2449,10 @@ class _DVCacheEntry:
     ref_count: int = 0       # in-flight queries currently anti-joining it
     last_used: int = 0       # monotonic tick — per-table LRU ordering
     expires_at: float = 0.0  # idle deadline; refreshed on every acquire
+    # The bare storage keys of the parts this table holds the rows of, in the
+    # vector's order; None when the caller did not say (the table is then
+    # never built upon).
+    parts: Optional[Tuple[str, ...]] = None
 
 
 def dv_table_name(cache_key: str) -> str:
@@ -2500,6 +2545,23 @@ class TombstoneCache:
     tables queried within the TTL window times ``capacity`` versions each,
     reclaimed by the idle TTL or by a connection reset.
 
+    **A version is built from the one before it.**  A delete adds a part to
+    the end of a vector's list of parts, and the key of the new version is
+    new: built from nothing, its table is every part read again and every row
+    id hashed again, at each delete (160 ms for a vector of a million rows,
+    and a request to the store for each of up to a hundred parts).  The parts
+    are immutable, so a table held for a version whose parts are the FIRST
+    parts of the new one is the new vector short of the parts added since:
+    the new table is that table's rows and the rows of those parts, and only
+    those parts are read (``_extend_locked``).  This is done only when the
+    caller names the parts (*parts_key*) and one list is, part for part, the
+    start of the other; a checkpoint, a reclaim or a drain makes a list that
+    starts otherwise, and its table is built from its parts.  The set of row
+    ids in the table is the same either way.  A row id that a later part
+    names again is in the table more than once, which an anti-join does not
+    notice (the writer's parts do not name a row id twice).
+    ``incremental=False`` builds every version from its parts.
+
     Thread-safe: every registry mutation and the DDL it triggers is guarded
     by an internal lock.  The lock is only ever acquired *after* an engine's
     own connection lock, never before, so the two compose without deadlock.
@@ -2511,9 +2573,11 @@ class TombstoneCache:
             ttl_seconds: int = 0,
             *,
             time_fn: Callable[[], float] = time.monotonic,
+            incremental: bool = True,
     ):
         self.capacity = capacity
         self.ttl_seconds = ttl_seconds
+        self.incremental = incremental
         self._time = time_fn
         self._lock = threading.Lock()
         self._registry: Dict[str, _DVCacheEntry] = {}   # cache_key -> entry
@@ -2537,6 +2601,7 @@ class TombstoneCache:
             duckdb_path: Optional[str],
             storage=None,
             presigned: bool = False,
+            parts_key=None,
     ) -> Optional[str]:
         """Return the DV table name for *cache_key*, materialising it on miss,
         refreshing its idle TTL, and incrementing its ref count.  Returns
@@ -2549,6 +2614,12 @@ class TombstoneCache:
         *presigned* says the query's data files already needed them.  The
         table stays keyed by the stable path: a presigned URL changes with
         every signature and names the same parts.
+
+        *parts_key* names the parts of *duckdb_path* by their bare storage
+        keys, one for each and in the same order.  With it, a table held for
+        an earlier version of the same vector is built upon and only the
+        parts added since are read (see the class).  Without it, or when it
+        does not match *duckdb_path* part for part, every part is read.
         """
         if not self.enabled or not cache_key or not duckdb_path:
             return None
@@ -2570,14 +2641,20 @@ class TombstoneCache:
                         f"SELECT DISTINCT {rid} FROM read_parquet([{files_sql}]);"
                     )
 
-                read_vector_parts_with_presign_retry(
-                    con, storage, _parts, _materialise, presigned=presigned,
-                    what=f"deletion vector {table_name}",
-                )
+                named = self._named_parts(parts_key, duckdb_path, _parts)
+                earlier = self._held_start_of_locked(named, dv_table_id(cache_key))
+                if earlier is None or not self._extend_locked(
+                        con, table_name, earlier, _parts[len(earlier.parts):],
+                        storage, presigned):
+                    read_vector_parts_with_presign_retry(
+                        con, storage, _parts, _materialise, presigned=presigned,
+                        what=f"deletion vector {table_name}",
+                    )
                 entry = _DVCacheEntry(
                     table_name=table_name,
                     cache_key=cache_key,
                     table_id=dv_table_id(cache_key),
+                    parts=named,
                 )
                 self._registry[cache_key] = entry
 
@@ -2587,6 +2664,99 @@ class TombstoneCache:
             entry.expires_at = self._deadline()   # refresh idle TTL on access
             self._sweep_locked(con)
             return entry.table_name
+
+    def _named_parts(self, parts_key, duckdb_path, parts: List[str]) -> Optional[Tuple[str, ...]]:
+        """*parts_key* as a tuple when it names *parts* one for one, else None.
+
+        None means the table is built from its parts and is not built upon:
+        nothing is inferred from a key that does not line up with the paths
+        that are read.
+        """
+        if not self.incremental or parts_key is None or isinstance(parts_key, (str, bytes)):
+            return None
+        try:
+            named = tuple(parts_key)
+        except TypeError:
+            return None
+        given = 1 if isinstance(duckdb_path, str) else len(duckdb_path or [])
+        if not named or len(named) != given or len(named) != len(parts):
+            return None
+        if not all(isinstance(x, str) and x for x in named):
+            return None
+        return named
+
+    def _held_start_of_locked(
+            self, named: Optional[Tuple[str, ...]], table_id: str,
+    ) -> Optional[_DVCacheEntry]:
+        """The held table whose parts are the first parts of *named*, the longest such.
+
+        Part for part and in order, and shorter than *named*: nothing else is
+        a version this one extends.  (A list that is longer, or differs
+        anywhere, is another vector: a checkpoint, a reclaim and a drain each
+        write a list that starts with a new file.)  Only the versions of the
+        same table are looked at (*table_id*): the parts of another table's
+        vector are other files.
+        """
+        if not named:
+            return None
+        best = None
+        for held in self._registry.values():
+            if held.table_id != table_id:
+                continue
+            n = len(held.parts) if held.parts else 0
+            if 0 < n < len(named) and named[:n] == held.parts and (
+                    best is None or n > len(best.parts)):
+                best = held
+        return best
+
+    def _extend_locked(
+            self,
+            con: duckdb.DuckDBPyConnection,
+            table_name: str,
+            earlier: _DVCacheEntry,
+            added: List[str],
+            storage,
+            presigned: bool,
+    ) -> bool:
+        """Create *table_name* as *earlier*'s rows and the rows of the parts *added*.
+
+        Only *added* is read.  A part that cannot be read raises, as it does
+        when a table is built from its parts: nothing is registered, and no
+        read goes on without the part.  False when *earlier*'s table is not
+        there after all: nothing was created, the entry that named it is
+        forgotten, and the caller builds the table from its parts.
+        """
+        rid = quote_if_needed(ROWID_COL)
+
+        class _EarlierTableGone(Exception):
+            """Raised in place of DuckDB's own error, whose text quotes the
+            statement: table names and paths in which the presign retry can
+            read a store's refusal (it looks for 403 and the like)."""
+
+        def _extend(parts: List[str]) -> None:
+            files_sql = ", ".join(f"'{escape_parquet_path(x)}'" for x in parts)
+            try:
+                con.execute(
+                    f"CREATE TABLE IF NOT EXISTS {table_name} AS "
+                    f"SELECT {rid} FROM {earlier.table_name} "
+                    f"UNION ALL SELECT DISTINCT {rid} FROM read_parquet([{files_sql}]);"
+                )
+            except duckdb.CatalogException:
+                raise _EarlierTableGone() from None
+
+        try:
+            read_vector_parts_with_presign_retry(
+                con, storage, added, _extend, presigned=presigned,
+                what=f"deletion vector {table_name}",
+            )
+        except _EarlierTableGone:
+            logger.warning(
+                f"[duckdb.dv] the table {earlier.table_name} of an earlier version of a "
+                f"deletion vector is gone from its connection; {table_name} is built from "
+                f"its parts")
+            self._registry.pop(earlier.cache_key, None)
+            return False
+        return True
 
     def release(
             self,

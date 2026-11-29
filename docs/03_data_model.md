@@ -83,7 +83,7 @@ Source: [snapshot construction and update](../supertable/simple_table.py).
 
 For non-delete writes, Redis reserves an integer range before acquiring the table lock. The writer assigns these values to `__rowid__` as `Int64` and sets `__timestamp__` to the write's current UTC time. Supplying columns with those names does not preserve their incoming values. Failed or filtered writes can leave gaps in allocated IDs.
 
-Overwrite keys identify existing rows to retire. An overwrite produces new data files plus deletion-vector rows with columns `file` and `__rowid__`. Reads apply the deletion vector to hide retired rows. A table's logical row-count estimate is:
+Overwrite keys identify existing rows to retire. An overwrite produces new data files plus deletion-vector rows with columns `__file__` and `__rowid__`. Reads apply the deletion vector to hide retired rows. A table's logical row-count estimate is:
 
 ```text
 max(0, sum(resource.rows) - tombstone_rows)
@@ -91,7 +91,7 @@ max(0, sum(resource.rows) - tombstone_rows)
 
 This is the formula used by the metadata summary and the row-identity helper. It is based on metadata, not a fresh count of visible rows.
 
-`rowid_high_watermark` is carried forward and raised to cover newly reserved ranges. OData identity checks reject a missing or negative watermark and a live-row count larger than the watermark. This is a metadata consistency check; it does not scan all row IDs to prove uniqueness.
+`rowid_high_watermark` is carried forward and raised to cover newly reserved ranges. It is also the floor for new row IDs: a write whose reserved range does not start above the mark of the snapshot it finds under the table lock gives the range up and reserves another; when that one does not start above the mark either the counter is behind it, and a range that reaches past the mark is reserved and its tail used, which leaves the counter above the mark (`DataWriter._reserve_rowids_above`, made of `reserve_rowids` alone). The deletion vector and every read know a row by its ID alone, so two rows with one ID are one row to a delete; a counter key that was lost, evicted, or restored from an older copy would otherwise hand out IDs the table's rows already have. A range can also be below the mark when another writer reserved later and committed first; it is given up the same way. A table whose snapshot has no watermark (written before the watermark existed) is not protected until its next insert records one. OData identity checks reject a missing or negative watermark and a live-row count larger than the watermark. This is a metadata consistency check; it does not scan all row IDs to prove uniqueness.
 
 Sources: [row allocation and mutations](../supertable/data_writer.py), [deletion-vector format](../supertable/processing.py), [identity checks](../supertable/odata/row_identity.py).
 

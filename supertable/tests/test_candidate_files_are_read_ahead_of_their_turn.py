@@ -13,12 +13,16 @@ Reading ahead is a faster way to the same frames and never anything else:
   * a file's frame is used for that file, in its turn, whichever read
     finishes first;
   * every file that can be read is read once, by ``_read_parquet_safe``, with
-    the arguments it always had;
+    the arguments it always had, and asked that the file be there
+    (``must_exist``): the files are the ones the table's snapshot names;
   * a read that did not return its file while others were on their way is
-    not believed, whether it failed or found no file: ``_read_parquet_safe``
-    takes a file that cannot be read for one that is not there, and a local
-    ``stat`` that fails says "not there" too.  The caller reads the file
-    again itself, alone, and the files after it one by one;
+    not believed, whether it failed or found no file: a store asked for
+    several files at once may refuse some, and a local ``stat`` that fails
+    says "not there".  The caller reads the file again itself, alone, and
+    the files after it one by one;
+  * what the caller's own read finds is final: a file that cannot be read,
+    or is not there, ends the write.  It used to be taken for a file with
+    nothing in it, and an upsert then left the row it replaced in the table;
   * what a read raises that is not caught is raised when its file's turn
     comes, not before, with what the read had counted;
   * a read is counted when its file is used;
@@ -114,8 +118,8 @@ class Reads:
         self.raises = {}
         self.fails_on_a_thread = set()        # these fail unless the caller reads them itself
         self.absent_on_a_thread = set()       # these are "not there" unless the caller reads them itself
-        self.before = {}                      # path -> called with ``required`` once its read has started
-        self.required = []                    # (path, thread name, required)
+        self.before = {}                      # path -> called with ``must_exist`` once its read has started
+        self.must_exist = []                  # (path, thread name, must_exist)
         self._late = late                     # path -> seconds the read takes
 
     def started(self, path) -> threading.Event:
@@ -127,10 +131,10 @@ class Reads:
         gate = self._gates[path] = threading.Event()
         return gate
 
-    def __call__(self, path, profiler=None, file_size=0, columns=None, required=False):
+    def __call__(self, path, profiler=None, file_size=0, columns=None, required=False, must_exist=False):
         with self._lock:
             self.calls.append((path, file_size, columns, threading.current_thread().name))
-            self.required.append((path, threading.current_thread().name, required))
+            self.must_exist.append((path, threading.current_thread().name, must_exist))
             self.at_once += 1
             self.most_at_once = max(self.most_at_once, self.at_once)
             self.at_once_when_started.append(self.at_once)
@@ -142,13 +146,13 @@ class Reads:
             if self._late is not None:
                 time.sleep(self._late(path))
             if path in self.before:
-                self.before[path](required)
+                self.before[path](must_exist)
             if path in self.raises:
                 raise self.raises[path]
             if path in self.fails_on_a_thread and threading.current_thread().name != MAIN:
                 raise RuntimeError(f"503 slow down: {path}")
             if path in self.absent_on_a_thread and threading.current_thread().name != MAIN:
-                return None
+                raise proc.SnapshotFileMissing(f"{path}: not found")
             if profiler is not None:
                 profiler.add("files_read", 1)
                 profiler.add("bytes_read", file_size if type(file_size) is int else 0)
@@ -214,8 +218,8 @@ class TestHowManyAtATime:
     def test_what_is_chosen_as_it_ships(self):
         """Two at a time on a local disk, where it was measured and nothing refuses a second
         reader.  One file after another on an object store: a store that limits requests refuses
-        sooner when asked for several files at once, and a refused read is taken for a missing
-        file; how many at a time is the operator's to set there."""
+        sooner when asked for several files at once, and a refused read, once the caller's own
+        has been refused too, ends the write; how many at a time is the operator's to set there."""
         assert proc._READ_AHEAD_THREADS_LOCAL == 2
         assert proc._READ_AHEAD_THREADS_REMOTE == 1
 
@@ -275,7 +279,7 @@ class TestOneAfterAnother:
         with threads(1), self._no_pool(), patch.object(proc, "_read_parquet_safe", fake):
             frames = read_all(files, columns=["id", ROWID_COL], profiler=prof)
         assert fake.calls == [(p, s, ["id", ROWID_COL], MAIN) for p, s in files]
-        assert [required for _, _, required in fake.required] == [False] * 6      # the read it always was
+        assert [must for _, _, must in fake.must_exist] == [True] * 6             # a file of the snapshot must be there
         assert [f["read_from"][0] for f in frames] == [p for p, _ in files]
         assert prof.emit_counts() == {"files_read": 6, "bytes_read": 600}
 
@@ -294,7 +298,7 @@ class TestOneAfterAnother:
     def test_the_profiler_handed_to_the_read_is_the_callers(self):
         seen = []
 
-        def fake(path, profiler=None, file_size=0, columns=None, required=False):
+        def fake(path, profiler=None, file_size=0, columns=None, required=False, must_exist=False):
             seen.append(profiler)
             return frame_of(path)
         prof = Profiler()
@@ -415,7 +419,7 @@ class TestAheadOfTheirTurn:
     def test_a_size_is_passed_on_as_it_is(self, size):
         seen, lock = [], threading.Lock()
 
-        def fake(path, profiler=None, file_size=0, columns=None, required=False):
+        def fake(path, profiler=None, file_size=0, columns=None, required=False, must_exist=False):
             with lock:
                 seen.append((path, file_size))
             return frame_of(path)
@@ -425,12 +429,12 @@ class TestAheadOfTheirTurn:
         assert [f["read_from"][0] for f in frames] == [p for p, _ in files]
         assert sorted(seen, key=lambda call: call[0]) == files
 
-    def test_a_thread_is_asked_not_to_take_a_failure_for_an_absent_file(self):
+    def test_a_thread_is_asked_not_to_take_a_failure_or_an_absent_file_for_an_empty_one(self):
         fake = Reads(late=lambda path: 0.001)
         with threads(4), patch.object(proc, "_read_parquet_safe", fake):
             read_all(some_files(12))
-        on_threads = [required for _, name, required in fake.required if name != MAIN]
-        assert on_threads and all(required is True for required in on_threads)
+        on_threads = [must for _, name, must in fake.must_exist if name != MAIN]
+        assert on_threads and all(must is True for must in on_threads)
 
     def test_the_same_file_twice_is_read_twice_as_it_was(self):
         fake = Reads()
@@ -719,8 +723,9 @@ class Stop(BaseException):
 # ---------------------------------------------------------------------------
 
 class TestAReadThatFailsOnAThread:
-    """``_read_parquet_safe`` takes a file that cannot be read for one that is not there, and a
-    write then matches nothing in it.  A store asked for several files at once may refuse some."""
+    """A store asked for several files at once may refuse some.  A read that did not return its
+    file beside others is made again by the caller, alone; what that one finds ends the write
+    when it is a failure or no file."""
 
     def test_the_caller_reads_the_file_itself_and_the_rest_one_after_another(self):
         files = some_files(12)
@@ -757,20 +762,38 @@ class TestAReadThatFailsOnAThread:
         assert all(r == MAIN for p, _, _, r in fake.calls if p in {q for q, _ in files[3:]})
         assert prof.emit_counts() == {"files_read": 12, "bytes_read": 1200}      # counted once
 
-    def test_a_file_that_is_absent_stays_absent(self):
-        """Believed in the end, as it always was: on the caller's own word."""
+    @pytest.mark.parametrize("n_threads", [1, 4])
+    def test_a_file_that_is_absent_ends_the_write(self, n_threads):
+        """Believed in the end on the caller's own word, and not taken for a file with nothing
+        in it: the write would match no row of it."""
         files = some_files(6)
         asked = []
 
-        def fake(path, profiler=None, file_size=0, columns=None, required=False):
-            asked.append((path, threading.current_thread().name, required))
+        def fake(path, profiler=None, file_size=0, columns=None, required=False, must_exist=False):
+            asked.append((path, threading.current_thread().name, must_exist))
             time.sleep(0.002)
-            return None if path == files[2][0] else frame_of(path)
-        with threads(4), patch.object(proc, "_read_parquet_safe", fake):
-            frames = read_all(files)
-        assert [None if f is None else f["read_from"][0] for f in frames] == \
-               [p if p != files[2][0] else None for p, _ in files]
-        assert [(name, required) for p, name, required in asked if p == files[2][0]][-1] == (MAIN, False)
+            if path == files[2][0]:
+                raise proc.SnapshotFileMissing(f"{path}: not found")
+            return frame_of(path)
+        with threads(n_threads), patch.object(proc, "_read_parquet_safe", fake):
+            with _CandidateReads(files, None, get_null_profiler()) as reads:
+                assert [reads.read(*f)["read_from"][0] for f in files[:2]] == [p for p, _ in files[:2]]
+                with pytest.raises(proc.SnapshotFileMissing):
+                    reads.read(*files[2])
+        assert [(name, must) for p, name, must in asked if p == files[2][0]][-1] == (MAIN, True)
+        assert all(must is True for _, _, must in asked)
+
+    @pytest.mark.parametrize("n_threads", [1, 4])
+    def test_a_file_that_cannot_be_read_ends_the_write(self, n_threads):
+        files, fake = some_files(6), Reads(late=lambda path: 0.002)
+        fake.raises[files[3][0]] = RuntimeError("503 slow down")
+        with threads(n_threads), patch.object(proc, "_read_parquet_safe", fake):
+            with _CandidateReads(files, None, get_null_profiler()) as reads:
+                for f in files[:3]:
+                    reads.read(*f)
+                with pytest.raises(RuntimeError, match="503 slow down"):
+                    reads.read(*files[3])
+        assert [r for p, _, _, r in fake.calls if p == files[3][0]][-1] == MAIN
 
     def test_the_callers_own_read_has_no_read_of_this_write_beside_it(self):
         """A thread's read of file 1 has failed while a thread is still reading file 2.  The caller
@@ -806,8 +829,8 @@ class TestAReadThatFailsOnAThread:
         blockers = [pool.submit(let_go.wait, A_WHILE) for _ in range(2)]
         attempts = []
 
-        def the_store(required):
-            attempts.append([threading.current_thread().name, required, None])
+        def the_store(must_exist):
+            attempts.append([threading.current_thread().name, must_exist, None])
             if len(attempts) == 1:
                 let_go.set()                                         # the threads are free: files 1 and 2 start
                 assert fake.started(files[1][0]).wait(A_WHILE)
@@ -822,12 +845,11 @@ class TestAReadThatFailsOnAThread:
             let_go.set()
             pool.shutdown(wait=True)
         assert [f["read_from"][0] for f in frames] == [p for p, _ in files]
-        assert attempts == [[MAIN, True, None], [MAIN, False, 1]]    # refused beside others; then alone, as always
+        assert attempts == [[MAIN, True, None], [MAIN, True, 1]]     # refused beside others; then alone
         assert all(b.done() for b in blockers)
 
     def test_what_the_callers_own_read_raises_is_raised(self):
-        """The stand-in raises where ``_read_parquet_safe`` would have returned None: either way
-        it is the caller's read that decides."""
+        """It is the caller's read that decides, and what it raises ends the write."""
         files, fake = some_files(6), Reads()
         fake.raises[files[2][0]] = ValueError("bad file")
         with threads(4), patch.object(proc, "_read_parquet_safe", fake):
@@ -1188,14 +1210,17 @@ def random_table(directory, rng: random.Random):
     """A table of small files as writes leave them, and a few they should not.
 
     Most tables resolve.  One in five has a file whose key is a string, whose
-    join raises; one in four has a file that cannot be read, which the write
-    takes for a file that is not there.
+    join raises; one in eight has a file that cannot be read, and one in
+    eight lists a file that is gone from the store: either ends the write
+    when the file is one the matching has to read.  (Both used to be taken
+    for a file with nothing in it, and were in most tables.)
     """
     two_keys = rng.random() < 0.3
     n_files = rng.randint(2, 14)
     span = rng.choice([20, 60, 400])
     string_key_in = rng.randrange(n_files) if rng.random() < 0.2 else None
-    unreadable = rng.randrange(n_files) if rng.random() < 0.25 else None
+    unreadable = rng.randrange(n_files) if rng.random() < 0.125 else None
+    gone = rng.randrange(n_files) if rng.random() < 0.125 else None
     entries = []
     for i in range(n_files):
         rows = rng.randint(0, 30)
@@ -1219,11 +1244,11 @@ def random_table(directory, rng: random.Random):
         if i == unreadable:
             path.write_bytes(b"PAR1 this is no parquet file PAR1")
             size = path.stat().st_size
-        elif kind < 0.92:
+        elif i == gone:
+            size = 321                                   # listed, and gone from the store
+        else:
             pq.write_table(pl.DataFrame(columns).to_arrow(), str(path))
             size = path.stat().st_size
-        else:
-            size = 321                                   # listed, and gone from the store
         entries.append((str(path), rng.random() < 0.9, size))
     if rng.random() < 0.2:
         entries.append(entries[rng.randrange(len(entries))])     # listed twice
@@ -1235,7 +1260,7 @@ def random_table(directory, rng: random.Random):
         "rev": pl.Series("rev", [rng.randrange(6) for _ in range(n_in)], dtype=pl.Int64),
         "payload": pl.Series("payload", ["new"] * n_in, dtype=pl.Utf8),
     })
-    cannot_be_read = {entries[unreadable][0]} if unreadable is not None else set()
+    cannot_be_read = {entries[i][0] for i in (unreadable, gone) if i is not None}
     return entries, keys, incoming, cannot_be_read
 
 
@@ -1365,8 +1390,9 @@ class TestThroughRealFiles:
                 assert same_reads(storage, storage1, cannot_be_read)
 
     def test_most_of_the_random_tables_resolve(self, tmp_path):
-        """What the three tests above compare is mostly results, not errors."""
-        resolved = with_a_file_that_cannot_be_read = 0
+        """What the three tests above compare is mostly results, and for the rest what is raised:
+        a table with a file that cannot be read, or is gone, ends the write at that file."""
+        resolved = ended_at_a_file = with_a_file_that_was_not_needed = 0
         for seed in range(60):
             directory = tmp_path / str(seed)
             directory.mkdir()
@@ -1375,14 +1401,19 @@ class TestThroughRealFiles:
                 _, raised, _, _ = outcome(lambda prof: identify_deleted_rowids(
                     incoming, entries, keys, profiler=prof, read_columns=keys + [ROWID_COL]))
             resolved += raised is None
-            with_a_file_that_cannot_be_read += bool(cannot_be_read) and raised is None
-        assert resolved >= 40 and with_a_file_that_cannot_be_read >= 5
+            if raised is not None and raised[0] in ("SnapshotFileMissing", "RuntimeError"):
+                assert cannot_be_read and any(path in raised[1] for path in cannot_be_read)
+                ended_at_a_file += 1
+            # a file the matching does not read (nothing of it overlaps) stops nothing
+            with_a_file_that_was_not_needed += bool(cannot_be_read) and raised is None
+        assert resolved >= 35 and ended_at_a_file >= 8 and with_a_file_that_was_not_needed >= 1
 
     @pytest.mark.parametrize("again", range(5))
     def test_a_store_that_refuses_several_requests_at_once_loses_no_row(self, tmp_path, again):
         """Forty files with one matching row each, and a store that refuses a request when more
-        than three are on their way.  A refused request is a file that "is not there" to the code
-        that reads it; believed, the delete would miss its row."""
+        than three are on their way.  A refused request, believed, would end the write (and used
+        to be a file that "is not there", whose row the delete missed).  It is not believed: the
+        caller reads the file again, alone."""
         entries = []
         for i in range(40):
             path = tmp_path / f"data-{i:02d}.parquet"
@@ -1429,16 +1460,22 @@ class TestThroughRealFiles:
             assert same_frames(pairs, pairs1), (n_threads, pairs.height)
             assert same_frames(filtered, filtered1)
 
-    def test_a_set_of_candidates_resolves_to_the_same_pairs(self, tmp_path):
-        rng = random.Random(7)
+    @pytest.mark.parametrize("seed, resolves", [(3, True), (13, True), (7, False)])
+    def test_a_set_of_candidates_resolves_to_the_same_pairs(self, tmp_path, seed, resolves):
+        """Seed 7 is a table with a file that cannot be read: the same error at any number."""
+        rng = random.Random(seed)
         entries, keys, incoming, cannot_be_read = random_table(tmp_path, rng)
         as_set = set(entries)
-        with patch("supertable.processing._get_storage", return_value=LocalStorage()):
-            with threads(1):
-                pairs1 = identify_deleted_rowids(incoming, as_set, keys, read_columns=keys + [ROWID_COL])
-            with threads(8):
-                pairs8 = identify_deleted_rowids(incoming, as_set, keys, read_columns=keys + [ROWID_COL])
-        assert same_frames(pairs8, pairs1)
+
+        def run(n_threads):
+            with threads(n_threads), patch("supertable.processing._get_storage", return_value=LocalStorage()):
+                return outcome(lambda prof: identify_deleted_rowids(
+                    incoming, as_set, keys, profiler=prof, read_columns=keys + [ROWID_COL]))
+
+        pairs1, raised1, _, _ = run(1)
+        pairs8, raised8, _, _ = run(8)
+        assert (raised1 is None) is resolves
+        assert raised8 == raised1 and same_frames(pairs8, pairs1)
 
     def test_a_write_that_fails_at_a_file_has_counted_the_files_up_to_it(self, tmp_path):
         """File 3 has a string key where the incoming one is a number: the join of it raises.

@@ -96,9 +96,17 @@ class TombstoneDef:
       returns the previous tombstone), so DuckDB engines use it to key the
       materialised deletion-vector table cache.  ``None`` disables caching
       for this alias (falls back to inline ``read_parquet``).
+    - parts_key: the bare, stable storage keys of the vector's parts, one for
+      each entry of ``tombstone_path`` and in the same order.  A part is
+      immutable, and a delete adds one to the end of the list, so a cached
+      table of a version whose parts are the first parts of this one is this
+      vector short of the parts added since: the cache builds the new table
+      from it and reads only those (``TombstoneCache.acquire``).  ``None``:
+      every part is read.
     """
     tombstone_path: Optional[object] = None   # str | list[str] (parts)
     cache_key: Optional[str] = None
+    parts_key: Optional[tuple] = None
 
 
 @dataclass

@@ -315,6 +315,11 @@ class SimpleTable:
         ``__rowid__`` values are anti-joined out of the exported files, so
         a standalone export never contains tombstoned rows.
 
+        The copy is the table or it is not made: a deletion-vector part or a
+        data file that cannot be read, or is not in the storage, raises.
+        Passed over, the first put deleted rows into the copy and the second
+        left live rows out of it, and the export reported success either way.
+
         Args:
             target_dir: destination directory for the exported parquet
                 files (created if missing).  Typically an
@@ -345,7 +350,8 @@ class SimpleTable:
         tombstone_path = snapshot.get("tombstone")
         if tombstone_path:
             # The vector is a list of parts (older snapshots hold one string).
-            tomb_df = load_tombstone_parts(tombstone_parts(tombstone_path))
+            # required: every part, or no export.
+            tomb_df = load_tombstone_parts(tombstone_parts(tombstone_path), required=True)
             if tomb_df is not None and ROWID_COL in tomb_df.columns:
                 # Hand the frame over as-is: materialising the whole vector as
                 # a Python set costs O(deleted rows) of object churn for a
@@ -359,6 +365,7 @@ class SimpleTable:
             table_config=table_config,
             small_only=small_only,
             dead_rowids=dead_rowids,
+            must_read=True,
         )
 
         files = [r.get("file") for r in new_resources if isinstance(r, dict) and r.get("file")]

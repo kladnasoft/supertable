@@ -240,6 +240,14 @@ class Settings:
     # <= 0 keeps an entry only while a query references it (no persistence).
     # Defaults to SUPERTABLE_ENGINE_FRESHNESS_SEC (300 s / 5 min).
     SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC: int = 300  # SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC
+    # A delete adds a part to a table's deletion vector, and the next read
+    # needs the vector as a table again.  True: when the connection still
+    # holds the table of a version whose parts are the first parts of the new
+    # one, the new table is that table plus the rows of the parts added
+    # since, and only those parts are read.  False: every part of the vector
+    # is read again for every version, as it was.  The rows a read returns
+    # are the same either way.
+    SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_INCREMENTAL: bool = True  # SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_INCREMENTAL
     # Views kept on the read connection between queries (engine_common.KeptViews).
     # A read makes a view over its table's files, and creating it is a whole
     # pass over those files; a view over LOCAL files that the next read would
@@ -637,6 +645,8 @@ def _build_settings() -> Settings:
         SUPERTABLE_DUCKDB_WRITE_PROBE=_env_bool("SUPERTABLE_DUCKDB_WRITE_PROBE", False),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE=_env_int("SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE", 8),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC", 300),
+        SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_INCREMENTAL=_env_bool(
+            "SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_INCREMENTAL", True),
         SUPERTABLE_DUCKDB_VIEW_CACHE_MAX=_env_int("SUPERTABLE_DUCKDB_VIEW_CACHE_MAX", 64),
         SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS=_env_int(
             "SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS", 4 * 1024 * 1024),

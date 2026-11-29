@@ -2037,10 +2037,16 @@ class TestWriteAutoCompaction:
     ):
         """The ordering invariant: when a live deletion-vector is carried
         forward (build_tombstone_file returns a path but no fresh frame) and
-        the gate trips, Phase A must LOAD and drain that vector (compact_
-        tombstones) BEFORE Phase B merges small files (compact_resources).
-        Merging first could sunset a file the vector still references and
-        permanently orphan its dead rows."""
+        the gate trips, Phase A must drain that vector (compact_tombstones)
+        BEFORE Phase B merges small files (compact_resources).  Merging first
+        could sunset a file the vector still references and permanently
+        orphan its dead rows.
+
+        The vector is the one the write loaded when it began, read once.
+        (This test used to let that first read find no file and a second
+        read, in Phase A, find the vector.  A vector the snapshot names and
+        the storage does not have now fails the write: taken for an empty
+        one, it brought deleted rows back at the next checkpoint.)"""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
         MockCat.return_value = _mk_compaction_catalog()
@@ -2065,10 +2071,8 @@ class TestWriteAutoCompaction:
         mock_process.side_effect = lambda **kw: kw["new_resources"].append(
             {"file": "new.parquet", "file_size": 80 * 1024, "rows": 1}
         )
-        # Phase A loads the live vector off its pointer to drain it.
-        mock_read_parquet.return_value = _polars_df(
-            {"__rowid__": list(range(50))}
-        )
+        # The live vector, as the write loads it off its pointer.
+        the_vector = _polars_df({"__rowid__": list(range(50))})
         mock_extract_stats.return_value = MagicMock()
         mock_build_stats.return_value = (None, None)
         mock_get_mon.return_value = MagicMock()
@@ -2091,14 +2095,18 @@ class TestWriteAutoCompaction:
 
         from supertable.data_writer import DataWriter
         dw = DataWriter("s", "o")
-        result = dw.write("admin", "tbl", _arrow_table({"id": [1], "ts": [100]}), ["id"])
+        with patch(f"{_MOD}.load_tombstone", return_value=the_vector) as mock_load:
+            result = dw.write("admin", "tbl", _arrow_table({"id": [1], "ts": [100]}), ["id"])
 
         assert result is not None
-        # The carried-forward vector was read off its pointer to drain it.
-        # The pointer is a part LIST, so the drain unions every part — reading
-        # only some of them would resurrect the rows the others recorded.
-        mock_read_parquet.assert_called_once()
-        assert mock_read_parquet.call_args[0][0] == ["/d/tombstone/dv.parquet"]
+        # The carried-forward vector was read off its pointer, every part of
+        # it or not at all (required), once: what is drained is that frame,
+        # and Phase A does not read the vector a second time.
+        mock_load.assert_called_once()
+        assert mock_load.call_args[0][0] == "/d/tombstone/dv.parquet"
+        assert mock_load.call_args.kwargs["required"] is True
+        mock_read_parquet.assert_not_called()
+        assert mock_compact_tomb.call_args.kwargs["tombstone_df"] is the_vector
         # Both phases ran, drain strictly before merge.
         mock_compact_tomb.assert_called_once()
         mock_compact_res.assert_called_once()

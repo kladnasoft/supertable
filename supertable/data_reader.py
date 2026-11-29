@@ -634,6 +634,10 @@ class DataReader:
                                     # Bare key (pre-presign) is stable across
                                     # appends → safe deletion-vector cache key.
                                     cache_key=str(tomb_path),
+                                    # The same parts, bare, one for each path
+                                    # above: what a cached table of an earlier
+                                    # version is told apart by.
+                                    parts_key=tuple(_parts),
                                 )
                     except Exception as te:
                         # FAIL THE READ. This lookup establishes the deletion

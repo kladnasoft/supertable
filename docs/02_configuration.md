@@ -159,6 +159,7 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_DUCKDB_WRITE_PROBE` | `bool` | `false` |
 | `SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE` | `int` | `8` |
 | `SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC` | `int` | `300` |
+| `SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_INCREMENTAL` | `bool` | `true` |
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_MAX` | `int` | `64` |
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS` | `int` | `4194304` |
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC` | `int` | `300` |

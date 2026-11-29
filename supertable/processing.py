@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import io
+import re
 import time
 import threading
 import weakref
@@ -312,26 +313,52 @@ def _safe_exists(path: str, profiler: Optional[Profiler] = None, strict: bool = 
         return False
 
 
+class SnapshotFileMissing(FileNotFoundError):
+    """A file the table's current snapshot names is not in the storage.
+
+    No write or compaction removes a data file or a part of the deletion
+    vector that the current snapshot names, and the caller reads the snapshot
+    under the table's lock, so no other writer has retired the file
+    meanwhile.  The file is gone all the same: the table is being dropped
+    (``SimpleTable.delete`` and ``SuperTable.delete`` remove a table's files
+    and do not take the lock), or it was removed outside the library.  The
+    operation is refused, because going on as if the file held nothing writes
+    wrong data: an upsert leaves the rows it replaces, a delete deletes
+    nothing, and a deletion vector read without one of its parts brings back
+    the rows that part deleted.
+    """
+
+
 def _read_parquet_safe(
         path: str,
         profiler: Optional[Profiler] = None,
         file_size: int = 0,
         columns: Optional[List[str]] = None,
         required: bool = False,
+        must_exist: bool = False,
 ) -> Optional[polars.DataFrame]:
     """Read a parquet object into polars, or ``None`` when it is absent.
 
     When *required* is True a genuine read failure — the object exists but cannot
     be read (corrupt body, transient/persistent backend error) — is re-raised
     instead of being swallowed to ``None``.  Absence still returns ``None`` even
-    when required (a missing object, or one sunset by a concurrent writer, is a
-    legitimate "no previous artifact" signal).  Carry-forward callers that would
-    otherwise silently drop a still-referenced artifact — the deletion-vector —
-    must pass ``required=True`` so a failed read aborts the write rather than
-    persisting a truncated successor (which would resurrect deleted rows).
+    when required (a missing object is a legitimate "no previous artifact"
+    signal for a caller that asks for one that may not be there).
+
+    *must_exist* is for a file the table's current snapshot names, read under
+    the table's lock: it implies *required*, and absence raises
+    ``SnapshotFileMissing`` instead of returning ``None``.  Such a file is
+    there by the snapshot's word; taking it for empty is how a storage fault
+    became wrong data that the caller reported as success (an upsert that
+    kept the row it replaced, a delete that deleted nothing, a deletion
+    vector carried forward without one of its parts).
     """
     p = profiler or get_null_profiler()
+    required = required or must_exist
     if not _safe_exists(path, profiler=p, strict=required):
+        if must_exist:
+            raise SnapshotFileMissing(
+                f"{path}: named by the table's snapshot and not found in the storage")
         logging.info(f"[race] file already sunset by another writer: {path}")
         return None
     try:
@@ -349,7 +376,10 @@ def _read_parquet_safe(
         p.add("bytes_read", int(file_size))
         p.add("rows_read", int(df.height))
         return df
-    except FileNotFoundError:
+    except FileNotFoundError as e:
+        if must_exist:
+            raise SnapshotFileMissing(
+                f"{path}: named by the table's snapshot and not found in the storage") from e
         logging.info(f"[race] file vanished before read: {path}")
         return None
     except Exception as e:
@@ -376,14 +406,18 @@ def _read_parquet_safe(
 #     it always was.
 #   * Whether a file is there and can be read is decided as it always was:
 #     by a read of the caller's with no other read of the write beside it.
-#     ``_read_parquet_safe`` takes a file that cannot be read for a file that
-#     is not there, and a write then matches nothing in it; a store asked for
-#     several files at once may refuse some, and a local ``stat`` that fails
-#     says "not there" like one that finds nothing.  So a read that did not
-#     return the file while others were on their way, on a thread or by the
-#     caller, is not believed: the reads handed over are let end, the file is
-#     read again by the caller, in its turn, and the files after it in that
-#     pass over the files are read one after another.
+#     A store asked for several files at once may refuse some.  So a read
+#     that did not return the file while others were on their way, on a
+#     thread or by the caller, is not believed: the reads handed over are let
+#     end, the file is read again by the caller, in its turn, and the files
+#     after it in that pass over the files are read one after another.
+#   * What the caller's own read finds is final, and a candidate file that
+#     cannot be read or is not there ends the write (``must_exist``): the
+#     files are the ones the table's snapshot names, read under the table's
+#     lock.  Such a file used to be taken for a file with nothing in it, and
+#     a write then matched nothing in it: an upsert left the rows it replaces
+#     in the table beside the new ones, a delete deleted nothing, and both
+#     reported success.
 #   * A file that could be read is read once.  What its read raises that
 #     ``_read_parquet_safe`` does not catch is raised when its turn comes.
 #
@@ -392,10 +426,9 @@ def _read_parquet_safe(
 # the same time.  The caller's deciding read is alone among the reads of its
 # own write, not among those of other writers, and it comes right after the
 # write's own burst.  A store that limits requests by rate or by total has
-# that much less room before it refuses one, and a refused request, believed,
-# is a row the write did not match.  One file after another has the same
-# weakness, further from the limit.  On a local disk nothing refuses a second
-# reader.
+# that much less room before it refuses one, and a refused deciding read ends
+# the write.  One file after another has the same weakness, further from the
+# limit.  On a local disk nothing refuses a second reader.
 #   * The counters of a read are added when its file is used, so a write that
 #     stops at a file has counted the files up to it and no others.  The span
 #     timings (``io.exists``, ``io.read_parquet``, ``io.arrow_to_polars``) add
@@ -554,16 +587,16 @@ def _read_candidate(path: str, file_size: int, columns: Optional[List[str]]):
     """One candidate file, read while others are being read: ``(frame, counted, error)``.
 
     Run on a thread of the pool, and by the caller when it reads beside them.
-    The read is the one it always was, asked not to take a failure for an
-    absent file (``required=True``).  A file that was read is
-    ``(frame, counted, None)``.  One that was not is ``(None, counted, error)``:
-    found absent (no error) or failed.  Nothing is raised here; what becomes of
-    it is the caller's to say, in the file's turn (``_CandidateReads._taken``).
+    The read is the caller's own (``must_exist=True``): a failure and an
+    absent file both raise.  A file that was read is ``(frame, counted,
+    None)``.  One that was not is ``(None, counted, error)``.  Nothing is
+    raised here; what becomes of it is the caller's to say, in the file's
+    turn (``_CandidateReads._taken``).
     """
     counted = Profiler()
     try:
         frame = _read_parquet_safe(
-            path, profiler=counted, file_size=file_size, columns=columns, required=True)
+            path, profiler=counted, file_size=file_size, columns=columns, must_exist=True)
     except BaseException as e:  # noqa: BLE001 - handed to the caller with what the read counted
         return None, counted, e
     return frame, counted, None
@@ -619,8 +652,14 @@ class _CandidateReads:
         self.close(wait=not stopped)
 
     def _read_here(self, path: str, file_size: int) -> Optional[polars.DataFrame]:
+        # A candidate file is one the table's snapshot names, read under the
+        # table's lock.  One that cannot be read, or is not there, ends the
+        # write: matched against nothing, it left the rows an upsert replaces
+        # in the table beside the new ones, and let a delete report success
+        # having deleted nothing.
         return _read_parquet_safe(
-            path, profiler=self._profiler, file_size=file_size, columns=self._columns)
+            path, profiler=self._profiler, file_size=file_size, columns=self._columns,
+            must_exist=True)
 
     def _hand_over(self) -> None:
         """Hand the next files to the pool, within the threads and the bytes allowed.
@@ -1210,6 +1249,7 @@ def compact_resources(
         dead_rowids: Optional[Set[int]] = None,
         profiler: Optional[Profiler] = None,
         footer_md_out: Optional[Dict] = None,
+        must_read: bool = False,
 ) -> Tuple[int, int, List[Dict], Set[str]]:
     """Compact small parquet files in a snapshot's resources list.
 
@@ -1255,6 +1295,11 @@ def compact_resources(
             statistics and schema of the new files from it and does not fetch
             them back from storage (``extract_stats_rows``'s
             ``footer_md_cache``).  ``None`` -> nothing is kept.
+        must_read: a candidate file that cannot be read, or is not in the
+            storage, raises instead of being left out.  For a compaction a
+            file left out stays in the snapshot and nothing is lost, which is
+            why the default passes it over.  For a copy of the table
+            (``export_to``) a file left out is rows missing from the copy.
 
     Returns:
         A 4-tuple ``(considered, total_rows, new_resources, sunset_files)``:
@@ -1356,7 +1401,8 @@ def compact_resources(
 
     p.add("compact_small_candidates", len(candidates))
     for file_path, file_size in candidates:
-        existing_df = _read_parquet_safe(file_path, profiler=p, file_size=file_size)
+        existing_df = _read_parquet_safe(
+            file_path, profiler=p, file_size=file_size, must_exist=must_read)
         if existing_df is None:
             # Race: another writer already sunset this file. Skip and
             # leave it out of sunset_files — the snapshot still
@@ -1875,6 +1921,16 @@ def filter_stale_incoming_rows(
 ROWID_COL = "__rowid__"
 TOMBSTONE_FILE_COL = "__file__"
 
+# The file a pair of the deletion vector names once a drain has not found its
+# row in the file the pair used to name (``compact_tombstones``' *left_out*).
+# No data file has this name.  The pair goes on hiding the row from every
+# read, which knows rows by their id alone, and it is never counted against a
+# data file: ``reclaim_fully_dead_files`` drops a file once the vector names
+# as many of its rows as it has, so a pair kept under the name of a file that
+# does not hold its row would, with the file's real deletes, add up to a file
+# that is dropped with live rows in it.
+TOMBSTONE_NO_FILE = ""
+
 # Delete pairs travel as a two-column polars frame, never as Python tuples.
 #
 # They used to: the probe produced a frame, ``iter_rows()`` turned it into a
@@ -2176,7 +2232,9 @@ def identify_deleted_rowids(
     given, the rows of a file in the order they have in it.
 
     Files lacking a ``__rowid__`` column (legacy data written before rowids
-    existed) cannot be tombstoned by id and are skipped.
+    existed) cannot be tombstoned by id and are skipped.  A file that cannot
+    be read, or is not in the storage, raises (``_CandidateReads``): it is
+    not taken for a file without a matching row.
     """
     p = profiler or get_null_profiler()
     parts: List[polars.DataFrame] = []
@@ -2315,7 +2373,8 @@ def identify_all_rowids(
     pass no *overwrite_columns*: the whole table is logically emptied by
     tombstoning every live ``__rowid__``. Files lacking a ``__rowid__`` column
     (legacy data written before rowids existed) cannot be tombstoned by id and
-    are skipped.
+    are skipped.  A file that cannot be read, or is not in the storage,
+    raises: its rows would stay in the table that was to be emptied.
     """
     p = profiler or get_null_profiler()
     parts: List[polars.DataFrame] = []
@@ -2332,8 +2391,12 @@ def identify_all_rowids(
             # Only __rowid__ is consumed below, so read just that column chunk.
             # A delete-all can touch every file; a full-width read would pull all
             # columns of every file into memory for nothing.
+            # must_exist: a file that cannot be read ends the delete.  Passed
+            # over, its rows stayed in the table while the delete reported
+            # every row deleted.
             existing_df = _read_parquet_safe(
-                file, profiler=p, file_size=file_size, columns=[ROWID_COL]
+                file, profiler=p, file_size=file_size, columns=[ROWID_COL],
+                must_exist=True,
             )
         if existing_df is None or ROWID_COL not in existing_df.columns:
             continue
@@ -2933,8 +2996,11 @@ def reclaim_fully_dead_files(
     if not fully_dead:
         return set(), None, None
 
+    # A pair without a file name names no file that is dropped here: it is
+    # kept.  (``is_in`` is null for it, and a filter drops what is null.)
     survivors = combined_dv.filter(
-        ~polars.col(TOMBSTONE_FILE_COL).is_in(list(fully_dead))
+        polars.col(TOMBSTONE_FILE_COL).is_null()
+        | ~polars.col(TOMBSTONE_FILE_COL).is_in(list(fully_dead))
     )
     if survivors.height == 0:
         return fully_dead, None, None
@@ -4862,6 +4928,10 @@ def order_files_by_stats(
 #     read is served from memory with no storage round-trip at all.
 # ===========================================================================
 
+# The hour folders a statistics file or a deletion-vector part is filed under.
+_FRAME_CACHE_PARTITION_TAIL = re.compile(r"(?:[/\\]+(?:year|month|day|hour)=\d+)+$")
+
+
 class _PathKeyedFrameCache:
     """Process-wide LRU of each table's latest artifact frame (one per table).
 
@@ -4884,8 +4954,17 @@ class _PathKeyedFrameCache:
 
     @staticmethod
     def _key(path: str) -> str:
-        # All versions of a table's artifact live in the same directory.
-        return os.path.dirname(path)
+        # All versions of a table's artifact live under one directory: in it,
+        # or, since they are filed by the hour, in year=/month=/day=/hour=
+        # folders below it (``hourly_partition_subpath``).  Those folders are
+        # left out of the key.  With them in it a table had an entry for
+        # every hour it was written in, and the frames of the hours gone by,
+        # which no path asks for again, were kept until as many newer entries
+        # as the cap allows had pushed them out: one frame of a table's
+        # statistics and one of its deletion vector for every hour, where the
+        # cache is meant to hold the latest of each.
+        directory = os.path.dirname(path)
+        return _FRAME_CACHE_PARTITION_TAIL.sub("", directory) or directory
 
     def _cap(self) -> int:
         try:
@@ -5110,14 +5189,22 @@ def load_tombstone_parts(
 ) -> Optional[polars.DataFrame]:
     """Read and union the deletion-vector parts.
 
-    Returns None only when NO part yielded rows.  A part that exists but
-    cannot be read propagates when *required* — dropping one silently would
-    resurrect exactly the rows it recorded.
+    Returns None only when NO part yielded rows.  With *required*, a part
+    that cannot be read, is not in the storage, or is no deletion-vector part
+    (it has no ``__rowid__`` column) raises: the parts are the ones the
+    table's snapshot names, and a vector put together without one of them
+    brings back exactly the rows that part recorded.  A missing part used to
+    be passed over even then, and the next checkpoint, reclaim or drain wrote
+    the shortened vector down as the table's.
     """
     p = profiler or get_null_profiler()
     frames: List[polars.DataFrame] = []
     for part in parts:
-        df = _read_parquet_safe(part, profiler=p, required=required)
+        df = _read_parquet_safe(part, profiler=p, required=required, must_exist=required)
+        if required and (df is None or ROWID_COL not in df.columns):
+            raise ValueError(
+                f"{part}: named by the table's snapshot as a part of its deletion "
+                f"vector, and has no {ROWID_COL} column")
         if df is not None and df.height and ROWID_COL in df.columns:
             frames.append(df)
     if not frames:
@@ -5154,6 +5241,7 @@ def compact_tombstones(
         table_config: Optional[dict] = None,
         profiler: Optional[Profiler] = None,
         footer_md_out: Optional[Dict] = None,
+        left_out: Optional[List[polars.DataFrame]] = None,
 ) -> Tuple[int, List[Dict], Set[str]]:
     """Physically drop tombstoned rows from the data files that hold them.
 
@@ -5163,8 +5251,22 @@ def compact_tombstones(
     are anti-joined out and the survivors written to a new file; the original
     is sunset. Survivors keep their original ``__rowid__`` (no remapping).
 
-    After this call the caller clears the tombstone pointer: the dead rows no
-    longer exist on disk, so the deletion-vector is fully consumed.
+    After this call the caller clears the tombstone pointer, for the rows that
+    were taken out: they no longer exist on disk.
+
+    *left_out* (optional) takes the pairs of the vector that were NOT taken
+    out, as ``(__file__, __rowid__)`` frames: a pair that names a file the
+    snapshot does not list, or a row id that is not in the file it is said to
+    be in.  The writer produces no such pair: it drains before it merges,
+    and a pair is made from the row as it is read from its file.  But the
+    row such a pair hides may still be in another file (files merged by
+    something that did not drain first, a vector or snapshot put there by
+    hand), and reads hide it by its id wherever it is.  The caller keeps
+    those pairs as the table's vector (``undrained_vector``) instead of
+    clearing the pointer over them, which would bring every such row back.
+    A pair whose row is not in the live file it names is kept under
+    ``TOMBSTONE_NO_FILE``, so that it is not counted against that file.
+    Without the list the caller cannot know, as before.
 
     *footer_md_out* (optional) takes the footer of every file written here,
     keyed by path, as ``compact_resources`` documents: the caller then needs
@@ -5206,10 +5308,22 @@ def compact_tombstones(
             ).items()
         }
 
+    def _leave(file_path: Optional[str], rowids: polars.DataFrame) -> None:
+        """Pairs that stay in the vector: their rows were not taken out."""
+        if left_out is None or rowids is None or rowids.height == 0:
+            return
+        left_out.append(rowids.select(
+            polars.lit(file_path or TOMBSTONE_NO_FILE, dtype=polars.Utf8).alias(TOMBSTONE_FILE_COL),
+            polars.col(ROWID_COL).cast(polars.Int64),
+        ))
+        p.add("tombstone_rows_left", int(rowids.height))
+
     for file_path in files_with_deletes:
         resource = by_path.get(file_path)
         if not resource:
-            # File already sunset by an earlier compaction — skip.
+            # The snapshot does not list the file the pairs name: nothing is
+            # rewritten for them, and they are not consumed.
+            _leave(file_path, dead_by_file.get(file_path))
             continue
         file_size = int(resource.get("file_size") or 0)
         # required=True: this is the ONLY physical drain (Phase B is row-preserving
@@ -5221,13 +5335,18 @@ def compact_tombstones(
         # vector intact for retry (matches the carry-forward DV-pointer reads).  A
         # genuine absence still returns None (file already sunset/raced -> its rows
         # are gone, so skipping it is correct).
+        # must_exist: a file the snapshot lists and the storage does not have
+        # ends the compaction as an unreadable one does.  Passed over, its
+        # pairs were consumed with the rest.
         existing_df = _read_parquet_safe(
-            file_path, profiler=p, file_size=file_size, required=True
+            file_path, profiler=p, file_size=file_size, must_exist=True
         )
+        part = dead_by_file.get(file_path)
         if existing_df is None or ROWID_COL not in existing_df.columns:
+            # A file without row ids holds no row the vector can name.
+            _leave(TOMBSTONE_NO_FILE, part)
             continue
 
-        part = dead_by_file.get(file_path)
         if part is None:
             # Cannot happen: every key of ``files_with_deletes`` came from the
             # same column the partition was built on.  Treated as "no deletes".
@@ -5236,6 +5355,14 @@ def compact_tombstones(
         with p.span("tombstone.anti_join"):
             kept_df = existing_df.join(dead_ids, on=ROWID_COL, how="anti")
         difference = existing_df.height - kept_df.height
+        if left_out is not None:
+            # The row ids the vector says are in this file and that are not.
+            # Looked for id by id, not by counting the rows taken out: a file
+            # in which a row id is there twice would make up in the count for
+            # an id that is not there at all.
+            _leave(TOMBSTONE_NO_FILE, dead_ids.join(
+                existing_df.select(polars.col(ROWID_COL).cast(dead_ids.schema[ROWID_COL])),
+                on=ROWID_COL, how="anti"))
         if difference == 0:
             continue
 
@@ -5256,3 +5383,64 @@ def compact_tombstones(
                 )
 
     return removed, new_resources, sunset_files
+
+
+def undrained_vector(
+        left_out: Optional[List[polars.DataFrame]],
+        tombstone_dir: str,
+        compression_level: int,
+        profiler: Optional[Profiler] = None,
+        drained: Optional[polars.DataFrame] = None,
+        pointer=None,
+        earlier: Optional[polars.DataFrame] = None,
+        earlier_pointer=None,
+) -> Tuple[Any, Optional[polars.DataFrame]]:
+    """The deletion vector a drain leaves behind: the pairs it did not take out.
+
+    *left_out* is what ``compact_tombstones`` put there.  Empty, as it is for
+    every table whose pairs name the file their row is in, the vector is
+    consumed: ``(None, None)``, and the caller clears the pointer as it
+    always did.  Otherwise the pairs are written as one part and returned
+    with it, ``([path], frame)``, to be the table's vector from here on: the
+    rows they name are hidden from every read as before, wherever they are.
+    They are not removed by a later drain either (the file they name is not
+    where the row is), which is the price of not bringing them back.
+
+    A vector that is already written is not written again.  *drained* and
+    *pointer* are the vector the drain was given and the pointer to it;
+    *earlier* and *earlier_pointer* the vector the table had before the write
+    that drained added its own pairs.  When the pairs left are one of those,
+    pair for pair, that pointer and frame come back and no file is written:
+    a table that carries such pairs does not get a new vector file, and its
+    readers a vector to load again, at every drain.
+    """
+    frames = [f for f in (left_out or []) if f is not None and f.height]
+    if not frames:
+        return None, None
+    # A pair without a row id names no row: nothing is hidden by it, and it
+    # is not kept.
+    left = (
+        polars.concat(frames, how="vertical")
+        .filter(polars.col(ROWID_COL).is_not_null())
+        .unique(subset=[ROWID_COL], keep="first")
+    )
+    if left.height == 0:
+        return None, None
+    for was_pointer, was in ((pointer, drained), (earlier_pointer, earlier)):
+        if not was_pointer or was is None or was.height != left.height:
+            continue
+        if TOMBSTONE_FILE_COL not in was.columns or ROWID_COL not in was.columns:
+            continue
+        pairs = was.select(
+            polars.col(TOMBSTONE_FILE_COL).cast(polars.Utf8),
+            polars.col(ROWID_COL).cast(polars.Int64),
+        )
+        if left.join(pairs, on=[TOMBSTONE_FILE_COL, ROWID_COL], how="anti",
+                     nulls_equal=True).height == 0:
+            return was_pointer, was
+    path = _partitioned_new_path(tombstone_dir, "deleted")
+    _write_df_parquet(left, path, compression_level, profiler=profiler, label="tombstone")
+    logging.warning(
+        f"[tombstone] {left.height} row(s) of the deletion vector were not where the "
+        f"vector says and stay in it (hidden from reads, not removed): {path}")
+    return [path], left

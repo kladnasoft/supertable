@@ -817,8 +817,10 @@ class TestAFileThatWasReadIsKnown:
         """A storage that holds *frames*, and the names of the files read from it."""
         read: List[str] = []
 
-        def read_parquet(path, profiler=None, file_size=0, columns=None, required=False):
+        def read_parquet(path, profiler=None, file_size=0, columns=None, required=False, must_exist=False):
             read.append(path)
+            if must_exist and path not in frames:            # as _read_parquet_safe: a candidate file must be there
+                raise proc.SnapshotFileMissing(f"{path}: not found in the storage")
             return frames.get(path)
 
         return patch.object(proc, "_read_parquet_safe", read_parquet), read
@@ -875,9 +877,14 @@ class TestAFileThatWasReadIsKnown:
         assert KNOWN.get("a", 7) is None
 
     def test_a_file_that_is_gone_or_does_not_overlap_is_not_kept(self):
+        """A candidate file that is gone ends the matching (it used to be taken for a file
+        without a matching row); one that does not overlap is not read at all."""
         reading, read = self._reads({})
         with reading:
-            identify_deleted_rowids(ints([1]), [("gone", True, 1), ("no overlap", False, 1)], ["id"])
+            with pytest.raises(proc.SnapshotFileMissing):
+                identify_deleted_rowids(ints([1]), [("gone", True, 1), ("no overlap", False, 1)], ["id"])
+            assert read == ["gone"]
+            assert identify_deleted_rowids(ints([1]), [("no overlap", False, 1)], ["id"]).height == 0
         assert read == ["gone"]
         assert KNOWN.stats() == (0, 0)
 

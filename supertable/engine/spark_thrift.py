@@ -341,6 +341,15 @@ def _spark_create_tombstone_view(
     tomb_path = getattr(tombstone_def, "tombstone_path", None) if tombstone_def else None
     has_rowid = "__rowid__" in src_cols
 
+    # A reflection without __rowid__ is read without the vector, and that is
+    # the whole answer: it holds no row the vector names.  The reflection is
+    # the query's files unioned by position and named by the first
+    # (``_spark_create_parquet_view``), so it lacks the column when its files
+    # were written before row ids existed, and the writer makes a pair of the
+    # vector only from a row it reads with its row id (a file without the
+    # column is passed over by ``identify_deleted_rowids`` and
+    # ``identify_all_rowids``).  DuckDB reads such files the same way
+    # (``source_has_no_rowid``).
     if tomb_path and has_rowid:
         # Resolve the deletion-vector pointer the same way as the data files
         # (see the data-file loop in the executor) so Spark reads it through the
