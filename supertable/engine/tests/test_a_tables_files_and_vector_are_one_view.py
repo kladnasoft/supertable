@@ -75,7 +75,7 @@ def test_a_reflection_view_by_itself_is_the_statement_it_was():
     ec.create_reflection_view(con, "st_x", ["a.parquet", "b.parquet"], ["id", "__rowid__"])
     assert con.sql == [
         "CREATE OR REPLACE VIEW st_x AS "
-        "SELECT id, COLUMNS(c -> c IN ('__rowid__', '__timestamp__')) "
+        "SELECT \"id\", COLUMNS(c -> c IN ('__rowid__', '__timestamp__')) "
         f"FROM {SCAN};"]
 
     ec.create_reflection_view(con, "st_y", ["it's.parquet"])
@@ -89,7 +89,7 @@ def test_a_reflection_view_by_itself_is_the_statement_it_was():
     ({"expose_rowid": True}, "SELECT COLUMNS(c -> c NOT IN ('__timestamp__')) FROM st_x"),
     ({"dv_table": "dv_abc"},
      f"SELECT {STRIP} FROM st_x ANTI JOIN dv_abc AS __dv__ "
-     "ON st_x.__rowid__ = __dv__.__rowid__"),
+     "ON st_x.\"__rowid__\" = __dv__.\"__rowid__\""),
 ], ids=["no vector", "row id kept", "cached vector"])
 def test_a_tombstone_view_by_itself_is_the_statement_it_was(kwargs, select):
     con = _Recorder()
@@ -105,9 +105,9 @@ def test_a_tombstone_view_over_parts_is_the_statement_it_was():
     con = _Recorder()
     definition = TombstoneDef(tombstone_path=["p1.parquet", "p'2.parquet"], cache_key=None)
     assert ec.create_tombstone_view(con, "st_x", "tomb_x", definition) is False
-    select = (f"SELECT {STRIP} FROM st_x ANTI JOIN (SELECT DISTINCT __rowid__ FROM "
+    select = (f"SELECT {STRIP} FROM st_x ANTI JOIN (SELECT DISTINCT \"__rowid__\" FROM "
               "read_parquet(['p1.parquet', 'p''2.parquet'])) AS __dv__ "
-              "ON st_x.__rowid__ = __dv__.__rowid__")
+              "ON st_x.\"__rowid__\" = __dv__.\"__rowid__\"")
     assert con.sql == [f"CREATE OR REPLACE VIEW tomb_x AS {select};"]
     assert ec.tombstone_select(
         "st_x", "st_x", parts=["p1.parquet", "p'2.parquet"]) == select
@@ -127,7 +127,7 @@ def test_the_reflection_is_a_subquery_of_the_layer_folded_over_it():
     assert con.sql == [
         f"CREATE OR REPLACE VIEW st_x_q1 AS SELECT {STRIP} "
         f"FROM (SELECT * FROM {SCAN}) AS st_x "
-        "ANTI JOIN dv_abc AS __dv__ ON st_x.__rowid__ = __dv__.__rowid__;"]
+        "ANTI JOIN dv_abc AS __dv__ ON st_x.\"__rowid__\" = __dv__.\"__rowid__\";"]
 
 
 def test_an_empty_table_folds_as_well():
@@ -137,7 +137,7 @@ def test_an_empty_table_folds_as_well():
         over=lambda select: ec.tombstone_select(f"({select}) AS st_x", "st_x"))
     assert con.sql == [
         f"CREATE OR REPLACE VIEW st_x_q1 AS SELECT {STRIP} "
-        "FROM (SELECT CAST(NULL AS BIGINT) AS id WHERE 1=0) AS st_x;"]
+        "FROM (SELECT CAST(NULL AS BIGINT) AS \"id\" WHERE 1=0) AS st_x;"]
     with pytest.raises(ValueError, match="No files provided for reflection view 'st_x_q1'"):
         ec.create_reflection_view(con, "st_x_q1", [], over=lambda select: select)
 

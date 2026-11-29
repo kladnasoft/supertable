@@ -29,11 +29,31 @@ from supertable.utils.sql_compat import is_cte_reference
 # =========================================================
 
 def quote_if_needed(col: str) -> str:
-    """Quote a column name if it contains special characters."""
+    """A column name as the library writes it into SQL: in double quotes.
+
+    Always, whatever the name looks like (``*`` and an empty name are left as
+    they are).  A name used to be quoted only when it had a character other
+    than a letter, a digit or an underscore, and so a column named with a
+    word of the SQL grammar, or with a literal, went into the statement bare:
+
+      * ``order``, ``group``, ``from``, ``to``, ``end``, ``desc``, ``left``,
+        ``at`` and about a hundred more could not be read by name at all,
+        however the query itself quoted them (DuckDB: a parser error);
+      * ``null`` read as NULL in every row and ``2024`` as the number 2024,
+        without an error; ``true``, ``false`` and ``1st`` failed to bind;
+      * with the write probe on, ``newer_than`` on such a column compared
+        against that literal: a stale row replaced a newer one, or a newer
+        row was dropped.
+
+    No list of words is kept, on purpose: DuckDB's grows with its releases
+    (102 of its 489 keywords are refused as a bare column at 1.5.5), and a
+    list does not cover a name that is a number.  Quoting changes nothing for
+    any other name: DuckDB matches a quoted identifier without regard to case
+    as it does a bare one, and names the column in the result as the file
+    does.
+    """
     col = col.strip()
-    if col == "*":
-        return "*"
-    if all(ch.isalnum() or ch == "_" for ch in col):
+    if col == "*" or not col:
         return col
     return '"' + col.replace('"', '""') + '"'
 

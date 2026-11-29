@@ -438,14 +438,14 @@ class TestCreateRbacViewSql:
 
     def test_star_reflection_masked_columns(self):
         sql = self._sql(rbac_view_def=MASK_AND_ROWS, projected_columns=[])
-        assert "SELECT id, amount FROM base" in sql
+        assert 'SELECT "id", "amount" FROM base' in sql
 
     def test_narrowed_reflection_masked_columns_intersects(self):
         sql = self._sql(
             rbac_view_def=MASK_ONLY,
             projected_columns=["id", "__rowid__", "__timestamp__"],
         )
-        assert "SELECT id FROM base" in sql
+        assert 'SELECT "id" FROM base' in sql
 
     def test_narrowed_reflection_keeps_allowed_system_column(self):
         """A role granted __rowid__ (OData) keeps it: it is in the reflection."""
@@ -461,7 +461,7 @@ class TestCreateRbacViewSql:
         sql = self._sql(
             rbac_view_def=MASK_ONLY, projected_columns=["secret"],
         )
-        assert "SELECT id, amount, region FROM base" in sql
+        assert 'SELECT "id", "amount", "region" FROM base' in sql
 
     def test_filter_only_column_is_stripped(self):
         sql = self._sql(
@@ -478,11 +478,11 @@ class TestCreateRbacViewSql:
             projected_columns=["id", "region", "__rowid__"],
             filter_only_columns=["region"],
         )
-        assert "SELECT id FROM base" in sql
+        assert 'SELECT "id" FROM base' in sql
 
     def test_no_projection_argument_behaves_as_before(self):
         """Callers that pass nothing get the pre-fix SQL exactly."""
         assert "SELECT * FROM base" in self._sql(rbac_view_def=EU_ROWS)
-        assert "SELECT id, amount FROM base" in self._sql(
+        assert 'SELECT "id", "amount" FROM base' in self._sql(
             rbac_view_def=MASK_AND_ROWS,
         )

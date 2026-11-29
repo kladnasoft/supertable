@@ -134,11 +134,15 @@ class TestQuoteIfNeeded:
     def test_star_passthrough(self):
         assert quote_if_needed("*") == "*"
 
+    # Every name is quoted, not only one with a special character: a column
+    # named with a word of the SQL grammar (order, group, from) could not be
+    # read, and one named with a literal (null, 123) read as that literal.
+    # See test_a_column_name_is_always_quoted.py.
     def test_simple_column(self):
-        assert quote_if_needed("age") == "age"
+        assert quote_if_needed("age") == '"age"'
 
     def test_column_with_underscore(self):
-        assert quote_if_needed("first_name") == "first_name"
+        assert quote_if_needed("first_name") == '"first_name"'
 
     def test_column_with_space(self):
         assert quote_if_needed("first name") == '"first name"'
@@ -150,10 +154,11 @@ class TestQuoteIfNeeded:
         assert quote_if_needed('col"x') == '"col""x"'
 
     def test_strips_whitespace(self):
-        assert quote_if_needed("  age  ") == "age"
+        assert quote_if_needed("  age  ") == '"age"'
 
     def test_numeric_column(self):
-        assert quote_if_needed("123") == "123"
+        """Bare, ``SELECT 123`` is the number and not the column."""
+        assert quote_if_needed("123") == '"123"'
 
     def test_empty_string(self):
         assert quote_if_needed("") == ""

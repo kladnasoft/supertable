@@ -516,7 +516,7 @@ def test_the_statement_of_a_roles_view_is_the_one_it_was():
                         projected_columns=["a", "b"], filter_only_columns=["b"])
     ec.create_rbac_view(con, "st_x_q1", "rbac_u", RbacViewDef())
     assert con.sql == [
-        "CREATE OR REPLACE VIEW rbac_v AS SELECT id FROM st_x_q1 WHERE region = 'eu';",
+        "CREATE OR REPLACE VIEW rbac_v AS SELECT \"id\" FROM st_x_q1 WHERE region = 'eu';",
         "CREATE OR REPLACE VIEW rbac_w AS SELECT COLUMNS(c -> lower(c) NOT IN ('b')) "
         "FROM st_x_q1 WHERE a > 1;",
         "CREATE OR REPLACE VIEW rbac_u AS SELECT * FROM st_x_q1;",
