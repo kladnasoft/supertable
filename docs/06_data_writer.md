@@ -211,7 +211,7 @@ summary = writer.compact(
 
 The target root and table must already exist. `small_only=False` considers all resources for rewriting. Any nonempty deletion vector is processed first; **`force_tombstones=False` does not disable that phase in the current implementation**. The argument is recorded in the result and lineage but does not control the branch.
 
-The returned dictionary contains query/actor/table identity, requested options, `files_before`, `files_after`, `files_compacted`, `tombstone_rows_removed`, `tombstone_files_rewritten`, `new_resources`, `sunset_files`, `total_rows_written`, `duration`, `lineage`, and `timings`. `total_rows_written` comes from the resource-compaction phase, not a final logical table count. If nothing is rewritten or retired and the deletion vector is the one it was, no new snapshot is published. A compaction that writes no file keeps the snapshot's schema as it is.
+The returned dictionary contains query/actor/table identity, requested options, `files_before`, `files_after`, `files_compacted`, `tombstone_rows_removed`, `tombstone_files_rewritten`, `new_resources`, `sunset_files`, `total_rows_written`, `duration`, `lineage`, and `timings`. `total_rows_written` comes from the resource-compaction phase, not a final logical table count. If nothing is rewritten or retired and the deletion vector is the one it was, no new snapshot is published. A compaction that writes no file keeps the snapshot's schema as it is, and one that rewrites some of the table's files keeps the columns the schema had beside the columns of the files it wrote (see [schema behavior](03_data_model.md#schema-behavior)).
 
 ## Error handling and operational boundaries
 

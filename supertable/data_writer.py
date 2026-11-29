@@ -1972,6 +1972,12 @@ class DataWriter:
                     if all_new_resources else None
                 )
 
+                # keep_columns: the schema of the files this compaction wrote,
+                # and the columns the snapshot's schema has that those files
+                # lack.  The files it left alone are still the table's; a
+                # column only they hold was dropped from the schema, and a
+                # query that named it was then refused ("Missing required
+                # column(s)") until a write carried the column again.
                 new_snapshot_dict, new_snapshot_path = simple_table.update(
                     update_new_resources,
                     all_sunset,
@@ -1979,6 +1985,7 @@ class DataWriter:
                     last_snapshot=last_simple_table,
                     last_snapshot_path=last_simple_table_path,
                     lineage=eff_lineage,
+                    keep_columns=True,
                 )
                 mark("update_simple")
 

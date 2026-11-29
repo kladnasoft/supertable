@@ -88,6 +88,33 @@ def _schema_list_from_polars_df(model_df: Any) -> List[Dict[str, Any]]:
 from supertable.rbac.access_control import check_write_access
 
 
+def _with_the_columns_it_had(previous: Any, new: Any) -> Any:
+    """*new*, and after its own columns the ones *previous* has and *new* lacks.
+
+    Both are a snapshot's ``schema``: a dict of column name to type as
+    ``collect_schema`` writes it, or the list of field dicts older snapshots
+    hold.  A column of *new* is as *new* has it.  A column only *previous*
+    has is kept as it was written there, type and all: nothing is put
+    together again from a type's name, which loses a timestamp's zone and a
+    decimal's scale.  (Of a list-shaped *previous* a column's ``type`` is
+    kept, which is what the readers of a schema take from such an entry.)
+
+    Returns *new* itself when it is not a dict of columns or lacks none.
+    """
+    if not isinstance(new, dict) or not new:
+        return new
+    kept: Dict[str, Any] = {}
+    if isinstance(previous, dict):
+        kept = {name: kind for name, kind in previous.items() if name not in new}
+    elif isinstance(previous, list):
+        for field in previous:
+            if isinstance(field, dict) and field.get("name") is not None:
+                name = str(field["name"])
+                if name not in new and name not in kept:
+                    kept[name] = str(field.get("type", ""))
+    return {**new, **kept} if kept else new
+
+
 class SimpleTable:
     """
     Simple-table layout on storage (heavy data) + Redis leaf pointer (meta).
@@ -379,7 +406,8 @@ class SimpleTable:
             "total_bytes": int(total_bytes),
         }
 
-    def update(self, new_resources, sunset_files, model_df, last_snapshot=None, last_snapshot_path=None, lineage=None, profiler: Optional[Profiler] = None):
+    def update(self, new_resources, sunset_files, model_df, last_snapshot=None, last_snapshot_path=None, lineage=None, profiler: Optional[Profiler] = None,
+               keep_columns: bool = False):
         """
         Build and write a new heavy snapshot on storage.
         Returns: (snapshot_dict, snapshot_path)
@@ -396,6 +424,16 @@ class SimpleTable:
                 update paths are allowed to change schema; deletes never are.
             lineage: Optional dict of data provenance metadata.  Stored in the
                 snapshot JSON so historical versions carry their origin.
+            keep_columns: the columns the previous snapshot's schema has and
+                *model_df* lacks stay in the schema, as they were, after
+                *model_df*'s own.  For a compaction, whose *model_df* is the
+                schema of the files it rewrote: the files it left alone are
+                still the table's, and a query is refused a column the
+                schema does not list (``DataEstimator``: "Missing required
+                column(s)"), so a compaction that rewrote only files without
+                a column made that column unreadable by name.  A write
+                leaves it False: what a write records is its own frame's
+                schema.
         """
         p = profiler or get_null_profiler()
         if last_snapshot is not None and last_snapshot_path is not None:
@@ -430,6 +468,9 @@ class SimpleTable:
                 if not schema_list:
                     # Fallback: derive schema from Polars dtypes if helper returns empty.
                     schema_list = _schema_list_from_polars_df(model_df)
+                if keep_columns:
+                    schema_list = _with_the_columns_it_had(
+                        last_simple_table.get("schema"), schema_list)
                 last_simple_table["schema"] = schema_list
                 # Also store a Spark StructType JSON for downstream Delta mirrors.
                 try:
