@@ -1493,10 +1493,16 @@ class TestDataReaderExecute:
         mock_extend,
     ):
         import polars as pl
+        from supertable.data_classes import TableDefinition
         from supertable.data_reader import DataReader, Status
 
         mock_parser = MagicMock()
-        mock_parser.get_table_tuples.return_value = [("super", "tbl", "t")]
+        # What a parser hands back for a table: a TableDefinition.  This
+        # stand-in was a bare tuple, which no parser returns.  The step that
+        # attaches a read's deletion vector and share filter failed on it,
+        # and the read went on only because a handler there let any failure
+        # pass; that handler now refuses the read.
+        mock_parser.get_table_tuples.return_value = [TableDefinition("super", "tbl", "t")]
         mock_parser.original_query = "SELECT * FROM tbl"
         mock_parser_cls.return_value = mock_parser
         mock_get_storage.return_value = MagicMock()

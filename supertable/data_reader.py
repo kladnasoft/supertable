@@ -592,7 +592,15 @@ class DataReader:
             # carry only a path, and reading the deletion vector out of the
             # inline payload alone silently skipped it. See the method.
             try:
-                catalog = RedisCatalog()
+                # The catalog is asked only for an alias the estimator kept no
+                # snapshot for, and it is built when the first such alias
+                # comes up, inside the handler that fails the read.  It used
+                # to be built here, ahead of the loop and outside both
+                # handlers: a catalog that could not be built was caught by
+                # the last handler of this block, which logged it and let the
+                # read go on with no deletion vector and no share filter for
+                # any table (a deleted row came back under Status.OK).
+                catalog = None
                 # ONE snapshot per read.  The estimator listed each table's
                 # files from a snapshot it read above; the deletion vector and
                 # the share row filter belong to that same snapshot and are
@@ -618,6 +626,8 @@ class DataReader:
                             # no single snapshot for (a CTE name, the legacy
                             # merged-table branch).  The catalog is asked, as
                             # it always was.
+                            if catalog is None:
+                                catalog = RedisCatalog()
                             payload = self._resolve_snapshot(
                                 catalog, td.super_name, td.simple_name,
                             )
@@ -716,11 +726,19 @@ class DataReader:
                 # — the reason H2 needed THREE handlers fixed, not two.
                 raise
             except Exception as e:
-                # Everything else here is genuinely optional (dedup config),
-                # so degrading is correct: it changes which rows are shown
-                # only in ways the caller asked for, not which rows are
-                # ALLOWED to be shown.
-                logger.warning(self._lp(f"[dedup] config lookup failed, skipping dedup: {e}"))
+                # Nothing in this block is optional.  It establishes the two
+                # controls and does nothing else, so whatever fails outside
+                # the two handlers above has left them unestablished for the
+                # tables the loop had not reached, and the read is refused.
+                # This handler used to log "config lookup failed, skipping
+                # dedup" and let the read go on.  It was written for the
+                # lookup of a table's dedup-on-read setting, which a read
+                # could do without; that lookup left this block and the
+                # handler stayed, over the lookups a read cannot do without.
+                raise ReadAccessUnavailable(
+                    "cannot establish the deletion vector and the share row "
+                    f"filter of this read: {e}"
+                ) from e
 
             if not reflection.supers:
                 message = "No parquet files found"
