@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Dict, List, NamedTuple, Optional, Set
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 
 class PredInterval(NamedTuple):
@@ -72,6 +72,16 @@ class SuperSnapshot:
     #: read as ``files`` lists them.  Set by ``DataEstimator.estimate``, used
     #: by the DuckDB engine only.
     files_in_read_order: Optional[List[str]] = None
+    #: The columns that ``files`` do not all hold as one type (BIGINT in one
+    #: file and DOUBLE in another), named as a reader of the files names
+    #: them; ``None`` where that is not known, which stands for every column.
+    #: The engine compares such a column with a constant inside each file
+    #: with the constant turned into the file's own type, and returned rows
+    #: the comparison does not hold for; told which columns they are, it
+    #: compares them as they are read (``engine_common.files_read``).  Empty
+    #: for a snapshot that is not made by ``DataEstimator.estimate``: its
+    #: files are read as they always were.  Used by the DuckDB engine only.
+    columns_of_several_types: Optional[Tuple[str, ...]] = ()
 
 
 @dataclass

@@ -723,6 +723,75 @@ def _reflection_select_cols(
     return ", ".join(parts) if parts else "*"
 
 
+#: Stands for every column where the columns of several types are named
+#: (``files_read``): what the files of a table hold is not known.
+EVERY_COLUMN = "*"
+
+
+def _as_read_together(column: str) -> str:
+    """*column* (a quoted name, or a ``COLUMNS(...)``) as an expression with
+    the same value in every row, of the same type.
+
+    It is there to be something other than the column itself: see
+    ``files_read``.  DuckDB does not take it for the column (it keeps the
+    ``CASE`` even where the column cannot be NULL), which the reads of
+    ``test_a_column_of_several_types_is_compared_as_it_is_read`` would show
+    if a release did."""
+    return f"CASE WHEN {column} IS NULL THEN NULL ELSE {column} END"
+
+
+def files_read(files: List[str], several: Optional[Any] = None) -> str:
+    """What a reflection reads its rows FROM: the scan of *files*, and for
+    the columns *several* the scan with each of them read through an
+    expression of its own value.
+
+    *several* are the columns the files do not all hold as one type
+    (``processing.columns_of_several_types``), spelled as the scan names
+    them, or ``EVERY_COLUMN`` among them where that is not known.
+
+    A column that is BIGINT in one file and DOUBLE in another is read as
+    DOUBLE.  DuckDB hands a comparison of a column with a constant down to
+    the files, and into a file whose type is not the one the column is read
+    as it hands the constant turned into that file's type: ``n = -15.5``
+    became ``n = -16`` in the BIGINT file and returned the row of -16;
+    ``n < 0.5`` became ``n < 0`` there and lost the row of 0.  So did a DATE
+    beside a TIMESTAMP, two scales of a DECIMAL, a DECIMAL beside a DOUBLE,
+    and a FLOAT beside a DOUBLE; and so did the row filter of a role or of a
+    share, which is such a comparison.  (The same rows held as a table,
+    ``SUPERTABLE_DUCKDB_MATERIALIZE=table``, were compared as read.)
+
+    A comparison with an expression is not handed down as one with the
+    column is: it is evaluated on the value the column is read as.  So these
+    columns are shown through one, and every other column as it is, with its
+    comparisons handed down to the files as before:
+
+        (SELECT * REPLACE (CASE WHEN "n" IS NULL THEN NULL ELSE "n" END AS "n")
+           FROM parquet_scan([...], union_by_name=TRUE, HIVE_PARTITIONING=FALSE))
+
+    The names, the order and the types of the columns are those of the scan,
+    and a column a query does not read is still not read from the files.  A
+    name in *several* must be a column of the scan (DuckDB refuses a
+    ``REPLACE`` of one that is not) and is given once.
+
+    Where the columns are not known every column is shown that way: nothing
+    is then compared inside a file by its bounds, which is slower and right.
+    """
+    listed = ", ".join(f"'{escape_parquet_path(f)}'" for f in files)
+    scan = f"parquet_scan([{listed}], union_by_name=TRUE, HIVE_PARTITIONING=FALSE)"
+    names = [str(c) for c in (several or ()) if c]
+    if not names:
+        return scan
+    if EVERY_COLUMN in names:
+        return f"(SELECT {_as_read_together('COLUMNS(*)')} FROM {scan})"
+    once_each: Dict[str, str] = {}
+    for name in names:
+        once_each.setdefault(name_as_compared(name), name)
+    replaced = ", ".join(
+        f"{_as_read_together(quote_if_needed(name))} AS {quote_if_needed(name)}"
+        for name in once_each.values())
+    return f"(SELECT * REPLACE ({replaced}) FROM {scan})"
+
+
 def create_reflection_table(
         con: duckdb.DuckDBPyConnection,
         table_name: str,
@@ -998,6 +1067,7 @@ def reflection_view_select(
         columns: Optional[List[str]] = None,
         column_types: Optional[Dict[str, str]] = None,
         possible: Optional[List[str]] = None,
+        several: Optional[Any] = None,
 ) -> str:
     """The SELECT a reflection view stands for: *columns* of *files*, and
     each of *possible* that the files hold (``_reflection_select_cols``).
@@ -1005,6 +1075,10 @@ def reflection_view_select(
     With no *files* but a declared *column_types*, a typed zero-row relation
     (see ``create_reflection_view``).  *view_name* is only named in the error
     for a table that has neither files nor a schema.
+
+    *several* are the columns the files do not all hold as one type: a
+    comparison with one of them is made on the value it is read as
+    (``files_read``).  Without any the SELECT is what it was.
     """
     if not files:
         empty_select = _empty_relation_select(columns, column_types, possible)
@@ -1013,13 +1087,8 @@ def reflection_view_select(
         # WHERE 1=0 keeps the declared column types while guaranteeing no row.
         return f"SELECT {empty_select} WHERE 1=0"
 
-    parquet_files_str = ", ".join(f"'{escape_parquet_path(f)}'" for f in files)
     select_cols = _reflection_select_cols(columns, possible)
-    return (
-        f"SELECT {select_cols} "
-        f"FROM parquet_scan([{parquet_files_str}], "
-        f"union_by_name=TRUE, HIVE_PARTITIONING=FALSE)"
-    )
+    return f"SELECT {select_cols} FROM {files_read(files, several)}"
 
 
 def create_reflection_view(
@@ -1030,6 +1099,7 @@ def create_reflection_view(
         column_types: Optional[Dict[str, str]] = None,
         over: Optional[Callable[[str], str]] = None,
         possible: Optional[List[str]] = None,
+        several: Optional[Any] = None,
 ) -> None:
     """CREATE OR REPLACE VIEW ... AS SELECT ... FROM parquet_scan(...).
 
@@ -1060,9 +1130,13 @@ def create_reflection_view(
     into this view.
 
     *possible* is ``_reflection_select_cols``'s: names shown where the files
-    hold a column of that name.
+    hold a column of that name.  *several* is ``files_read``'s: the columns
+    the files do not all hold as one type.
     """
-    select = reflection_view_select(view_name, files, columns, column_types, possible)
+    # Handed on only when there are any, like *possible* and *over* by the
+    # callers of this function.
+    more = {"several": several} if several else {}
+    select = reflection_view_select(view_name, files, columns, column_types, possible, **more)
     body = select if over is None else over(select)
     con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {body};")
 
@@ -1086,6 +1160,7 @@ def create_reflection_view_with_presign_retry(
         column_types: Optional[Dict[str, str]] = None,
         over: Optional[Callable[[str], str]] = None,
         possible: Optional[List[str]] = None,
+        several: Optional[Any] = None,
 ) -> bool:
     """
     Create a lazy reflection VIEW with automatic presign fallback on HTTP errors.
@@ -1104,6 +1179,12 @@ def create_reflection_view_with_presign_retry(
     *possible* is ``_reflection_select_cols``'s: names shown where the files
     hold a column of that name.
 
+    *several* is ``files_read``'s: the columns the files do not all hold as
+    one type.  A view shows them so that a comparison is made on the value
+    read.  A materialised reflection has no use for it: its rows are in a
+    table before anything is compared, each column in the one type it is
+    read as.
+
     Returns True if the presign fallback was used.
     """
     # Each handed on only when there is something to hand on: what stands in
@@ -1119,6 +1200,8 @@ def create_reflection_view_with_presign_retry(
         )
     if over is not None:
         more["over"] = over
+    if several:
+        more["several"] = several
 
     def create(paths: List[str]) -> None:
         create_reflection_view(con, view_name, paths, columns, column_types, **more)

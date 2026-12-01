@@ -84,7 +84,9 @@ Until 3.5.9 the role was looked up once, in the reader's SuperTable, and every t
 
 ## 3. Build row predicates
 
-`FilterBuilder` converts structured definitions to a SQL predicate. A list of filters is joined with AND. A dictionary can contain column conditions, `AND`, `OR`, or `NOT` groups.
+`FilterBuilder` converts structured definitions to a SQL predicate. A list of filters is joined with AND. A dictionary can contain column conditions, `AND`, `OR`, or `NOT` groups, and its entries are joined with AND as well.
+
+An `OR` group that stands beside another condition is one group: it is written in parentheses as a whole. It used to be written `(a) OR (b)` and joined as it was, so `[{"OR": [a, b]}, c]`, the same two items in the other order, and one dictionary holding `OR` and `c` all became `(a) OR (b) AND c`, which SQL reads as `a OR (b AND c)`: every row of `a` was shown to the role whatever `c` said. Only the nested form below was written right. A role defined in one of those shapes sees fewer rows now, the rows its filters mean; a group that stands alone, and every other definition, is written as before.
 
 ```python
 filters = {

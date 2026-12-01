@@ -47,6 +47,7 @@ from supertable.engine.engine_common import (
     has_remote_path,
     FILE_ACCESS_LOCAL,
     FILE_ACCESS_OPEN,
+    EVERY_COLUMN,
 )
 
 
@@ -877,6 +878,7 @@ class DuckDBEngine:
             kept_views: Optional[List[str]] = None,
             alias_to_version: Optional[dict] = None,
             alias_to_possible: Optional[dict] = None,
+            alias_to_several: Optional[dict] = None,
     ):
         """Build reflection -> tombstone -> RBAC views and rewrite the query.
 
@@ -931,6 +933,11 @@ class DuckDBEngine:
         passes on.  It is part of what a view is made of: two reads of one
         table that differ in it have two views.
 
+        ``alias_to_several`` names, per alias, the columns its files do not
+        all hold as one type (``engine_common.files_read``): the reflection
+        shows them so that a comparison is made on the value read.  It is
+        part of what a view is made of, too.
+
         Returns ``(executing_query, tried_presign)``.
         """
         # Per-query suffix so concurrent requests on the same table do not
@@ -971,13 +978,18 @@ class DuckDBEngine:
             keeper = None
         versions = alias_to_version or {}
         possible_of = alias_to_possible or {}
+        several_of = alias_to_several or {}
 
         def shown_where_held(alias) -> dict:
             """The names of *alias* for the functions that write a SELECT:
             handed on only when there are any, so that what stands in for
-            one of them is called as it always was."""
+            one of them is called as it always was.  And the columns of
+            several types, the same way."""
             names = possible_of.get(alias)
-            return {"possible": list(names)} if names else {}
+            more = {"possible": list(names)} if names else {}
+            if several_of.get(alias):
+                more["several"] = list(several_of[alias])
+            return more
 
         def free_name(wanted: str, named) -> str:
             """*wanted*, or the same name with another suffix when a view the
@@ -999,6 +1011,7 @@ class DuckDBEngine:
             files = alias_to_files[alias]
             cols = alias_to_columns[alias]
             possible = tuple(possible_of.get(alias) or ())
+            several = tuple(several_of.get(alias) or ())
             tomb_def = tombstone_views.get(alias)
 
             if not materialised and not self._reads_vector_from_a_store(tomb_def):
@@ -1007,7 +1020,7 @@ class DuckDBEngine:
                 view = f"{table_name}_{query_suffix}"
                 cache_key = getattr(tomb_def, "cache_key", None) if tomb_def else None
                 tomb_path = getattr(tomb_def, "tombstone_path", None) if tomb_def else None
-                made_of = (files, cols, cache_key, tomb_path, possible)
+                made_of = (files, cols, cache_key, tomb_path, possible, several)
                 if view in folded_from and folded_from[view][0] == made_of:
                     folded[alias] = folded_from[view][1]
                     continue
@@ -1102,7 +1115,7 @@ class DuckDBEngine:
             # replaced it (CREATE OR REPLACE) with a view of its own files,
             # and the earlier read answered from those.
             wanted = f"{table_name}_{query_suffix}"
-            made_of = (files, cols, possible)
+            made_of = (files, cols, possible, several)
             same = next((name for parts, name in layered_from.get(wanted, [])
                          if parts == made_of), None)
             if same is not None:
@@ -1354,7 +1367,8 @@ class DuckDBEngine:
 
                 (alias_to_table_name, alias_to_files, alias_to_columns,
                  alias_to_column_types, alias_to_filter_only,
-                 alias_to_version, paths, alias_to_possible) = self._query_tables(
+                 alias_to_version, paths, alias_to_possible,
+                 alias_to_several) = self._query_tables(
                     reflection, parser, log_prefix)
                 con = self._ready_connection(con, query_manager.temp_dir, paths)
                 st_file_access = database.state["file_access"]
@@ -1370,6 +1384,7 @@ class DuckDBEngine:
                     created_tables=created_tables,
                     kept_views=kept_views, alias_to_version=alias_to_version,
                     alias_to_possible=alias_to_possible,
+                    alias_to_several=alias_to_several,
                 )
                 apply_runtime_pragmas(con, engine_config)
 
@@ -1432,9 +1447,10 @@ class DuckDBEngine:
                       log_prefix: str = ""):
         """What each table of the query is read as: per alias the hashed
         name, the files, the columns, the column types, the columns read for
-        a row filter only, the snapshot version and the names shown where
-        the files hold them; and every path the query hands DuckDB.  Nothing
-        here touches a connection."""
+        a row filter only, the snapshot version, the names shown where the
+        files hold them and the columns the files do not all hold as one
+        type; and every path the query hands DuckDB.  Nothing here touches a
+        connection."""
         snapshots_by_key = {
             (sup.super_name, sup.simple_name): sup for sup in reflection.supers
         }
@@ -1444,6 +1460,7 @@ class DuckDBEngine:
         alias_to_filter_only: dict = {}
         alias_to_version: dict = {}
         alias_to_possible: dict = {}
+        alias_to_several: dict = {}
         for td in parser.get_table_tuples():
             sup = snapshots_by_key.get((td.super_name, td.simple_name))
             if not sup:
@@ -1572,6 +1589,14 @@ class DuckDBEngine:
             # table with no resources has no footer to take a schema from.
             alias_to_column_types[td.alias] = dict(sup.column_types or {})
             alias_to_version[td.alias] = sup.simple_version
+            # The columns the files do not all hold as one type, which the
+            # estimator worked out from the statistics; every column where
+            # it could not (None).  Nothing for a snapshot that says nothing.
+            several = getattr(sup, "columns_of_several_types", ())
+            if several is None:
+                alias_to_several[td.alias] = (EVERY_COLUMN,)
+            elif several:
+                alias_to_several[td.alias] = tuple(several)
 
         # Every path this query hands DuckDB: the data files, and the parts of
         # each deletion vector, which are resolved as the data files are.
@@ -1582,7 +1607,7 @@ class DuckDBEngine:
                          else [x for x in (tomb_path or []) if x])
         return (alias_to_table_name, alias_to_files, alias_to_columns,
                 alias_to_column_types, alias_to_filter_only,
-                alias_to_version, paths, alias_to_possible)
+                alias_to_version, paths, alias_to_possible, alias_to_several)
 
 
 class StreamHandle:

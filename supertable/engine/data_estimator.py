@@ -22,6 +22,7 @@ from supertable.redis_catalog import RedisCatalog  # Redis leaf pointers for sna
 
 from supertable.utils.sql_parser import TableDefinition
 from supertable.processing import (
+    columns_of_several_types,
     load_stats,
     order_files_by_stats,
     prune_files_by_predicates,
@@ -982,11 +983,16 @@ class DataEstimator:
                     order_by = self.scan_order.get((super_name.lower(), simple_name.lower()))
 
                 # Load the stats artifact ONCE per table and reuse it for
-                # predicate pruning, projection sizing and the file order
+                # predicate pruning, projection sizing, the file order and
+                # the columns that are not of one type in every file
                 # (cache-backed: a repeated read of the same table is a memory
-                # hit). Only load when at least one consumer needs it.
+                # hit). Only load when at least one consumer needs it.  The
+                # last of them is every read of two files or more: a column
+                # of two types is compared wrongly wherever the query, or
+                # the row filter of a role or share, compares it.
                 stats_df: Optional["polars.DataFrame"] = None
-                if stats_file and (need_projection or has_predicate or order_by):
+                if stats_file and (need_projection or has_predicate or order_by
+                                   or len(raw_keys) > 1):
                     stats_df = load_stats(stats_file, allow_cache=True, profiler=prune_profiler)
 
                 # Read-path pruning: drop raw keys whose stats prove they cannot
@@ -1054,6 +1060,12 @@ class DataEstimator:
                         # one path: the listed list's own entry).
                         resolved = dict(zip(survivors, parquet_files))
                         super_snapshot.files_in_read_order = [resolved[k] for k in in_read_order]
+                    # The columns these files do not all hold as one type,
+                    # named as a reader of the files in the order it is
+                    # handed them names them; None where the statistics do
+                    # not say (processing.columns_of_several_types).
+                    super_snapshot.columns_of_several_types = columns_of_several_types(
+                        in_read_order if in_read_order is not None else survivors, stats_df)
                     supers.append(super_snapshot)
 
                     # Keep the snapshot these files were listed from, for the

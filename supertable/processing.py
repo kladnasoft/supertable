@@ -7416,6 +7416,143 @@ def _columns_of_several_kinds(
     return several
 
 
+def columns_of_several_types(
+        file_keys: List[str],
+        stored_stats_df: Optional[polars.DataFrame],
+) -> Optional[Tuple[str, ...]]:
+    """The columns the files *file_keys* do not all hold as one type, named
+    as a reader of the files in that order names them; ``None`` when the
+    statistics cannot say.
+
+    A reader of several files gives a column one type that every file can be
+    read as: a BIGINT and a DOUBLE file are read as DOUBLE, a DATE and a
+    TIMESTAMP file as TIMESTAMP, DECIMAL(10,2) and DECIMAL(10,4) as
+    DECIMAL(12,4).  The query engine compares such a column with a constant
+    inside each file, and for that it turns the constant into the file's own
+    type: ``n = -15.5`` is asked of the BIGINT file as ``n = -16``, and
+    ``n < 0.5`` as ``n < 0``.  Rows came back that the condition does not
+    hold for, and rows it holds for were lost.  The reader is told which
+    columns these are and keeps their comparisons out of the files
+    (``engine_common.reflection_view_select``).
+
+    Unlike ``_columns_of_several_kinds`` the exact type is asked: two scales
+    of a decimal are INT64 / DECIMAL both, and the constant is rounded to the
+    file's scale all the same.  For a column of which every file records its
+    exact type, that alone decides: it says all the two type names do, and a
+    file whose footer has no bounds for a column records no logical type for
+    it.
+
+    A file described before the exact type was recorded is taken to agree
+    with the others where its two type names do, as every file was then.
+    Not so a DECIMAL: nothing says its scale, so it is one of these columns
+    for as long as such a file is among them.
+
+    A column inside a nested one is named by the column it is in: the whole
+    column is what a reader shows.  A name is spelled as the first file that
+    holds the column spells it, which is the name the reader has it under
+    (``union_by_name``; the reader renames a column that is named in another
+    spelling), and a column is named once (``fold_column_name``).
+
+    ``None``: there are no statistics, a file is not described by them, or
+    a column cannot be told from the field of a struct where that matters (a
+    dot in its name, in a file described before the exact type).  What the
+    files hold is then not known, and the reader takes every column for one
+    of these.
+
+    Tables whose files all agree, which is nearly every table, are answered
+    after one look-up per file.
+    """
+    if len(file_keys) < 2:
+        return ()                        # one file has one type for a column
+    if stored_stats_df is None or stored_stats_df.height == 0:
+        return None
+    try:
+        of_file, kinds = stats_derived(
+            stored_stats_df, ("column kinds",), lambda: _column_kinds(stored_stats_df))
+        met: Set[int] = set()
+        in_turn: List[int] = []          # the numbers, as the files meet them
+        for fk in file_keys:
+            n = of_file[fk]
+            if n not in met:
+                met.add(n)
+                in_turn.append(n)
+        if len(in_turn) == 1 and not any(
+                not exact and _is_decimal(logical)
+                for _name, _physical, logical, exact in kinds[in_turn[0]]):
+            # Every file has the same columns, of the same types, and the
+            # statistics tell all there is to a type.
+            return ()
+        # Worked out for each read: it is a walk over the columns of one
+        # file for each of the numbers, and what is kept with the frame
+        # (``stats_derived``) is few, and costs more to make again.
+        return _columns_of_several_types(kinds, in_turn)
+    except Exception:
+        return None                      # a file the statistics do not describe
+
+
+def _is_decimal(logical: str) -> bool:
+    return str(logical or "").upper() == "DECIMAL"
+
+
+def _columns_of_several_types(
+        kinds: List[Tuple[Tuple[str, str, str, str], ...]],
+        in_turn: List[int],
+) -> Optional[Tuple[str, ...]]:
+    """``columns_of_several_types`` for files of the numbers *in_turn*, in
+    the order the files meet them."""
+    told: Dict[str, Set[str]] = {}                  # the leaf's own exact type
+    names: Dict[str, Set[Tuple[str, str]]] = {}     # physical and logical type
+    not_told: Dict[str, Set[Tuple[str, str]]] = {}  # the same, of files without the exact type
+    for n in in_turn:
+        for name, physical, logical, exact in kinds[n]:
+            low = name.lower()
+            names.setdefault(low, set()).add((physical, logical))
+            if exact:
+                told.setdefault(low, set()).add(exact.partition(_EXACT_TYPE_IN)[0])
+            else:
+                not_told.setdefault(low, set()).add((physical, logical))
+    several: Set[str] = set()
+    for low, found in names.items():
+        if len(told.get(low, ())) > 1:
+            several.add(low)
+        elif low in not_told and (
+                len(found) > 1 or any(_is_decimal(logical) for _physical, logical in not_told[low])):
+            several.add(low)
+    if not several:
+        return ()
+
+    def column_of(name: str, exact: str) -> Optional[str]:
+        """The column a leaf is in, or ``None`` where that is not told."""
+        where = exact.partition(_EXACT_TYPE_IN)[2]
+        if where:
+            first = json.loads(where)[0]            # the first step into it
+            return first if isinstance(first, str) else None
+        if "." in name and not exact:
+            return None                             # the field of a struct, or a column
+        return name
+
+    wanted: Set[str] = set()
+    for n in in_turn:
+        for name, _physical, _logical, exact in kinds[n]:
+            if name.lower() in several:
+                column = column_of(name, exact)
+                if column is None:
+                    return None
+                wanted.add(fold_column_name(column))
+
+    # Each as the first file that holds the column spells it.
+    spelled: Dict[str, str] = {}
+    for n in in_turn:
+        for name, _physical, _logical, exact in kinds[n]:
+            column = column_of(name, exact)
+            if column is not None:
+                spelled.setdefault(fold_column_name(column), column)
+            elif any(fold_column_name(maybe) in wanted and fold_column_name(maybe) not in spelled
+                     for maybe in (name, name.partition(".")[0])):
+                return None              # which file spells it first is not told
+    return tuple(spelled[folded] for folded in spelled if folded in wanted)
+
+
 #: From how many kinds of one column on the order of the files can decide the
 #: type a reader gives it (``_kinds_shown``).
 _KINDS_THE_ORDER_DECIDES_FROM = 3

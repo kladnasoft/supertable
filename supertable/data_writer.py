@@ -1132,6 +1132,27 @@ class DataWriter:
             self.validation(dataframe, simple_name, overwrite_columns, newer_than, delete_only)
             mark("validate")
 
+            # --- A frame that brings nothing -----------------------------------
+            # A frame without columns has no rows either (``pl.DataFrame()``,
+            # ``pl.DataFrame([])`` for an empty batch of records, an Arrow
+            # table of no fields).  It brings nothing, and the table is left
+            # as it is: nothing is reserved, locked, created or published.
+            #
+            # It used to store a row.  The ``__timestamp__`` literal below has
+            # no column to take its height from in such a frame and makes it
+            # one row high, while no row id had been reserved for a frame of
+            # no rows: a file of one row holding only ``__timestamp__`` joined
+            # the table, a read showed a row of NULLs, no keyed delete could
+            # name it (it has no row id), and as the first write of a name it
+            # made a table no query could read.
+            #
+            # A keyed write of such a frame is refused above (it lacks its key
+            # columns), and a delete of everything takes no notice of what the
+            # frame holds and goes on.
+            if not delete_only and dataframe.width == 0:
+                logger.info(lp("the frame has no columns and no rows: nothing is written"))
+                return (0, 0, 0, 0)
+
             # --- Assign table-unique __rowid__ --------------------------------
             # Reserve a contiguous block of ids from the per-table Redis
             # counter (INCRBY) so every inserted row gets a value unique

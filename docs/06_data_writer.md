@@ -35,6 +35,8 @@ writer.write(
 
 `total_columns` is the incoming column count before system columns are added. `total_rows` equals rows inserted by this call, not the table's resulting row count. A delete-only call reports zero inserted and total rows. An all-stale `newer_than` call returns `(incoming_columns, 0, 0, 0)` without publishing a new snapshot.
 
+A frame without columns writes nothing. `pl.DataFrame()`, `pl.DataFrame([])` (an empty batch of records) and an Arrow table of no fields have no rows either; the call returns `(0, 0, 0, 0)` and leaves the table as it is: no row ID is reserved, no lock is taken, no snapshot is published, and the first write of a name makes no table. Such an append used to store one row: `__timestamp__` is added to a frame as a literal, which in a frame of no columns is one row high, so a file of one row holding only `__timestamp__` joined the table (`(0, 1, 1, 0)`), read as a row of NULLs that no keyed delete could remove (it has no row ID), and as a first write it made a table no query could read. A keyed write of such a frame is refused as before (its key columns are missing), a delete of everything (`delete_only=True`, `overwrite_columns=[]`) takes no notice of the frame as before, and a frame with columns and no rows is written as before.
+
 ## Append, replace matching keys, and delete
 
 ### Append

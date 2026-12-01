@@ -86,21 +86,45 @@ class FilterBuilder():
         self.filter_query = self.build_filter_query(table_name, columns, filters)
 
     def json_to_sql_clause(self, json_obj):
+        return self._clause(json_obj)[0]
+
+    @staticmethod
+    def _all_of(parts):
+        """*parts* joined with ``AND``; each is ``(text, is an OR at its top
+        level)``.  Returns one such pair.
+
+        ``AND`` binds tighter than ``OR``, so an ``OR`` group that stands
+        beside another condition is put in parentheses as a whole.  It used
+        to be joined as it was: the filters ``[{"OR": [a, b]}, c]``, and one
+        dictionary holding ``OR`` and ``c``, were written ``(a) OR (b) AND
+        c``, which is ``a OR (b AND c)``: every row of ``a`` was shown to the
+        role whatever ``c`` said.  A group that stands alone is written as it
+        was (``(a) OR (b)``), and so is every other text.
+        """
+        if len(parts) == 1:
+            return parts[0]
+        return " AND ".join(f"({text})" if is_or else text for text, is_or in parts), False
+
+    def _clause(self, json_obj):
+        """The predicate *json_obj* stands for, and whether that text is an
+        ``OR`` at its top level (see ``_all_of``)."""
         if isinstance(json_obj, list):
             parts = []
             for item in json_obj:
-                part = self.json_to_sql_clause(item)
-                if part:
+                part = self._clause(item)
+                if part[0]:
                     parts.append(part)
-            return " AND ".join(parts)
+            if not parts:
+                return "", False
+            return self._all_of(parts)
         elif isinstance(json_obj, dict):
             clauses = []
             for key, val in json_obj.items():
                 if key in ("AND", "OR"):
                     nested = [f"({self.json_to_sql_clause(item)})" for item in val]
-                    clauses.append(f" {key} ".join(nested))
+                    clauses.append((f" {key} ".join(nested), key == "OR" and len(nested) > 1))
                 elif key == "NOT":
-                    clauses.append(f"NOT ({self.json_to_sql_clause(val)})")
+                    clauses.append((f"NOT ({self.json_to_sql_clause(val)})", False))
                 elif "range" in val:
                     safe_col = _sanitize_column(key)
                     range_parts = []
@@ -109,15 +133,17 @@ class FilterBuilder():
                         range_parts.append(
                             f"{safe_col} {safe_op} {_render_operand(cond, safe_op)}"
                         )
-                    clauses.append(" AND ".join(range_parts))
+                    clauses.append((" AND ".join(range_parts), False))
                 else:
                     safe_col = _sanitize_column(key)
                     operation = _sanitize_operation(val["operation"])
                     value = _render_operand(val, operation)
-                    clauses.append(f"{safe_col} {operation} {value}")
-            return " AND ".join(clauses)
+                    clauses.append((f"{safe_col} {operation} {value}", False))
+            if not clauses:
+                return "", False
+            return self._all_of(clauses)
         else:
-            return ""
+            return "", False
 
     def build_filter_query(self, table_name, columns, filters):
         """Render the role's row filter into a ``SELECT … WHERE`` statement.
