@@ -1850,7 +1850,9 @@ class DataWriter:
                 # --- Optional mirroring -------------------------------------------
                 # The formats read above are handed over; without them (the
                 # writes failed, or the catalog has no such read) mirroring
-                # reads them itself, as it always did.
+                # reads them itself, as it always did.  footers: of the files
+                # this write wrote; a mirror that states the table's columns
+                # takes them from there instead of reading the files back.
                 try:
                     if without_the_lock:
                         raise _LeftToTheNextWrite()
@@ -1858,6 +1860,7 @@ class DataWriter:
                         super_table=self.super_table,
                         table_name=simple_name,
                         simple_snapshot=new_snapshot_dict,
+                        footers=footer_md_cache,
                         **({} if enabled_mirrors is None else {"mirrors": enabled_mirrors}),
                     )
                 except _LeftToTheNextWrite:
@@ -2478,12 +2481,15 @@ class DataWriter:
                             "published without the table lock: the mirrors are left to the next write"))
                     else:
                         # tidy: a table that is no longer mirrored is rid
-                        # of what was made for its mirrors.
+                        # of what was made for its mirrors, and a mirror of
+                        # what its newest version does not name.
+                        # footers: of the files this compaction wrote.
                         MirrorFormats.mirror_if_enabled(
                             super_table=self.super_table,
                             table_name=simple_name,
                             simple_snapshot=new_snapshot_dict,
                             tidy=True,
+                            footers=footer_md_cache,
                         )
                 except Exception as e:
                     logger.error(lp(f"mirroring failed: {e}"))

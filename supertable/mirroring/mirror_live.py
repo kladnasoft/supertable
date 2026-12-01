@@ -89,7 +89,8 @@ def _state(path: str, named: int, elsewhere: int) -> str:
     return hashlib.md5(f"{path}\x1f{named}\x1f{elsewhere}".encode("utf-8")).hexdigest()[:16]
 
 
-def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> Dict[str, Any]:
+def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
+                  footers: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """*simple_snapshot* as a mirror is to copy it: every file of it holds
     live rows only.
 
@@ -101,6 +102,10 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any])
     Raises when the vector or a file it names rows of cannot be read: a
     mirror is then not made, and stays as the last one left it.  Copying the
     files as they are instead is what put deleted rows into mirrors.
+
+    *footers*: a dict the Parquet footer of every file made here is put
+    into, by the file's path, for the mirrors that state the table's columns
+    (the bytes are at hand here; they would read the file back for it).
     """
     from supertable import processing
 
@@ -143,7 +148,8 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any])
         needed.add(state)
         found = made.get(state)
         if found is None:
-            found = _make(processing, storage, directory, state, path, resource, named, elsewhere, rowid_col)
+            found = _make(processing, storage, directory, state, path, resource, named, elsewhere, rowid_col,
+                          footers=footers)
             if found is None:
                 # A file from before row ids: the vector names none of its
                 # rows, and it is copied as it is.
@@ -178,9 +184,10 @@ def forget_live_files(super_table, table_name: str) -> int:
 
 def _make(processing, storage, directory: str, state: str, path: str, resource: Dict[str, Any],
           named: Optional[polars.DataFrame], elsewhere: polars.DataFrame,
-          rowid_col: str) -> Optional[Tuple[str, int, int]]:
+          rowid_col: str, footers: Optional[Dict[str, Any]] = None) -> Optional[Tuple[str, int, int]]:
     """Write the live rows of the data file *path* and return ``(path, rows,
-    bytes)`` of what was written; ``None`` for a file without row ids."""
+    bytes)`` of what was written; ``None`` for a file without row ids.  The
+    footer of what was written is put into *footers*, when one is given."""
     try:
         frame = processing._read_parquet_safe(
             path, file_size=int(resource.get("file_size") or 0), must_exist=True)
@@ -223,6 +230,12 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
     live_path = os.path.join(directory, name)
     storage.makedirs(directory)
     storage.write_bytes(live_path, data)
+    if footers is not None and data:
+        try:
+            import pyarrow.parquet as pq
+            footers[live_path] = pq.read_metadata(io.BytesIO(data))
+        except Exception as e:                         # the mirror reads the file for it instead
+            logger.debug(f"[mirror] the footer of {live_path} was not kept: {e}")
     return live_path, int(live.height), len(data)
 
 

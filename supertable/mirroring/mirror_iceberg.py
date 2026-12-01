@@ -130,15 +130,40 @@ def write_iceberg_table(super_table, table_name: str, simple_snapshot: Dict[str,
 #     <org>/<super>/iceberg/<table>/{data,metadata}
 #   and updates metadata/version-hint.text to point to vN.metadata.json.
 #
+#     metadata/v<N>.metadata.json    the table: its columns, its one snapshot
+#     metadata/snap-...avro          that snapshot's manifest list
+#     metadata/<uuid>-m0.avro        its manifest: every data file of the table
+#     metadata/version-hint.text     N
+#     data/<hash>_<name>             copies of the files version N names
+#     _mirror_state.json             what version N holds (mirror_common)
+#
+# - A version names every file of the table as added by its one snapshot; the
+#   copies of files that left the table are deleted when the version that
+#   does not name them is written, so no version before the newest is named.
+#   Versions are counted by the mirror itself.  They were the table's
+#   snapshot version plus one: a table that was dropped and written again
+#   began at 2 again, below the versions of the table before it, and a reader
+#   that looks for the newest version found one of those.
+# - The table's columns are taken from its files (mirror_schema), each with a
+#   number it keeps from one version to the next.  The schema used to be made
+#   from a list of columns, and a snapshot's schema is a dict: it had no
+#   fields, and no reader could find a column.
+# - Only the files that are new to the mirror are copied, and the copies of
+#   files the table no longer has are removed (mirror_common).  Every file
+#   was copied at every write, and only the copies of ``mirror_live`` files
+#   were ever removed.
+#
 # References:
 # - Iceberg spec: https://iceberg.apache.org/spec/
 #   (manifest list fields, manifest entry/data file fields, table metadata fields)
 
-import hashlib as _hashlib
 import json as _json
+import re as _re
 import struct as _struct
 import uuid as _uuid
 from typing import Optional, Tuple
+
+from supertable.mirroring import mirror_common, mirror_schema
 
 
 _AVRO_MAGIC = b"Obj\x01"
@@ -296,7 +321,11 @@ def _encode_datum(schema: Any, value: Any) -> bytes:
 
 def _encode_avro_header(schema: Dict[str, Any], metadata: Dict[str, bytes]) -> Tuple[bytes, bytes]:
     schema_json = _json.dumps(schema, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    meta_map: Dict[str, bytes] = {"avro.schema": schema_json, **metadata}
+    # The blocks are written as they are.  A file that does not name its
+    # codec is one without compression by Avro's own rule, but pyiceberg
+    # takes it for the table's default (gzip) and refuses it: the codec is
+    # named.
+    meta_map: Dict[str, bytes] = {"avro.schema": schema_json, "avro.codec": b"null", **metadata}
 
     out = bytearray()
     out.extend(_AVRO_MAGIC)
@@ -310,21 +339,19 @@ def _encode_avro_header(schema: Dict[str, Any], metadata: Dict[str, bytes]) -> T
 
 
 def _avro_ocf_dump(schema: Dict[str, Any], records: List[Dict[str, Any]], metadata: Optional[Dict[str, bytes]] = None) -> bytes:
-    metadata = metadata or {}
-    header, sync = _encode_avro_header(schema, metadata)
-    body = bytearray()
-
-    # Single data block
-    block_payload = bytearray()
+    payload = bytearray()
     for r in records:
-        block_payload.extend(_encode_datum(schema, r))
+        payload.extend(_encode_datum(schema, r))
+    return _avro_ocf(schema, len(records), bytes(payload), metadata)
 
-    body.extend(_encode_long(len(records)))
-    body.extend(_encode_long(len(block_payload)))
-    body.extend(block_payload)
-    body.extend(sync)
 
-    return header + bytes(body)
+def _avro_ocf(schema: Dict[str, Any], count: int, payload: bytes, metadata: Optional[Dict[str, bytes]] = None) -> bytes:
+    """An Avro object container file of *count* records of *schema*, whose
+    encoding is *payload*: a header and one block."""
+    header, sync = _encode_avro_header(schema, metadata or {})
+    if not count:
+        return header                                # a file of no records has no block
+    return header + _encode_long(count) + _encode_long(len(payload)) + payload + sync
 
 
 def _new_snapshot_id() -> int:
@@ -338,12 +365,42 @@ def _new_snapshot_id() -> int:
 
 
 def _storage_path_to_uri(storage: Any, object_path: str) -> str:
-    # Iceberg requires file_path to be a full URI with FS scheme.
+    """*object_path* as a reader outside this process finds it.
+
+    An Iceberg table names its files by where they are, in full: its
+    location, its manifests and every data file.  A path relative to the
+    lake's folder means something to this process only.
+    """
     if "://" in object_path:
         return object_path
-    bucket = getattr(storage, "bucket", None) or getattr(storage, "bucket_name", None)
+    try:
+        from supertable.storage.local_storage import LocalStorage
+        if isinstance(storage, LocalStorage):
+            return "file://" + os.path.abspath(object_path)
+    except Exception:                                # pragma: no cover - the local backend is always there
+        pass
+    # The object's key is the path under the storage's base prefix.
+    key = object_path.lstrip("/")
+    with_base = getattr(storage, "_with_base", None)
+    if callable(with_base):
+        try:
+            key = str(with_base(object_path))
+        except Exception:
+            pass
+    container = getattr(storage, "container_name", None)
+    if isinstance(container, str) and container:
+        # Azure, as this library itself is pointed at a container
+        # (``azure_storage._parse_abfss``).
+        account = getattr(getattr(storage, "svc", None), "account_name", None)
+        if isinstance(account, str) and account:
+            return f"abfss://{container}@{account}.dfs.core.windows.net/{key}"
+        return object_path
+    bucket = getattr(storage, "bucket_name", None)
+    if not isinstance(bucket, str):
+        bucket = getattr(storage, "bucket", None)
     if isinstance(bucket, str) and bucket:
-        return f"s3://{bucket}/{object_path.lstrip('/')}"
+        scheme = "gs" if type(storage).__name__ == "GCSStorage" else "s3"
+        return f"{scheme}://{bucket}/{key}"
     return object_path
 
 
@@ -399,108 +456,22 @@ def _read_text_if_exists(storage: Any, path: str) -> Optional[str]:
     return None
 
 
-def _iceberg_type_from_any(t: Any) -> str:
-    # Normalize common/legacy type spellings into Iceberg types.
-    if t is None:
-        return "string"
-    s = str(t).strip().lower()
-    if s in {"str", "string", "utf8", "varchar", "text"}:
-        return "string"
-    if s in {"int8", "int16", "int32", "integer", "int"}:
-        return "int"
-    if s in {"int64", "long", "bigint"}:
-        return "long"
-    if s in {"float32", "float"}:
-        return "float"
-    if s in {"float64", "double"}:
-        return "double"
-    if s in {"bool", "boolean"}:
-        return "boolean"
-    if s in {"date"}:
-        return "date"
-    if s in {"timestamp", "datetime", "timestamp[us]", "timestamp_us"}:
-        return "timestamp"
-    # Polars / Arrow dtype repr variants
-    if "datetime(" in s or "timestamp(" in s:
-        return "timestamp"
-    return "string"
+# The two Avro schemas below name the fields a format-version 2 table must
+# have, with the numbers the Iceberg specification gives them, and none of
+# the optional ones: a reader takes a manifest's fields by their numbers and
+# reads one that is not there as NULL.  The optional ones this writer has
+# nothing to put into (the column statistics of a data file, the partition
+# summaries of a manifest) are maps and lists whose keys and elements have
+# numbers of their own; written as plain Avro maps and arrays, without those
+# numbers, they made the files unreadable ("missing element-id").
 
-
-def _iceberg_schema_from_snapshot(
-    snapshot_schema: Any,
-    prior_field_ids: Optional[Dict[str, int]] = None,
-    start_id: int = 1,
-) -> Tuple[Dict[str, Any], int, Dict[str, int]]:
-    # snapshot_schema is typically a list of {"name":..., "type":...}
-    prior_field_ids = prior_field_ids or {}
-    fields: List[Dict[str, Any]] = []
-    next_id = max([start_id - 1, *prior_field_ids.values()]) + 1 if prior_field_ids else start_id
-    name_to_id: Dict[str, int] = dict(prior_field_ids)
-
-    if isinstance(snapshot_schema, dict):
-        # some callers may provide {"fields":[...]}
-        snapshot_schema = snapshot_schema.get("fields", [])
-
-    if not isinstance(snapshot_schema, list):
-        snapshot_schema = []
-
-    for col in snapshot_schema:
-        if not isinstance(col, dict):
-            continue
-        name = str(col.get("name", "")).strip()
-        if not name:
-            continue
-        if name not in name_to_id:
-            name_to_id[name] = next_id
-            next_id += 1
-        fields.append(
-            {
-                "id": int(name_to_id[name]),
-                "name": name,
-                "required": False,
-                "type": _iceberg_type_from_any(col.get("type")),
-            }
-        )
-
-    last_column_id = max(name_to_id.values(), default=0)
-    schema_obj = {"type": "struct", "schema-id": 0, "fields": fields}
-    return schema_obj, last_column_id, name_to_id
-
-
-def _load_prior_schema_ids(storage: Any, metadata_dir: str) -> Tuple[Dict[str, int], Optional[str], Optional[str], int]:
-    # Returns (name->id, table_uuid, base_location, last_sequence_number)
-    hint_path = os.path.join(metadata_dir, "version-hint.text")
-    hint = _read_text_if_exists(storage, hint_path)
-    if hint is None:
-        return {}, None, None, 0
-    try:
-        v = int(hint.strip())
-    except Exception:
-        return {}, None, None, 0
-    meta_path = os.path.join(metadata_dir, f"v{v}.metadata.json")
-    meta = _read_json_if_exists(storage, meta_path) or {}
-    table_uuid = meta.get("table-uuid")
-    base_location = meta.get("location")
-    last_seq = int(meta.get("last-sequence-number", 0) or 0)
-    name_to_id: Dict[str, int] = {}
-    # Prefer v2 schemas list, fall back to deprecated schema
-    schemas = meta.get("schemas") or []
-    schema0 = schemas[0] if isinstance(schemas, list) and schemas else meta.get("schema") or {}
-    for f in schema0.get("fields", []) if isinstance(schema0, dict) else []:
-        try:
-            name_to_id[str(f["name"])] = int(f["id"])
-        except Exception:
-            continue
-    return name_to_id, table_uuid, base_location, last_seq
-
-
-def _manifest_file_avro_schema(partition_record_name: str = "partition") -> Dict[str, Any]:
-    # Minimal v2 manifest schema (data files only, unpartitioned).
+def _manifest_file_avro_schema(partition_record_name: str = "r102") -> Dict[str, Any]:
+    """The entries of a manifest (``manifest_entry``) of an unpartitioned table."""
     partition_schema = {"type": "record", "name": partition_record_name, "fields": []}
 
     data_file = {
         "type": "record",
-        "name": "data_file",
+        "name": "r2",
         "fields": [
             {"name": "content", "type": "int", "field-id": 134},
             {"name": "file_path", "type": "string", "field-id": 100},
@@ -508,20 +479,6 @@ def _manifest_file_avro_schema(partition_record_name: str = "partition") -> Dict
             {"name": "partition", "type": partition_schema, "field-id": 102},
             {"name": "record_count", "type": "long", "field-id": 103},
             {"name": "file_size_in_bytes", "type": "long", "field-id": 104},
-            {"name": "column_sizes", "type": ["null", {"type": "map", "values": "long"}], "default": None, "field-id": 108},
-            {"name": "value_counts", "type": ["null", {"type": "map", "values": "long"}], "default": None, "field-id": 109},
-            {"name": "null_value_counts", "type": ["null", {"type": "map", "values": "long"}], "default": None, "field-id": 110},
-            {"name": "nan_value_counts", "type": ["null", {"type": "map", "values": "long"}], "default": None, "field-id": 137},
-            {"name": "lower_bounds", "type": ["null", {"type": "map", "values": "bytes"}], "default": None, "field-id": 125},
-            {"name": "upper_bounds", "type": ["null", {"type": "map", "values": "bytes"}], "default": None, "field-id": 128},
-            {"name": "key_metadata", "type": ["null", "bytes"], "default": None, "field-id": 131},
-            {"name": "split_offsets", "type": ["null", {"type": "array", "items": "long"}], "default": None, "field-id": 132},
-            {"name": "equality_ids", "type": ["null", {"type": "array", "items": "int"}], "default": None, "field-id": 135},
-            {"name": "sort_order_id", "type": ["null", "int"], "default": None, "field-id": 140},
-            {"name": "first_row_id", "type": ["null", "long"], "default": None, "field-id": 142},
-            {"name": "referenced_data_file", "type": ["null", "string"], "default": None, "field-id": 143},
-            {"name": "content_offset", "type": ["null", "long"], "default": None, "field-id": 144},
-            {"name": "content_size_in_bytes", "type": ["null", "long"], "default": None, "field-id": 145},
         ],
     }
 
@@ -540,17 +497,7 @@ def _manifest_file_avro_schema(partition_record_name: str = "partition") -> Dict
 
 
 def _manifest_list_avro_schema() -> Dict[str, Any]:
-    field_summary = {
-        "type": "record",
-        "name": "field_summary",
-        "fields": [
-            {"name": "contains_null", "type": "boolean", "field-id": 509},
-            {"name": "contains_nan", "type": ["null", "boolean"], "default": None, "field-id": 518},
-            {"name": "lower_bound", "type": ["null", "bytes"], "default": None, "field-id": 510},
-            {"name": "upper_bound", "type": ["null", "bytes"], "default": None, "field-id": 511},
-        ],
-    }
-
+    """The entries of a manifest list (``manifest_file``)."""
     manifest_file = {
         "type": "record",
         "name": "manifest_file",
@@ -568,15 +515,131 @@ def _manifest_list_avro_schema() -> Dict[str, Any]:
             {"name": "added_rows_count", "type": "long", "field-id": 512},
             {"name": "existing_rows_count", "type": "long", "field-id": 513},
             {"name": "deleted_rows_count", "type": "long", "field-id": 514},
-            {"name": "partitions", "type": ["null", {"type": "array", "items": field_summary}], "default": None, "field-id": 507},
-            {"name": "key_metadata", "type": ["null", "bytes"], "default": None, "field-id": 519},
-            {"name": "first_row_id", "type": ["null", "long"], "default": None, "field-id": 520},
         ],
     }
     return manifest_file
 
 
+def _manifest_entries(snapshot_id: int, files: List[Tuple[str, int, int]]) -> bytes:
+    """The entries of a manifest for *files*, ``(where it is, rows, bytes)``
+    each, as ``_encode_datum`` writes them from ``_manifest_file_avro_schema``.
+
+    Every version names every file of the table, so this is written for
+    every file at every write.  Through the schema, value by value, it took
+    50 microseconds a file, which for a table of 3,000 files was most of
+    what the mirror cost a write.  The entries differ in three values: they
+    are written here as the bytes they are.  (That the two agree is tested:
+    a field added to the schema has to be added here.)
+    """
+    # status 1, added by this snapshot; snapshot_id, the second of ["null",
+    # "long"]; no sequence number and no file sequence number (the
+    # snapshot's, as for every file a snapshot adds); content 0, data.
+    before = b"\x02" + b"\x02" + _encode_long(snapshot_id) + b"\x00" + b"\x00" + b"\x00"
+    file_format = _encode_string("PARQUET")          # and after it the partition: of no fields, no bytes
+    out = bytearray()
+    for where, rows, size in files:
+        path = where.encode("utf-8")
+        out += before
+        out += _encode_long(len(path))
+        out += path
+        out += file_format
+        out += _encode_long(rows)
+        out += _encode_long(size)
+    return bytes(out)
+
+
+_METADATA_FILE = _re.compile(r"^v(\d+)\.metadata\.json$")
+_HINT = "version-hint.text"
+
+
+def _metadata_path(metadata_dir: str, version: int) -> str:
+    return os.path.join(metadata_dir, f"v{int(version)}.metadata.json")
+
+
+def _current_schema(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The schema a table's metadata says is the current one."""
+    if not isinstance(metadata, dict):
+        return None
+    schemas = metadata.get("schemas")
+    if isinstance(schemas, list) and schemas:
+        current = metadata.get("current-schema-id")
+        for schema in schemas:
+            if isinstance(schema, dict) and schema.get("schema-id") == current:
+                return schema
+        return schemas[-1] if isinstance(schemas[-1], dict) else None
+    schema = metadata.get("schema")                  # format-version 1
+    return schema if isinstance(schema, dict) else None
+
+
+def _the_mirror_as_it_is(storage, base: str, metadata_dir: str) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], bool]:
+    """The record of the mirror in *base*, the metadata of its newest
+    version, and whether its folders are to be looked through for what no
+    version names.
+
+    A mirror without a record that can be used was written by the writer
+    before this one, or not at all.  What that left is not counted on (it
+    named every data file by a path only this process understands, and its
+    schema had no fields), but the table stays the table it was to a reader:
+    its uuid is kept, its sequence numbers and its versions count on, and
+    whatever numbers its columns had are theirs still.
+    """
+    state = mirror_common.read_state(storage, base, "iceberg")
+    if state is not None:
+        recorded = int(state["version"])
+        before = _read_json_if_exists(storage, _metadata_path(metadata_dir, recorded))
+        if isinstance(before, dict):
+            # A write that stopped after its metadata and before its record
+            # left a version above the record's.  It may have been read: the
+            # next version counts on from it, in its sequence numbers and in
+            # the numbers of its columns as well as in its name.
+            newest = recorded
+            while storage.exists(_metadata_path(metadata_dir, newest + 1)):
+                newest += 1
+            if newest == recorded:
+                return state, before, False
+            logger.warning(f"[mirror][iceberg] {base}: version {newest} is there and the record is of "
+                           f"{recorded}; the next version counts on from {newest}")
+            later = _read_json_if_exists(storage, _metadata_path(metadata_dir, newest))
+            state["version"] = newest
+            return state, (later if isinstance(later, dict) else before), True
+        logger.warning(f"[mirror][iceberg] {base}: the record names version {state['version']}, "
+                       f"whose metadata is not there; the mirror is made anew")
+
+    versions = sorted(
+        int(found.group(1)) for found in map(_METADATA_FILE.match, mirror_common.names_in(storage, metadata_dir))
+        if found)
+    hinted: Optional[int] = None
+    try:
+        hinted = int((_read_text_if_exists(storage, os.path.join(metadata_dir, _HINT)) or "").strip())
+    except ValueError:
+        hinted = None
+    before = None
+    for version in ([hinted] if hinted is not None else []) + versions[::-1]:
+        before = _read_json_if_exists(storage, _metadata_path(metadata_dir, version))
+        if isinstance(before, dict):
+            break
+        before = None
+    fresh = mirror_common.new_state("iceberg")
+    fresh["version"] = max(versions + [hinted or 0, int(state["version"]) if state is not None else 0])
+    return fresh, before, True
+
+
+def _remove_unnamed(storage, directory: str, named, what: str) -> int:
+    """Delete from *directory* every file whose name is not in *named*; how
+    many.  What goes wrong leaves the files where they are."""
+    removed = 0
+    try:
+        for name in mirror_common.names_in(storage, directory):
+            if name not in named and mirror_common.remove(storage, os.path.join(directory, name), what):
+                removed += 1
+    except Exception as e:
+        logger.warning(f"[mirror][iceberg] {directory} was not looked through for {what}: {e}")
+    return removed
+
+
 def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> None:
+    """Bring the Iceberg mirror of *table_name* to *simple_snapshot*: a new
+    version that names the table's files, or none when nothing changed."""
     base = os.path.join(super_table.organization, super_table.super_name, "iceberg", table_name)
     metadata_dir = os.path.join(base, "metadata")
     data_dir = os.path.join(base, "data")
@@ -584,165 +647,197 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
     storage = super_table.storage
     storage.makedirs(metadata_dir)
     storage.makedirs(data_dir)
-
-    # Use Supertable snapshot version as Iceberg metadata version (monotonic).
-    snapshot_version = int(simple_snapshot.get("snapshot_version", 0))
-    metadata_version = snapshot_version + 1
-    now_ms = _now_ms()
-
-    resources: List[Dict[str, Any]] = simple_snapshot.get("resources", []) or []
-    schema_any = simple_snapshot.get("schema", []) or []
-
-    # Load prior schema IDs (best-effort for stable Iceberg ids)
-    prior_ids, prior_uuid, prior_location, prior_last_seq = _load_prior_schema_ids(storage, metadata_dir)
-    table_uuid = prior_uuid or _stable_table_uuid(super_table.organization, super_table.super_name, table_name)
-
-    schema_obj, last_column_id, name_to_id = _iceberg_schema_from_snapshot(schema_any, prior_field_ids=prior_ids, start_id=1)
-
-    # Base location should be a URI when possible
-    base_location = prior_location or _storage_path_to_uri(storage, base)
-
-    # Derive a sequence number for snapshot ordering (v2 requires it)
-    last_seq = max(int(prior_last_seq), snapshot_version)
-    sequence_number = last_seq + 1 if prior_last_seq else metadata_version
-
-    # Copy data files into Iceberg table's data/ folder (immutable history friendly).
-    # Hash-prefix filenames to avoid collisions when multiple source paths share
-    # the same basename (e.g. auto-generated names like part-00000.parquet).
-    copied_files: List[Tuple[str, str, Dict[str, Any]]] = []
-    for r in resources:
-        src = str(r.get("file", "")).strip()
-        if not src:
-            continue
-        fname = src.split("/")[-1]
-        h = _hashlib.md5(src.encode("utf-8")).hexdigest()[:8]
-        safe_fname = f"{h}_{fname}"
-        dst = os.path.join(data_dir, safe_fname)
-        ok = _binary_copy_if_possible(storage, src, dst)
-        if not ok:
-            logger.warning(f"[mirror][iceberg] data copy failed ({src} -> {dst})")
-            # Still proceed by referencing the original file path as a fallback.
-            dst = src
-        copied_files.append((src, dst, r))
-
-    snapshot_id = _new_snapshot_id()
-    manifest_uuid = _uuid.uuid4().hex
-    manifest_path_obj = os.path.join(metadata_dir, f"{manifest_uuid}.avro")
-    manifest_path_uri = _storage_path_to_uri(storage, manifest_path_obj)
-
-    # Build manifest entries
-    manifest_entry_schema = _manifest_file_avro_schema()
-    entries: List[Dict[str, Any]] = []
-    for _, dst_obj, r in copied_files:
-        rows = int(r.get("rows", r.get("record_count", 0)) or 0)
-        size = int(r.get("file_size", r.get("size", 0)) or 0)
-        entries.append(
-            {
-                "status": 1,
-                "snapshot_id": snapshot_id,
-                "sequence_number": None,
-                "file_sequence_number": None,
-                "data_file": {
-                    "content": 0,
-                    "file_path": _storage_path_to_uri(storage, dst_obj),
-                    "file_format": "parquet",
-                    "partition": {},
-                    "record_count": rows,
-                    "file_size_in_bytes": size,
-                    "column_sizes": None,
-                    "value_counts": None,
-                    "null_value_counts": None,
-                    "nan_value_counts": None,
-                    "lower_bounds": None,
-                    "upper_bounds": None,
-                    "key_metadata": None,
-                    "split_offsets": None,
-                    "equality_ids": None,
-                    "sort_order_id": None,
-                    "first_row_id": None,
-                    "referenced_data_file": None,
-                    "content_offset": None,
-                    "content_size_in_bytes": None,
-                },
-            }
-        )
-
-    # Manifest file header metadata required by Iceberg (v2)
-    manifest_header_meta = {
-        "schema": _json.dumps(schema_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
-        "schema-id": b"0",
-        "partition-spec": b"[]",
-        "partition-spec-id": b"0",
-        "format-version": b"2",
-        "content": b"data",
-    }
-    manifest_bytes = _avro_ocf_dump(manifest_entry_schema, entries, metadata=manifest_header_meta)
     write_bytes = getattr(storage, "write_bytes", None)
     if not callable(write_bytes):
         raise RuntimeError("storage.write_bytes is required for standard Iceberg mirroring")
-    write_bytes(manifest_path_obj, manifest_bytes)
-    manifest_length = len(manifest_bytes)
 
-    # Manifest list
-    manifest_list_uuid = _uuid.uuid4().hex
-    manifest_list_obj = os.path.join(metadata_dir, f"snap-{snapshot_id}-{metadata_version}-{manifest_list_uuid}.avro")
-    manifest_list_uri = _storage_path_to_uri(storage, manifest_list_obj)
+    options = mirror_common.handed(simple_snapshot)
+    footers = options.get("footers")
+    files = mirror_common.wanted(simple_snapshot)
 
-    added_files = len(entries)
-    added_rows = sum(int(e["data_file"]["record_count"]) for e in entries)
-    manifest_list_schema = _manifest_list_avro_schema()
-    manifest_list_records = [
-        {
-            "manifest_path": manifest_path_uri,
-            "manifest_length": manifest_length,
-            "partition_spec_id": 0,
-            "content": 0,
-            "sequence_number": int(sequence_number),
-            "min_sequence_number": int(sequence_number),
-            "added_snapshot_id": snapshot_id,
-            "added_files_count": int(added_files),
-            "existing_files_count": 0,
-            "deleted_files_count": 0,
-            "added_rows_count": int(added_rows),
-            "existing_rows_count": 0,
-            "deleted_rows_count": 0,
-            "partitions": None,
-            "key_metadata": None,
-            "first_row_id": None,
-        }
-    ]
-    manifest_list_bytes = _avro_ocf_dump(manifest_list_schema, manifest_list_records, metadata={})
-    write_bytes(manifest_list_obj, manifest_list_bytes)
+    state, before, look = _the_mirror_as_it_is(storage, base, metadata_dir)
+    if before is None and not files:
+        logger.info(f"[mirror][iceberg] '{table_name}' has no files yet; nothing written")
+        return
 
-    # Iceberg v2 metadata json
+    # --- What the mirror holds after this, and what of it is new -------------
+    taken = mirror_common.stock(storage, files, state, footers)
+
+    # --- The table's columns --------------------------------------------------
+    # With the numbers they had in the version before, and in its order.
+    before_schema = _current_schema(before)
+    before_fields = (before_schema or {}).get("fields") or []
+    fields = before_fields
+    last_column_id = int((before or {}).get("last-column-id") or 0)
+    left: Dict[str, str] = state.get("left_out") or {}
+    before_mapping: Any = None
+    try:
+        before_mapping = _json.loads(((before or {}).get("properties") or {}).get("schema.name-mapping.default") or "null")
+    except Exception:
+        before_mapping = None
+    name_mapping = before_mapping if isinstance(before_mapping, list) else []
+    if taken.holds:
+        shapes = taken.shapes_as_read()
+        columns = mirror_schema.described(
+            mirror_schema.ICEBERG, shapes,
+            first=[str(field.get("name")) for field in before_fields if isinstance(field, dict)])
+        fields, last_column_id = mirror_schema.iceberg_schema(columns, before_schema, last_column_id)
+        if not fields:
+            raise RuntimeError(f"none of the columns of '{table_name}' has an Iceberg type")
+        left = mirror_schema.left_out(columns)
+        name_mapping, last_column_id = mirror_schema.iceberg_name_mapping(
+            fields, shapes, before_mapping, last_column_id)
+    if left and left != (state.get("left_out") or {}):
+        logger.warning(
+            f"[mirror][iceberg] '{table_name}': not in the mirror's schema: "
+            + "; ".join(f"{name} ({why})" for name, why in left.items()))
+    schema_id = int((before_schema or {}).get("schema-id") or 0)
+    if before_schema is not None and fields != before_fields:
+        schema_id += 1                               # another schema, to a reader that keeps them by number
+    tidy = bool(look or options.get("tidy"))
+    kept: List[Any] = [entry for entry in (state.get("artifacts") or [])
+                       if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], list)]
+
+    if not (look or taken.new or taken.gone or fields != before_fields):
+        if taken.learned:
+            state.update(shapes=taken.shapes, files=taken.holds, left_out=left)
+            mirror_common.write_state(storage, base, state)
+        if tidy:
+            mirror_common.tidy_copies(storage, data_dir, taken.holds, files, _binary_copy_if_possible,
+                                      "version", "[mirror][iceberg]")
+            _remove_unnamed(storage, metadata_dir, {_HINT} | {name for _version, names in kept for name in names},
+                            "a file no version names")
+        logger.info(f"[mirror][iceberg] '{table_name}': nothing changed since version {state['version']}; "
+                    f"nothing written")
+        return
+
+    # --- The copies of the files that are new ---------------------------------
+    # A file that cannot be copied makes no version: the last one stays.  It
+    # used to be named where it lies in the table's own folder, which the
+    # table deletes it from when it is done with it.
+    for name, file in taken.new:
+        if not _binary_copy_if_possible(storage, file.source, os.path.join(data_dir, name)):
+            raise RuntimeError(f"Failed to copy data file into Iceberg table dir: {file.source}")
+
+    # --- The version ----------------------------------------------------------
+    # One above the mirror's newest, whatever the table's snapshot version
+    # is, and never one that is there: a reader may have read it.
+    version = max(int(state["version"]), 0) + 1
+    while look and storage.exists(_metadata_path(metadata_dir, version)):
+        version += 1
+    if not look and taken.new and storage.exists(_metadata_path(metadata_dir, version)):
+        # Copying takes as long as the files are large, and the table lock
+        # this runs under can be lost meanwhile: another writer has mirrored
+        # a newer snapshot.  Its version stands, and the next write counts
+        # on from it.
+        raise RuntimeError(
+            f"version {version} of the Iceberg mirror of '{table_name}' was written by another writer meanwhile")
+    now_ms = _now_ms()
+    table_uuid = (before or {}).get("table-uuid") or _stable_table_uuid(
+        super_table.organization, super_table.super_name, table_name)
+    sequence_number = int((before or {}).get("last-sequence-number") or 0) + 1
+    snapshot_id = _new_snapshot_id()
+    schema_obj = {"type": "struct", "schema-id": schema_id, "fields": fields}
+
+    # Where the copies are, to a reader: the folder's name once, not each file's.
+    data_uri = _storage_path_to_uri(storage, data_dir).rstrip("/")
+    named: List[Tuple[str, int, int]] = []
+    for name, file in files.items():
+        # A manifest has to say how many rows a file has (readers answer
+        # ``count(*)`` from it): where the snapshot does not, the file does.
+        rows = file.rows if file.rows >= 0 else mirror_common.rows_of_file(storage, file.source, footers)
+        named.append((f"{data_uri}/{name}", int(rows), int(file.size)))
+    added_rows = sum(rows for _where, rows, _size in named)
+    added_bytes = sum(size for _where, _rows, size in named)
+
+    artifacts: List[str] = []
+    manifest_list_records: List[Dict[str, Any]] = []
+    manifest_name = ""
+    if named:
+        manifest_name = f"{_uuid.uuid4().hex}-m0.avro"
+        manifest_path_obj = os.path.join(metadata_dir, manifest_name)
+        manifest_bytes = _avro_ocf(_manifest_file_avro_schema(), len(named), _manifest_entries(snapshot_id, named), metadata={
+            "schema": _json.dumps(schema_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+            "schema-id": str(schema_id).encode("utf-8"),
+            "partition-spec": b"[]",
+            "partition-spec-id": b"0",
+            "format-version": b"2",
+            "content": b"data",
+        })
+        write_bytes(manifest_path_obj, manifest_bytes)
+        artifacts.append(manifest_name)
+        manifest_list_records.append(
+            {
+                "manifest_path": _storage_path_to_uri(storage, manifest_path_obj),
+                "manifest_length": len(manifest_bytes),
+                "partition_spec_id": 0,
+                "content": 0,
+                "sequence_number": sequence_number,
+                "min_sequence_number": sequence_number,
+                "added_snapshot_id": snapshot_id,
+                "added_files_count": len(named),
+                "existing_files_count": 0,
+                "deleted_files_count": 0,
+                "added_rows_count": added_rows,
+                "existing_rows_count": 0,
+                "deleted_rows_count": 0,
+            }
+        )
+
+    manifest_list_name = f"snap-{snapshot_id}-{version}-{_uuid.uuid4().hex}.avro"
+    manifest_list_obj = os.path.join(metadata_dir, manifest_list_name)
+    write_bytes(manifest_list_obj, _avro_ocf_dump(_manifest_list_avro_schema(), manifest_list_records, metadata={
+        "snapshot-id": str(snapshot_id).encode("utf-8"),
+        "parent-snapshot-id": b"null",
+        "sequence-number": str(sequence_number).encode("utf-8"),
+        "format-version": b"2",
+    }))
+    artifacts.append(manifest_list_name)
+
+    # Iceberg v2 metadata json.  One snapshot: the table as it is now.  The
+    # copies of the files of a version before it are gone, so no version
+    # before it is named as one that can be read.
     metadata_payload = {
         "format-version": 2,
         "table-uuid": table_uuid,
-        "location": base_location,
-        "last-sequence-number": int(sequence_number),
+        "location": _storage_path_to_uri(storage, base),
+        "last-sequence-number": sequence_number,
         "last-updated-ms": int(now_ms),
         "last-column-id": int(last_column_id),
         "schemas": [schema_obj],
-        "current-schema-id": 0,
+        "current-schema-id": schema_id,
         "partition-specs": [{"spec-id": 0, "fields": []}],
         "default-spec-id": 0,
-        "last-partition-id": 1000,
+        "last-partition-id": 999,
         "sort-orders": [{"order-id": 0, "fields": []}],
         "default-sort-order-id": 0,
         "properties": {
             "created-by": "supertable",
             "write.format.default": "parquet",
+            # The files carry no field numbers: which name in a file is
+            # which field of the schema.
+            "schema.name-mapping.default": _json.dumps(name_mapping, separators=(",", ":"), ensure_ascii=False),
         },
         "current-snapshot-id": snapshot_id,
         "snapshots": [
             {
                 "snapshot-id": snapshot_id,
-                "parent-snapshot-id": None,
-                "sequence-number": int(sequence_number),
+                "sequence-number": sequence_number,
                 "timestamp-ms": int(now_ms),
-                "summary": {"operation": "replace"},
-                "manifest-list": manifest_list_uri,
-                "schema-id": 0,
+                "summary": {
+                    "operation": "append",
+                    "added-data-files": str(len(named)),
+                    "added-records": str(added_rows),
+                    "added-files-size": str(added_bytes),
+                    "total-data-files": str(len(named)),
+                    "total-records": str(added_rows),
+                    "total-files-size": str(added_bytes),
+                    "total-delete-files": "0",
+                    "total-position-deletes": "0",
+                    "total-equality-deletes": "0",
+                },
+                "manifest-list": _storage_path_to_uri(storage, manifest_list_obj),
+                "schema-id": schema_id,
             }
         ],
         "snapshot-log": [{"timestamp-ms": int(now_ms), "snapshot-id": snapshot_id}],
@@ -750,64 +845,56 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
         "refs": {"main": {"snapshot-id": snapshot_id, "type": "branch"}},
     }
 
-    # Write vN.metadata.json and version-hint.text
-    meta_path = os.path.join(metadata_dir, f"v{metadata_version}.metadata.json")
-    storage.write_json(meta_path, metadata_payload)
-    write_bytes(os.path.join(metadata_dir, "version-hint.text"), str(metadata_version).encode("utf-8"))
+    # Write vN.metadata.json and version-hint.text, each whole: a reader that
+    # opens one while it is written finds the one before it.
+    meta_path = _metadata_path(metadata_dir, version)
+    mirror_common.put_whole(
+        storage, meta_path, _json.dumps(metadata_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    artifacts.append(os.path.basename(meta_path))
+    mirror_common.put_whole(storage, os.path.join(metadata_dir, _HINT), str(version).encode("utf-8"))
 
     # Convenience pointer (keep previous behavior, but point to the standard metadata)
     storage.write_json(
         os.path.join(base, "latest.json"),
         {
-            "version": metadata_version,
+            "version": version,
             "metadata": meta_path,
             "manifest_list": manifest_list_obj,
-            "iceberg": {"version_hint": os.path.join(metadata_dir, "version-hint.text")},
+            "iceberg": {"version_hint": os.path.join(metadata_dir, _HINT)},
         },
     )
 
-    # The copies of files made for the mirrors (mirror_live) that this
-    # version no longer names.  A data file's own copy has one name for good;
-    # a file of its live rows is made anew whenever more of its rows are
-    # deleted, and every one of them was copied here and left: a table whose
-    # rows are replaced grew by a copy of each touched file with every write.
-    # The metadata just written names the current ones, and no version
-    # before it is kept by this mirror.
-    _remove_stale_live_copies(storage, data_dir, {dst for _src, dst, _r in copied_files})
+    # --- The record of it, and what the version no longer names --------------
+    # The files of the version before this one are kept, for a reader that
+    # has just been handed it; those of the versions before that are removed.
+    still, done_with = kept[-1:], kept[:-1]
+    state.update(
+        version=version,
+        shapes=taken.shapes,
+        files=taken.holds,
+        left_out=left,
+        artifacts=still + [[version, artifacts]],
+        snapshot_version=int(simple_snapshot.get("snapshot_version", 0) or 0),
+    )
+    mirror_common.write_state(storage, base, state)
+
+    for name in taken.gone:
+        mirror_common.remove(storage, os.path.join(data_dir, name), "the copy of a file the table no longer has")
+    for _version, names in done_with:
+        for name in names:
+            mirror_common.remove(storage, os.path.join(metadata_dir, str(name)), "a file of an earlier version")
+    if tidy:
+        mirror_common.tidy_copies(storage, data_dir, taken.holds, files, _binary_copy_if_possible,
+                                  "version", "[mirror][iceberg]")
+        _remove_unnamed(storage, metadata_dir,
+                        {_HINT} | {str(name) for _version, names in state["artifacts"] for name in names},
+                        "a file no version names")
 
     logger.info(
-        f"[mirror][iceberg] wrote standard v{metadata_version} "
-        f"(files={len(entries)}, manifest={os.path.basename(manifest_path_obj)}, manifest_list={os.path.basename(manifest_list_obj)})"
+        f"[mirror][iceberg] wrote standard v{version} "
+        f"(files={len(named)}, copied={len(taken.new)}, removed={len(taken.gone)}, "
+        f"manifest={manifest_name or '-'}, manifest_list={manifest_list_name})"
     )
-
-
-def _remove_stale_live_copies(storage, data_dir: str, named) -> int:
-    """Delete from *data_dir* the copies of ``mirror_live`` files that are
-    not among *named* (the paths the version just written names); how many.
-
-    Only such copies: ``<8 hex>_`` and then a name ``mirror_live`` gives.  The
-    copy of a data file is never touched here.  Whatever goes wrong leaves
-    the files where they are."""
-    from supertable.mirroring.mirror_live import is_live_file
-
-    removed = 0
-    try:
-        kept = {str(path).rstrip("/").split("/")[-1] for path in named}
-        entries = storage.list_files(data_dir, "*") or []
-        for entry in entries:
-            name = str(entry).rstrip("/").split("/")[-1]
-            if name in kept or len(name) < 10 or name[8] != "_":
-                continue
-            if not all(c in "0123456789abcdef" for c in name[:8]) or not is_live_file(name[9:]):
-                continue
-            try:
-                storage.delete(os.path.join(data_dir, name))
-                removed += 1
-            except Exception as e:
-                logger.warning(f"[mirror][iceberg] could not remove {name}: {e}")
-    except Exception as e:
-        logger.warning(f"[mirror][iceberg] stale copies under {data_dir} were not looked for: {e}")
-    return removed
 
 
 # Patch the original entrypoint to *also* attempt writing standard Iceberg.

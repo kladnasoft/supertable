@@ -325,11 +325,16 @@ def test_a_name_made_here_is_known_as_one():
     assert not mirror_live.is_live_file("")
 
 
-def test_the_iceberg_mirror_drops_the_copies_of_live_files_it_no_longer_names(tmp_path):
-    """It copies every file it is handed into its own folder and removed
+def test_the_iceberg_mirror_keeps_no_copy_its_newest_version_does_not_name(tmp_path):
+    """It copied every file it was handed into its own folder and removed
     none: with a file of live rows made anew at each delete, the folder grew
-    by a copy of every touched file with every write."""
-    from supertable.mirroring.mirror_iceberg import _remove_stale_live_copies
+    by a copy of every touched file with every write.  Then it removed the
+    copies of files of live rows that a version no longer named, and still
+    never the copy of a data file the table no longer had, which is what
+    this test held it to.  Now whatever its newest version does not name
+    goes (``mirror_iceberg``; the writer itself is tested in
+    ``test_a_mirror_copies_what_is_new_to_it.py``)."""
+    from supertable.mirroring.mirror_iceberg import _remove_unnamed
 
     storage = LocalStorage()
     data = tmp_path / "iceberg" / "data"
@@ -340,21 +345,17 @@ def test_the_iceberg_mirror_drops_the_copies_of_live_files_it_no_longer_names(tm
         "a live file, stale": "cccccccc_fedcba9876543210_r3_s400_1796_data.parquet",
         "another stale one": "dddddddd_00000000000000aa_r0_s0_1797_data.parquet",
         "something else": "notes.txt",
-        "almost one": "zzzzzzzz_0123456789abcdef_r2_s300_1796_data.parquet",
-        # the copy of a data file the table no longer has: never removed here, as before
-        "an older data file's copy": "eeeeeeee_1796096100000_0011223344556677_data.parquet",
+        "the copy of a data file the table no longer has": "eeeeeeee_1796096100000_0011223344556677_data.parquet",
     }
     for name in names.values():
         (data / name).write_bytes(b"x")
-    named = {str(data / names["a live file, named"]), str(data / names["a data file's copy"])}
+    named = {names["a live file, named"], names["a data file's copy"]}
 
-    assert _remove_stale_live_copies(storage, str(data), named) == 2
+    assert _remove_unnamed(storage, str(data), named, "a copy no version names") == 4
 
-    assert sorted(os.listdir(data)) == sorted(
-        names[what] for what in ("a data file's copy", "a live file, named", "something else", "almost one",
-                                 "an older data file's copy"))
-    assert _remove_stale_live_copies(storage, str(data), named) == 0
-    assert _remove_stale_live_copies(storage, str(tmp_path / "not there"), named) == 0
+    assert sorted(os.listdir(data)) == sorted(names[what] for what in ("a data file's copy", "a live file, named"))
+    assert _remove_unnamed(storage, str(data), named, "a copy no version names") == 0
+    assert _remove_unnamed(storage, str(tmp_path / "not there"), named, "a copy no version names") == 0
 
 
 # ---------------------------------------------------------------------------

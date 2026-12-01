@@ -1,212 +1,57 @@
 # route: supertable.mirroring.mirror_delta
 """
-Delta Lake mirror (spec-compliant, latest-only projection)
+Delta Lake mirror: the table's current files as a Delta table.
 
-Writes a proper Delta _delta_log with actions:
-  - commitInfo
-  - protocol
-  - metaData
-  - remove (for files removed vs previous mirror)
-  - add (for current snapshot files)
+    <org>/<super>/delta/<table>/
+        _delta_log/<20 digits>.json    one commit for each change of the mirror
+        files/<hash>_<name>            copies of the files the newest version names
+        _mirror_state.json             what the newest version holds (mirror_common)
 
-Updates:
-- Engine string set to: "Apache-Spark/3.4.3.5.3.20250511.1 Delta-Lake/2.4.0.24"
-- metaData includes {"format":{"provider":"parquet","options":{}}} and a valid Spark StructType JSON schemaString.
-- Do NOT write latest.json (removed).
-- Parquet data files are **copied** under the table folder; obsolete ones are **deleted** from the table folder.
-- Robust path normalization for listing/deleting co-located files (fixes erroneous deletes seen with abfss paths).
-- Skip writing a commit if it would have no data changes (no adds and no removes).
+A commit says what changed since the commit before it: the files that are no
+longer the table's (``remove``), the files that are new (``add``), and, when
+they changed, the table's columns (``metaData``) and what a reader has to
+understand to read them (``protocol``).  The commits are numbered 0, 1, 2 and
+so on by the mirror itself.
+
+What this replaces, and why:
+
+  * ``metaData.schemaString`` was the snapshot's schema with its polars type
+    names in lower case.  ``float64``, ``int16``, ``uint32``,
+    ``decimal(precision=12, scale=2)``, ``list(int64)`` are not Delta types,
+    and delta-rs could not open a table that had such a column.  The columns
+    are now taken from the files (``mirror_schema``).
+  * A commit was named by the table's snapshot version.  A write that was
+    not mirrored left a hole, which readers refuse; a table that was dropped
+    and written again began at 1 again, beside the commits of the table
+    before it; and no log began at 0, which Spark requires of a log without
+    a checkpoint.
+  * Every commit added every file of the table again, with ``dataChange``,
+    after copying every one of them again.  The log grew by the whole file
+    list at every write, and a reader that follows a table by its commits
+    was told at every write that all its rows were new.
+
+A log that this writer cannot count on from (it was written by the writer
+before this one, or commits are missing from it) is replaced by a new one that
+begins at 0, under a new table id: to a reader that knew the old log this is
+another table, and it is.
+
+No checkpoint is written, so a reader reads every commit of the log; and the
+copies of files that left the table are deleted when the commit that removes
+them is in, so a version before the newest cannot be read.  Both as before.
 """
 
 from __future__ import annotations
 
-import io
 import json
 import os
-import hashlib
+import re
+import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple, Set
+from typing import Any, Dict, List, Optional, Tuple
 
 from supertable.config.defaults import logger
+from supertable.mirroring import mirror_common, mirror_schema
 
-
-# ---- Spark/Delta schema normalization helpers ----
-_SPARK_TYPE_MAP = {
-    "string": "string",
-    "boolean": "boolean", "bool": "boolean",
-    "byte": "byte", "short": "short",
-    "integer": "integer", "int": "integer", "int32": "integer",
-    "long": "long", "int64": "long", "bigint": "long",
-    "float": "float", "double": "double",
-    "decimal": "decimal",  # keep decimal(p,s) as-is
-    "date": "date", "timestamp": "timestamp",
-    "binary": "binary",
-}
-
-def _normalize_type(t: str) -> str:
-    if not isinstance(t, str):
-        return "string"
-    ts = t.strip().lower()
-
-    # Common non-Spark dtype strings we may get from Arrow/Polars helpers
-    # Examples:
-    #   "Datetime(time_unit='us', time_zone=None)"
-    #   "datetime(time_unit='us', time_zone=none)"
-    # Delta expects Spark SQL types, so normalize these to "timestamp".
-    if ts.startswith("datetime") or "datetime(time_unit" in ts:
-        return "timestamp"
-    if ts.startswith("timestamp") or "timestamp(" in ts:
-        return "timestamp"
-
-    if ts.startswith("decimal(") and ts.endswith(")"):
-        return ts
-    return _SPARK_TYPE_MAP.get(ts, ts)
-
-
-def _schema_to_structtype_json(schema_string: Any = None, schema_list: Any = None) -> str:
-    """
-    Return a valid Spark StructType JSON string for Delta metaData.schemaString.
-    Prefers a provided schema_string (already in Spark StructType JSON) when present.
-    Otherwise builds from a list of {name,type,(nullable,metadata)} dicts.
-    """
-    # If caller provided a schema_string, try to sanitize minimal types and return it
-    if schema_string:
-        try:
-            parsed = json.loads(schema_string) if isinstance(schema_string, str) else schema_string
-            if isinstance(parsed, dict):
-                if isinstance(parsed.get("fields"), list):
-                    for f in parsed["fields"]:
-                        if isinstance(f, dict) and "type" in f:
-                            if isinstance(f["type"], str):
-                                f["type"] = _normalize_type(f["type"])
-                            f.setdefault("nullable", True)
-                            f.setdefault("metadata", {})
-                    return json.dumps(parsed, separators=(",", ":"))
-                if isinstance(parsed.get("fields"), dict):
-                    fields_map = parsed["fields"]
-                    fields = []
-                    for name, typ in fields_map.items():
-                        fields.append({"name": name, "type": _normalize_type(str(typ)), "nullable": True, "metadata": {}})
-                    out = {"type": "struct", "fields": fields}
-                    return json.dumps(out, separators=(",", ":"))
-        except Exception:
-            # fall through to schema_list
-            pass
-
-    if schema_list:
-        fields = []
-        for f in schema_list:
-            if not isinstance(f, dict):
-                continue
-            name = f.get("name")
-            typ = _normalize_type(str(f.get("type", "string")))
-            fields.append({"name": name, "type": typ, "nullable": f.get("nullable", True), "metadata": f.get("metadata", {})})
-        out = {"type": "struct", "fields": fields}
-        return json.dumps(out, separators=(",", ":"))
-
-    # empty struct fallback
-    return json.dumps({"type": "struct", "fields": []}, separators=(",", ":"))
-
-
-
-# ---- Best-effort schema inference (when snapshot lacks schema) ----
-
-def _spark_type_from_pyarrow(pa_type: Any) -> str:
-    """Map a PyArrow DataType to a Spark/Delta type string."""
-    try:
-        import pyarrow as pa  # type: ignore
-    except Exception:  # pragma: no cover
-        return "string"
-
-    if pa.types.is_string(pa_type) or pa.types.is_large_string(pa_type):
-        return "string"
-    if pa.types.is_boolean(pa_type):
-        return "boolean"
-    if pa.types.is_int8(pa_type):
-        return "byte"
-    if pa.types.is_int16(pa_type):
-        return "short"
-    if pa.types.is_int32(pa_type):
-        return "integer"
-    if pa.types.is_int64(pa_type):
-        return "long"
-    if pa.types.is_uint8(pa_type):
-        return "short"
-    if pa.types.is_uint16(pa_type):
-        return "integer"
-    if pa.types.is_uint32(pa_type):
-        return "long"
-    if pa.types.is_uint64(pa_type):
-        return "decimal(20,0)"
-    if pa.types.is_float32(pa_type):
-        return "float"
-    if pa.types.is_float64(pa_type):
-        return "double"
-    if pa.types.is_date32(pa_type) or pa.types.is_date64(pa_type):
-        return "date"
-    if pa.types.is_timestamp(pa_type):
-        return "timestamp"
-    if pa.types.is_binary(pa_type) or pa.types.is_large_binary(pa_type):
-        return "binary"
-    if pa.types.is_decimal(pa_type):
-        return f"decimal({pa_type.precision},{pa_type.scale})"
-
-    return "string"
-
-
-def _schema_list_from_arrow_table(table: Any) -> List[Dict[str, Any]]:
-    """Build a Delta-friendly schema list from a PyArrow Table."""
-    try:
-        schema = table.schema
-    except Exception:
-        return []
-
-    out: List[Dict[str, Any]] = []
-    for field in schema:
-        out.append(
-            {
-                "name": field.name,
-                "type": _spark_type_from_pyarrow(field.type),
-                "nullable": bool(getattr(field, "nullable", True)),
-                "metadata": {},
-            }
-        )
-    return out
-
-
-def _infer_schema_list_from_any_parquet(storage, paths: List[str]) -> List[Dict[str, Any]]:
-    """Best-effort: read schema from the first readable parquet file."""
-    read_parquet = getattr(storage, "read_parquet", None)
-    if callable(read_parquet):
-        for p in paths:
-            try:
-                table = read_parquet(p)
-                return _schema_list_from_arrow_table(table)
-            except Exception:
-                continue
-
-    try:
-        import pyarrow.parquet as pq  # type: ignore
-        for p in paths:
-            try:
-                sch = pq.read_schema(p)
-                fields: List[Dict[str, Any]] = []
-                for f in sch:
-                    fields.append(
-                        {
-                            "name": f.name,
-                            "type": _spark_type_from_pyarrow(f.type),
-                            "nullable": bool(getattr(f, "nullable", True)),
-                            "metadata": {},
-                        }
-                    )
-                return fields
-            except Exception:
-                continue
-    except Exception:
-        pass
-
-    return []
 
 # ---- Delta stats normalization helpers ----
 
@@ -279,20 +124,41 @@ def _normalize_delta_stats(stats: Any, *, num_records: Any = None) -> Optional[s
     return json.dumps(out2, separators=(",", ":"))
 
 
-
-# --------- Tunables -----------------------------------------------------------
-
-# Always co-locate data files into the Delta table folder, as requested.
-COPY_DATA_INTO_TABLE_DIR = True
-
-# Do NOT emit any checkpoint files unless we implement full, spec-compliant checkpoints.
-WRITE_CHECKPOINT = False
-
 # -----------------------------------------------------------------------------
+
+#: What a reader and a writer of the mirror have to understand.
+_PROTOCOL = {"minReaderVersion": 1, "minWriterVersion": 4}
+
+#: The same for a table with a timestamp that has no zone (``timestamp_ntz``),
+#: a type a table may hold only when its protocol names the feature, which
+#: only this form of the protocol can.  The writer features after the first
+#: are the ones writer version 4 stood for, so that the table says of itself
+#: what it said before.
+_PROTOCOL_NTZ = {
+    "minReaderVersion": 3,
+    "minWriterVersion": 7,
+    "readerFeatures": ["timestampNtz"],
+    "writerFeatures": ["timestampNtz", "appendOnly", "invariants", "checkConstraints",
+                       "changeDataFeed", "generatedColumns"],
+}
+
+_CONFIGURATION = {
+    "delta.enableChangeDataFeed": "true",
+    "delta.autoOptimize.optimizeWrite": "true",
+    "delta.autoOptimize.autoCompact": "true",
+}
+
+_ENGINE = "Apache-Spark/3.4.3.5.3.20250511.1 Delta-Lake/2.4.0.24"
+
+_COMMIT = re.compile(r"^(\d{20})\.json$")
 
 
 def _pad_version(version: int) -> str:
     return f"{int(version):020d}"
+
+
+def _commit_path(log_dir: str, version: int) -> str:
+    return os.path.join(log_dir, _pad_version(version) + ".json")
 
 
 def _now_ms() -> int:
@@ -304,7 +170,6 @@ def _stable_table_id(organization: str, super_name: str, table_name: str) -> str
     Stable UUIDv5-like id from table coordinates to keep metaData.id consistent.
     Allows overriding via simple_snapshot['delta_meta_id'] or ['metadata_id'] if provided.
     """
-    import uuid
     seed = f"{organization}/{super_name}/{table_name}"
     return str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
 
@@ -358,284 +223,329 @@ def _binary_copy_if_possible(storage, src_path: str, dst_path: str) -> bool:
     return False
 
 
-def _co_locate_or_reuse_path(storage, table_files_dir: str, catalog_file_path: str) -> str:
-    """
-    Copy parquet into table_files_dir, return the relative path 'files/<hash>_<basename>'.
-    """
-    base_name = catalog_file_path.rstrip("/").split("/")[-1]  # robust basename for URIs
-    h = hashlib.md5(catalog_file_path.encode("utf-8")).hexdigest()[:8]
-    rel_name = f"{h}_{base_name}"
-    rel_path = "/".join(("files", rel_name))
-    dst_path = os.path.join(table_files_dir, rel_name)
-    ok = _binary_copy_if_possible(storage, catalog_file_path, dst_path)
-    if not ok:
-        raise RuntimeError(f"Failed to copy data file into Delta table dir: {catalog_file_path}")
-    return rel_path
+# ---------------------------------------------------------------------------
+# What the log's newest commit left
+# ---------------------------------------------------------------------------
 
-
-def _list_co_located_paths(storage, table_files_dir: str) -> Set[str]:
-    """
-    Return set of already present co-located files as 'files/<name>'.
-    Uses string-splitting on '/' to avoid platform/os.path edge-cases with URIs.
-    """
-    rels: Set[str] = set()
+def _records(add: Dict[str, Any]) -> int:
+    """The rows an ``add`` says its file has; -1 when it does not say."""
     try:
-        entries: List[str] = []
-        if hasattr(storage, "ls"):
-            entries = storage.ls(table_files_dir) or []
-        elif hasattr(storage, "listdir"):
-            # listdir should already return children of table_files_dir
-            entries = ["/".join((table_files_dir.rstrip("/"), e)) for e in (storage.listdir(table_files_dir) or [])]
-        elif hasattr(storage, "list_files"):
-            # StorageInterface canonical listing method
-            entries = storage.list_files(table_files_dir, "*") or []
-        for p in entries:
-            # Normalize to filename and re-prefix with 'files/'
-            fn = p.rstrip("/").split("/")[-1]
-            if fn:
-                rels.add("/".join(("files", fn)))
+        return int(json.loads(add.get("stats") or "{}")["numRecords"])
     except Exception:
-        # ok to be empty
-        pass
-    return rels
+        return -1
 
 
-def _write_checkpoint_if_possible(storage, log_dir: str, version: int, add_paths: List[str]) -> None:
-    # Disabled by default; keep code for future full compliance
-    if not WRITE_CHECKPOINT:
-        return
+def _replayed(storage, log_dir: str, versions: List[int]) -> Optional[Dict[str, Any]]:
+    """The record the commits *versions* (0 to the newest, none missing) add
+    up to; ``None`` when they are not commits of this writer.
+
+    The columns of the files are not in a commit: they are looked up again
+    for the files the table still has, by the write that asked for this.
+    """
+    state = mirror_common.new_state("delta")
+    meta: Optional[Dict[str, Any]] = None
+    protocol: Optional[Dict[str, Any]] = None
+    files: Dict[str, List[Any]] = {}
     try:
-        import pyarrow as pa  # type: ignore
-        import pyarrow.parquet as pq  # type: ignore
-    except Exception:
-        return
+        for version in versions:
+            text = storage.read_bytes(_commit_path(log_dir, version)).decode("utf-8")
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                action = json.loads(line)
+                if "metaData" in action:
+                    meta = action["metaData"]
+                elif "protocol" in action:
+                    protocol = action["protocol"]
+                elif "add" in action:
+                    path = str(action["add"]["path"])
+                    if not path.startswith("files/") or "/" in path[len("files/"):]:
+                        return None                    # a file this writer did not put there
+                    files[path[len("files/"):]] = [int(action["add"]["size"]), _records(action["add"]), None]
+                elif "remove" in action:
+                    path = str(action["remove"]["path"])
+                    if path.startswith("files/"):
+                        files.pop(path[len("files/"):], None)
+    except Exception as e:
+        logger.warning(f"[mirror][delta] the commits in {log_dir} cannot be read through ({e})")
+        return None
+    if not isinstance(meta, dict) or not isinstance(protocol, dict) or not meta.get("schemaString"):
+        return None
+    state.update(
+        version=versions[-1],
+        id=str(meta.get("id") or uuid.uuid4()),
+        created=int(meta.get("createdTime") or _now_ms()),
+        schema=str(meta["schemaString"]),
+        protocol=protocol,
+        files=files,
+    )
+    return state
 
-    table = pa.table({"path": pa.array(add_paths, type=pa.string())})
-    chk_path = os.path.join(log_dir, f"{_pad_version(version)}.checkpoint.parquet")
-    buf = io.BytesIO()
-    pq.write_table(table, buf)
-    storage.makedirs(log_dir)
-    storage.write_bytes(chk_path, buf.getvalue())
-    logger.debug(f"[mirror][delta] wrote checkpoint {chk_path} with {len(add_paths)} entries")
+
+def _the_mirror_as_it_is(storage, base: str, log_dir: str, stable_id: str,
+                         whole: bool = False) -> Tuple[Dict[str, Any], bool]:
+    """The record of the mirror in *base*, and whether its folder is to be
+    looked through for copies no commit names.
+
+    The record is the one kept beside the log when it is the log's: its
+    commit is there and none after it.  Otherwise it is worked out from the
+    commits, when they are this writer's and none is missing; and when they
+    are not, the log is emptied and the mirror begins again at commit 0.
+
+    *whole*: look at every commit's name as well, which costs a listing of
+    the log (a tidying asks for it).  A commit that was removed from the
+    middle of a log is found by nothing less, and a reader refuses the log.
+    """
+    state = mirror_common.read_state(storage, base, "delta")
+    recorded = state is not None
+    names: Optional[List[str]] = None
+    if state is not None:
+        version = state["version"]
+        if version < 0 or not storage.exists(_commit_path(log_dir, version)):
+            logger.warning(f"[mirror][delta] {base}: the record names commit {version}, which is not in the log")
+            state = None
+        elif storage.exists(_commit_path(log_dir, version + 1)):
+            # A write that stopped between its commit and its record.  The
+            # commit is in, and may have been read: it is not written again.
+            logger.warning(f"[mirror][delta] {base}: the log has a commit after the record's ({version}); "
+                           f"the record is worked out from the log")
+            state = None
+        elif whole:
+            names = mirror_common.names_in(storage, log_dir)
+            if _commits_in(names) != list(range(version + 1)):
+                logger.warning(f"[mirror][delta] {base}: commits are missing from the log before {version}")
+                state = None
+        if state is not None:
+            return state, False
+
+    if names is None:
+        names = mirror_common.names_in(storage, log_dir)
+    versions = _commits_in(names)
+    if versions and versions == list(range(len(versions))):
+        replayed = _replayed(storage, log_dir, versions)
+        if replayed is not None:
+            return replayed, True
+    fresh = mirror_common.new_state("delta")
+    if names or recorded:
+        # Commits named by the table's snapshot versions (the writer before
+        # this one: they begin at 1 and have holes), or a log with commits
+        # missing.  No commit can be added that makes it a log again.
+        logger.warning(f"[mirror][delta] {base}: the log cannot be counted on from "
+                       f"({len(versions)} commit(s), {len(names)} file(s)); the mirror begins again at commit 0")
+        for name in names:
+            mirror_common.remove(storage, os.path.join(log_dir, name), "a file of the log that is replaced")
+        fresh["id"] = str(uuid.uuid4())
+    else:
+        fresh["id"] = stable_id
+    return fresh, True
+
+
+def _commits_in(names: List[str]) -> List[int]:
+    """The versions of the commits among the names of a log's files, in order."""
+    return sorted(int(found.group(1)) for found in map(_COMMIT.match, names) if found)
+
+
+def _column_names(schema_string: Any) -> List[str]:
+    """The names of the columns of a ``schemaString``, in its order."""
+    try:
+        return [str(field["name"]) for field in json.loads(schema_string)["fields"]]
+    except Exception:
+        return []
+
+
+def _tidy(storage, files_dir: str, holds: Dict[str, Any], files: Dict[str, Any]) -> None:
+    """Make *files_dir* hold what the newest commit names: remove what it
+    does not name, and copy again what it names and is not there."""
+    mirror_common.tidy_copies(storage, files_dir, holds, files, _binary_copy_if_possible, "commit", "[mirror][delta]")
 
 
 def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> None:
     """
-    Produce a Delta commit for the current simple_snapshot.
+    Bring the Delta mirror of *table_name* to *simple_snapshot*: one commit
+    with what changed since the mirror's last one, or none when nothing did.
 
     Directory layout:
       base = <org>/<super>/delta/<table>
         _delta_log/
         files/
     """
+    storage = super_table.storage
     base = os.path.join(super_table.organization, super_table.super_name, "delta", table_name)
     log_dir = os.path.join(base, "_delta_log")
     files_dir = os.path.join(base, "files")
 
-    super_table.storage.makedirs(log_dir)
-    super_table.storage.makedirs(files_dir)
+    storage.makedirs(log_dir)
+    storage.makedirs(files_dir)
 
-    version = int(simple_snapshot.get("snapshot_version", 0))
+    options = mirror_common.handed(simple_snapshot)
+    footers = options.get("footers")
+    files = mirror_common.wanted(simple_snapshot)
 
-    # Prefer an explicitly provided Spark StructType JSON if caller has one
-    schema_string_from_snapshot = (
-        simple_snapshot.get("schemaString")
-        or simple_snapshot.get("schema_string")
-        or None
-    )
-    schema_list = simple_snapshot.get("schema", [])
-
-    # If snapshot doesn't include schema, infer it from the first available parquet resource.
-    if not schema_string_from_snapshot and not schema_list:
-        try:
-            resource_paths: List[str] = []
-            for r in simple_snapshot.get("resources", []) or []:
-                if not isinstance(r, dict):
-                    continue
-                p = r.get("path") or r.get("file")
-                if p:
-                    resource_paths.append(str(p))
-            schema_list = _infer_schema_list_from_any_parquet(super_table.storage, resource_paths)
-        except Exception:
-            pass
-
-    resources: List[Dict[str, Any]] = simple_snapshot.get("resources", [])
-
-    # Derive/override meta id & createdTime if provided
-    meta_id = (
+    stable_id = (
         simple_snapshot.get("delta_meta_id")
         or simple_snapshot.get("metadata_id")
         or _stable_table_id(super_table.organization, super_table.super_name, table_name)
     )
-    created_time_ms = int(simple_snapshot.get("createdTime", _now_ms()))
-
-    # Previously co-located files (as relative 'files/<name>')
-    prev_paths = _list_co_located_paths(super_table.storage, files_dir)
-
-    # Build current file paths by co-locating under table dir
-    current_paths: List[str] = []
-    path_records: List[Tuple[str, int, Dict[str, Any]]] = []  # (relative path used in add, size, resource)
-    for r in resources:
-        src_file = r["file"]
-        size = int(r.get("file_size", 0))
-        used_rel_path = _co_locate_or_reuse_path(super_table.storage, files_dir, src_file)
-        current_paths.append(used_rel_path)
-        path_records.append((used_rel_path, size, r))
-
-    current_set = set(current_paths)
-
-    # If schema is still missing, infer it from the first co-located parquet file.
-    if not schema_string_from_snapshot and not schema_list and current_paths:
-        try:
-            first_rel = current_paths[0]
-            # current_paths are relative to delta table root (e.g., "files/<name>.parquet")
-            first_full = os.path.join(base, first_rel)
-            schema_list = _infer_schema_list_from_any_parquet(super_table.storage, [first_full])
-        except Exception:
-            pass
-
-    # Files to remove = those present before but not now
-    to_remove = sorted(list(prev_paths - current_set))
-    to_add = path_records
-
-    # If nothing changes, don't write a new Delta version
-    if not to_add and not to_remove:
-        logger.info(f"[mirror][delta] v{version} no-op (no add/remove); skipping commit")
+    state, look = _the_mirror_as_it_is(
+        storage, base, log_dir, str(stable_id), whole=bool(options.get("tidy")))
+    had: Dict[str, List[Any]] = state["files"]
+    first = state["version"] < 0
+    if first and not files:
+        logger.info(f"[mirror][delta] '{table_name}' has no files yet; no commit")
         return
 
-    # Delete obsolete co-located files (physically remove unused parquet from the delta folder)
-    for rp in to_remove:
-        # Normalize any weird inputs (e.g., absolute abfss strings accidentally captured)
-        rel = rp
-        if rel.startswith("abfss://"):
-            rel = "/".join(("files", rel.rstrip("/").split("/")[-1]))
-        # Ensure we only ever delete under the table's files/ dir
-        if not rel.startswith("files/"):
-            rel = "/".join(("files", rel.rstrip("/").split("/")[-1]))
-        abs_path = os.path.join(base, rel)
-        try:
-            if hasattr(super_table.storage, "exists") and not super_table.storage.exists(abs_path):
-                # Best-effort fallback: try raw filename under files_dir
-                alt_abs = os.path.join(files_dir, rel.split("/")[-1])
-                if super_table.storage.exists(alt_abs):
-                    abs_path = alt_abs
-            super_table.storage.delete(abs_path)
-        except Exception as e:
-            logger.warning(f"[mirror][delta] failed to delete obsolete {rel}: {e}")
+    # --- What the mirror holds after this, and what of it is new -------------
+    taken = mirror_common.stock(storage, files, state, footers)
+    holds, to_add, to_remove = taken.holds, taken.new, taken.gone
 
-    # Metrics
-    num_files = len(to_add)
-    num_output_bytes = sum(int(sz) for _, sz, _ in to_add) if to_add else 0
-    num_output_rows = 0
-    for rec in resources:
-        val = rec.get("rows") or rec.get("numRecords") or 0
-        try:
-            num_output_rows += int(val)
-        except Exception:
-            pass
+    # --- The table's columns --------------------------------------------------
+    schema_string = state.get("schema")
+    left: Dict[str, str] = state.get("left_out") or {}
+    without_zone = False
+    if holds:
+        columns = mirror_schema.described(
+            mirror_schema.DELTA, taken.shapes_as_read(), first=_column_names(schema_string))
+        schema = mirror_schema.delta_schema(columns)
+        if not schema["fields"]:
+            raise RuntimeError(f"none of the columns of '{table_name}' has a Delta type")
+        schema_string = json.dumps(schema, separators=(",", ":"))
+        left = mirror_schema.left_out(columns)
+        without_zone = mirror_schema.has_timestamp_without_zone(columns)
+    if left and left != (state.get("left_out") or {}):
+        logger.warning(
+            f"[mirror][delta] '{table_name}': not in the mirror's schema: "
+            + "; ".join(f"{name} ({why})" for name, why in left.items()))
 
-    # Compose Delta log (NDJSON)
-    commit_path = os.path.join(log_dir, _pad_version(version) + ".json")
+    protocol = state.get("protocol") or dict(_PROTOCOL)
+    if without_zone and "timestampNtz" not in (protocol.get("readerFeatures") or []):
+        protocol = dict(_PROTOCOL_NTZ)         # never taken back: a protocol only goes up
 
-    # Guard: if this exact version file already exists, skip to avoid duplicate writes
-    if hasattr(super_table.storage, "exists") and super_table.storage.exists(commit_path):
-        logger.info(f"[mirror][delta] commit {commit_path} already exists; skipping rewrite")
+    new_columns = first or schema_string != state.get("schema")
+    new_protocol = first or protocol != state.get("protocol")
+    tidy = bool(look or options.get("tidy"))
+
+    if not (to_add or to_remove or new_columns or new_protocol):
+        if taken.learned:
+            state.update(shapes=taken.shapes, files=holds, left_out=left)
+            mirror_common.write_state(storage, base, state)
+        if tidy:
+            _tidy(storage, files_dir, holds, files)
+        logger.info(f"[mirror][delta] '{table_name}': nothing changed since commit {state['version']}; no commit")
         return
 
-    with io.StringIO() as s:
-        # 1) commitInfo
-        commit_info = {
-            "commitInfo": {
-                "timestamp": _now_ms(),
-                "operation": "WRITE",
-                "operationParameters": {"mode": "Overwrite", "partitionBy": "[]"},
-                "isolationLevel": "Serializable",
-                "isBlindAppend": False,
-                "operationMetrics": {
-                    "numFiles": str(num_files),
-                    "numOutputRows": str(num_output_rows),
-                    "numOutputBytes": str(num_output_bytes),
-                },
-                "engineInfo": "Apache-Spark/3.4.3.5.3.20250511.1 Delta-Lake/2.4.0.24",
-                "txnId": __import__("uuid").uuid4().hex,
-            }
+    # --- The copies of the files that are new ---------------------------------
+    # Before the commit that names them.  A write that stops here has copied
+    # files no commit names; they are written over when it is tried again.
+    for name, file in to_add:
+        if not _binary_copy_if_possible(storage, file.source, os.path.join(files_dir, name)):
+            raise RuntimeError(f"Failed to copy data file into Delta table dir: {file.source}")
+
+    # --- The commit -----------------------------------------------------------
+    version = state["version"] + 1
+    if to_add and storage.exists(_commit_path(log_dir, version)):
+        # Copying takes as long as the files are large, and the table lock
+        # this runs under can be lost meanwhile: another writer has mirrored
+        # a newer snapshot.  Its commit stands; this one is not written over
+        # it, and the next write counts on from the log.
+        raise RuntimeError(
+            f"commit {version} of the Delta mirror of '{table_name}' was written by another writer meanwhile")
+    moment = _now_ms()
+    created = int(state.get("created") or moment)
+    # Files were added and nothing that was there was touched.
+    appended = bool(to_add) and not to_remove and not any(name in had for name, _file in to_add)
+    actions: List[Dict[str, Any]] = [{
+        "commitInfo": {
+            "timestamp": moment,
+            "operation": "WRITE" if appended else "MANUAL UPDATE",
+            "operationParameters": {"mode": "Append", "partitionBy": "[]"} if appended else {},
+            "isolationLevel": "Serializable",
+            "isBlindAppend": appended,
+            "operationMetrics": {
+                "numFiles": str(len(to_add)),
+                "numOutputRows": str(sum(max(file.rows, 0) for _name, file in to_add)),
+                "numOutputBytes": str(sum(file.size for _name, file in to_add)),
+                "numRemovedFiles": str(len(to_remove)),
+            },
+            "engineInfo": _ENGINE,
+            "txnId": uuid.uuid4().hex,
         }
-        s.write(json.dumps(commit_info, separators=(",", ":")) + "\n")
-
-        # 2) protocol (must be present in the first visible commit; safe to include every time)
-        protocol = {"protocol": {"minReaderVersion": 1, "minWriterVersion": 4}}
-        s.write(json.dumps(protocol, separators=(",", ":")) + "\n")
-
-        # 3) metaData (include on every commit for robustness)
-        metadata = {
+    }]
+    if new_protocol:
+        actions.append({"protocol": protocol})
+    if new_columns:
+        actions.append({
             "metaData": {
-                "id": meta_id,
+                "id": state["id"],
                 "format": {"provider": "parquet", "options": {}},
-                "schemaString": _schema_to_structtype_json(schema_string_from_snapshot, schema_list),
+                "schemaString": schema_string,
                 "partitionColumns": [],
-                "configuration": {
-                    "delta.enableChangeDataFeed": "true",
-                    "delta.autoOptimize.optimizeWrite": "true",
-                    "delta.autoOptimize.autoCompact": "true",
-                },
-                "createdTime": created_time_ms,
+                "configuration": dict(_CONFIGURATION),
+                "createdTime": created,
             }
-        }
-        s.write(json.dumps(metadata, separators=(",", ":")) + "\n")
-
-        # 4) remove actions
-        remove_ts = _now_ms()
-        for p in to_remove:
-            # p here is relative 'files/<name>' due to normalization above
-            s.write(json.dumps({"remove": {"path": p, "deletionTimestamp": remove_ts, "dataChange": True}},
-                               separators=(",", ":")) + "\n")
-
-        # 5) add actions
-        add_ts = _now_ms()
-        for p, size, res in to_add:
+        })
+    for name in to_remove:
+        actions.append({
+            "remove": {
+                "path": f"files/{name}",
+                "deletionTimestamp": moment,
+                "dataChange": True,
+                "extendedFileMetadata": True,
+                "partitionValues": {},
+                "size": int(had[name][0]),
+            }
+        })
+    for name, file in to_add:
+        # A file whose row count the snapshot does not give (-1) is added
+        # without one, as it was: a count that is said is one readers answer
+        # ``count(*)`` from.
+        rows_val = file.rows if file.rows >= 0 else None
+        stats_val = None
+        try:
+            resource = file.resource
+            raw_stats = None
+            if isinstance(resource.get("stats_json"), str):
+                raw_stats = resource["stats_json"]
+            elif isinstance(resource.get("stats"), dict):
+                raw_stats = resource["stats"]
+            stats_val = _normalize_delta_stats(raw_stats, num_records=rows_val)
+            if stats_val is None and rows_val is not None:
+                stats_val = _normalize_delta_stats({"numRecords": rows_val}, num_records=rows_val)
+        except Exception:
             stats_val = None
-            try:
-                rows_val = res.get("rows") or res.get("numRecords")
-                raw_stats = None
-                if isinstance(res.get("stats_json"), str):
-                    raw_stats = res["stats_json"]
-                elif isinstance(res.get("stats"), dict):
-                    raw_stats = res["stats"]
+        add: Dict[str, Any] = {
+            "path": f"files/{name}",           # relative to the table's folder
+            "partitionValues": {},
+            "size": file.size,
+            "modificationTime": moment,
+            "dataChange": True,
+            "tags": {},
+        }
+        if stats_val is not None:
+            add["stats"] = stats_val
+        actions.append({"add": add})
+    commit = "".join(json.dumps(action, separators=(",", ":")) + "\n" for action in actions)
+    mirror_common.put_whole(storage, _commit_path(log_dir, version), commit.encode("utf-8"))
 
-                # Normalize to Delta stats format (or None)
-                stats_val = _normalize_delta_stats(raw_stats, num_records=rows_val)
+    # --- The record of it, and what the commit removed ------------------------
+    state.update(
+        version=version,
+        created=created,
+        schema=schema_string,
+        protocol=protocol,
+        shapes=taken.shapes,
+        files=holds,
+        left_out=left,
+        snapshot_version=int(simple_snapshot.get("snapshot_version", 0) or 0),
+    )
+    mirror_common.write_state(storage, base, state)
 
-                # If no stats dict provided, but we have rows -> emit minimal Delta stats
-                if stats_val is None and rows_val is not None:
-                    stats_val = _normalize_delta_stats({"numRecords": int(rows_val)}, num_records=rows_val)
-            except Exception:
-                stats_val = None
-
-            add_obj: Dict[str, Any] = {
-                "add": {
-                    "path": p,  # relative to table root (e.g., files/<name>.parquet)
-                    "partitionValues": {},
-                    "size": int(size),
-                    "modificationTime": add_ts,
-                    "dataChange": True,
-                    "tags": {},
-                }
-            }
-            if stats_val is not None:
-                add_obj["add"]["stats"] = stats_val
-
-            s.write(json.dumps(add_obj, separators=(",", ":")) + "\n")
-
-        # Write the commit atomically
-        super_table.storage.write_bytes(commit_path, s.getvalue().encode("utf-8"))
-
-    # Optional checkpoint (disabled)
-    try:
-        _write_checkpoint_if_possible(super_table.storage, log_dir, version, current_paths)
-    except Exception as e:
-        logger.warning(f"[mirror][delta] checkpoint skipped: {e}")
+    # After the commit: until it is in, the commit before it names them.
+    for name in to_remove:
+        mirror_common.remove(storage, os.path.join(files_dir, name), "the copy of a file the table no longer has")
+    if tidy:
+        _tidy(storage, files_dir, holds, files)
 
     logger.info(
         f"[mirror][delta] v{version} wrote {_pad_version(version)}.json  "
-        f"(add={len(to_add)}, remove={len(to_remove)}; co_located=yes)"
+        f"(add={len(to_add)}, remove={len(to_remove)}; files={len(holds)})"
     )

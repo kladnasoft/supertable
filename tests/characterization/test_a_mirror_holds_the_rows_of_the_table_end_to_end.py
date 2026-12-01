@@ -88,11 +88,23 @@ class Lake:
         return self._rows(self.storage.list_files(folder, "*.parquet"))
 
     def delta_mirror(self) -> tuple:
-        """The files the newest commit adds, and what it says of them."""
+        """The files the log names, and what it says of them: the files a
+        commit adds and no later commit removes, which is how a reader of a
+        Delta table takes them.
+
+        This read the ``add`` lines of the newest commit alone, when every
+        commit added every file of the table again.  A commit now holds what
+        changed since the one before it (``mirror_delta``)."""
         base = f"{ORG}/{self.sup}/delta/{T}"
-        commits = sorted(self.storage.list_files(f"{base}/_delta_log", "*.json"))
-        adds = [json.loads(line)["add"] for line in self.storage.read_text(commits[-1]).splitlines()
-                if line.startswith('{"add"')]
+        named = {}
+        for commit in sorted(self.storage.list_files(f"{base}/_delta_log", "*.json")):
+            for line in self.storage.read_text(commit).splitlines():
+                action = json.loads(line)
+                if "add" in action:
+                    named[action["add"]["path"]] = action["add"]
+                elif "remove" in action:
+                    named.pop(action["remove"]["path"], None)
+        adds = list(named.values())
         said = []
         for add in adds:
             frame = self._frame(f"{base}/{add['path']}")

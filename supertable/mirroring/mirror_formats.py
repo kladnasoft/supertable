@@ -12,6 +12,7 @@ from supertable.mirroring.mirror_delta import write_delta_table
 from supertable.mirroring.mirror_iceberg import write_iceberg_table
 from supertable.mirroring.mirror_parquet import write_parquet_table  # Parquet mirror support
 from supertable.mirroring.mirror_live import forget_live_files, live_snapshot
+from supertable.mirroring.mirror_common import HANDED
 
 
 class FormatMirror(str, Enum):
@@ -89,6 +90,7 @@ class MirrorFormats:
         simple_snapshot: Dict[str, Any],
         mirrors: Optional[List[str]] = None,
         tidy: bool = False,
+        footers: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
         Run immediately after a successful simple snapshot update.
@@ -96,8 +98,15 @@ class MirrorFormats:
         writers mirroring the same table.
 
         *tidy*: when the table is not mirrored, remove what was made for its
-        mirrors while it was (``mirror_live``).  It costs a listing, so it is
-        what a compaction asks for and a write does not.
+        mirrors while it was (``mirror_live``); when it is, remove from the
+        Delta and the Iceberg mirror's folders what their newest version
+        does not name (left by a write that stopped half-way).  It costs a
+        listing, so it is what a compaction asks for and a write does not.
+
+        *footers*: the Parquet footers the caller has of the files it wrote
+        (``path -> FileMetaData``).  The Delta and the Iceberg mirror state
+        the table's columns, and take those of a file that is new to them
+        from here; a file that is not here is read for them.
         """
         enabled = mirrors if mirrors is not None else MirrorFormats.get_enabled(super_table)
         if not enabled:
@@ -119,8 +128,14 @@ class MirrorFormats:
         # SUPERTABLE_MIRROR_LIVE_ROWS off the mirrors are copies of the
         # table's files as they are, deleted rows and all, as they were.
         from supertable.config.settings import settings
+        # The footers of the files the mirrors are handed: the caller's, and
+        # those of the files of live rows made below.  Only the formats that
+        # state the table's columns look at them.
+        known: Optional[Dict[str, Any]] = None
+        if "DELTA" in enabled or "ICEBERG" in enabled:
+            known = dict(footers) if footers else {}
         if settings.SUPERTABLE_MIRROR_LIVE_ROWS:
-            simple_snapshot = live_snapshot(super_table, table_name, simple_snapshot)
+            simple_snapshot = live_snapshot(super_table, table_name, simple_snapshot, footers=known)
         elif tidy:
             try:
                 forget_live_files(super_table, table_name)
@@ -137,10 +152,26 @@ class MirrorFormats:
         if "PARQUET" in enabled:
             super_table.storage.makedirs(os.path.join(base, "parquet", table_name, "files"))
 
-        # Delegate to per-format writers (latest-only mirror)
-        if "DELTA" in enabled:
-            write_delta_table(super_table, table_name, simple_snapshot)
-        if "ICEBERG" in enabled:
-            write_iceberg_table(super_table, table_name, simple_snapshot)
-        if "PARQUET" in enabled:
-            write_parquet_table(super_table, table_name, simple_snapshot)
+        # What the write knows beside the snapshot goes with it under a key
+        # of its own, in a copy: the snapshot handed in is the table's, and
+        # the writers are called with a snapshot and nothing else.
+        simple_snapshot = {**simple_snapshot, HANDED: {"footers": known or {}, "tidy": bool(tidy)}}
+
+        # Delegate to per-format writers (latest-only mirror).  Each is
+        # written whether or not the one before it could be: a table whose
+        # Delta mirror is refused (a file whose columns cannot be read, a
+        # copy that failed) still has its Parquet one brought up to date.
+        # It used to end at the first that raised.  What failed is raised
+        # when all have been tried, so the caller reports it as before.
+        failed: Optional[BaseException] = None
+        for fmt, write in (("DELTA", write_delta_table), ("ICEBERG", write_iceberg_table),
+                           ("PARQUET", write_parquet_table)):
+            if fmt not in enabled:
+                continue
+            try:
+                write(super_table, table_name, simple_snapshot)
+            except Exception as e:
+                logger.warning(f"[mirror] '{table_name}': the {fmt} mirror was not written: {e}")
+                failed = failed or e
+        if failed is not None:
+            raise failed

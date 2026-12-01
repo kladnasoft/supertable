@@ -208,12 +208,51 @@ class LocalStorage(StorageInterface):
         except Exception as e:
             raise RuntimeError(f"Failed to read Parquet file at '{path}': {e}")
 
+    def read_parquet_metadata(self, path: str):
+        """The footer of the Parquet file at *path* (a ``FileMetaData``).
+
+        Only the end of the file is read, where an object store without a
+        ranged read has to fetch the file whole to get at it.
+        """
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Parquet file not found at: {path}")
+        return pq.read_metadata(path)
+
     def write_bytes(self, path: str, data: bytes) -> None:
         directory = os.path.dirname(path)
         if directory:
             os.makedirs(directory, exist_ok=True)
         with open(path, "wb") as f:
             f.write(data)
+
+    def write_bytes_atomic(self, path: str, data: bytes) -> None:
+        """``write_bytes`` for a file that other processes read while this
+        one writes it: a reader finds the file whole, or does not find it.
+
+        ``write_bytes`` creates the file and then fills it, and a reader that
+        opens it in between reads an empty file, or the beginning of one.
+        Here the bytes are written beside *path* and moved there in one step.
+        The file has the permissions any new file has; ``write_json`` does
+        the same move from a file only its owner can read, which is right
+        for the catalog's own files and not for one written for other
+        readers.
+        """
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        beside = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+        fd = os.open(beside, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(beside, path)
+        finally:
+            try:
+                if os.path.exists(beside):
+                    os.remove(beside)
+            except Exception:
+                pass
 
     def read_bytes(self, path: str) -> bytes:
         if not os.path.isfile(path):

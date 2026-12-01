@@ -77,7 +77,7 @@ Remote `exists("folder")` can be false while objects exist under `folder/`. No o
 
 ## Local filesystem behavior
 
-[LocalStorage](../supertable/storage/local_storage.py) writes JSON to a temporary file in the destination directory, flushes and synchronizes the file, then replaces the destination with `os.replace()`. It attempts to synchronize the directory afterward. JSON reads retry empty files, parse failures, and files that disappear during the read up to five attempts with a 20 ms delay.
+[LocalStorage](../supertable/storage/local_storage.py) writes JSON to a temporary file in the destination directory, flushes and synchronizes the file, then replaces the destination with `os.replace()`. It attempts to synchronize the directory afterward. `write_bytes_atomic(path, data)` does the same move for any bytes, from a file with the permissions any new file has (the temporary file of `write_json` is its owner's alone): the mirrors write their commits and metadata with it, which other processes read while they are written, where `write_bytes` creates the file and then fills it. `read_parquet_metadata(path)` returns a Parquet file's footer and reads only the end of the file. Both are methods of this backend alone; a caller that finds neither uses `write_bytes` (an object store puts an object whole) and reads the file for its footer. JSON reads retry empty files, parse failures, and files that disappear during the read up to five attempts with a 20 ms delay.
 
 Parquet, bytes, and text writes write directly to the destination path; they do not use the JSON replacement procedure. Local Parquet reads disable Hive partition inference with `partitioning=None`. Copies use `shutil.copyfile`.
 
