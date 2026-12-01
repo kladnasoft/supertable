@@ -261,6 +261,9 @@ class EngineReading:
     #: Every condition of a WHERE of the query (what AND joins there), as
     #: DuckDB reads it: see ``condition_as_read``.
     conditions: FrozenSet[str] = frozenset()
+    #: Something in the query is, or may give, a value with a zone (see
+    #: "A value with a zone").  ``True`` for a reading that does not say.
+    may_hold_a_zone: bool = True
 
     def names_for(self, alias_or_name: str) -> FrozenSet[str]:
         """Every name that could be a column of the table the query knows
@@ -432,6 +435,7 @@ def reset_engine_reading() -> None:
     _read.cache_clear()
     with _CONDITIONS_LOCK:
         _CONDITIONS.clear()
+        _ZONE_OF_CONDITIONS.clear()
     with _FREE:
         _STATE.update(pid=None, con=None, idle=[], made=0,
                       made_of=_STATE["made_of"] + 1)
@@ -616,6 +620,137 @@ def _condition_of(document: Any) -> Optional[str]:
             or node.get("qualify") is not None):
         return None
     return _digest(items[0])
+
+
+# ---------------------------------------------------------------------------
+# A value with a zone
+# ---------------------------------------------------------------------------
+# DuckDB decides a comparison of a DATE column with a TIMESTAMP WITH TIME
+# ZONE from the column's least and greatest value where it can, and takes a
+# date's midnight for midnight in UTC there, while row by row it takes it
+# for midnight in the session's zone (1.5.5; an in-memory table does it as a
+# Parquet file does).  A reader in another zone than UTC keeps the column's
+# bounds from such a comparison (``engine_common.files_read``), which costs
+# the read what the bounds are otherwise good for.  So it does that only for
+# a query that can hold such a value, and this says which can.
+#
+# A value with a zone comes into a query by one of four ways, and from there
+# through anything (a CASE, a subquery, arithmetic):
+#
+#   * a cast to a type with a zone, which is also how a typed constant is
+#     read (TIMESTAMPTZ '...');
+#   * a function that gives one without being handed one (now(),
+#     to_timestamp(), AT TIME ZONE): by the engine's own list of its
+#     functions, and by the names below whatever that list says;
+#   * CURRENT_TIMESTAMP, which is read as a column and taken for the
+#     function where no table has a column of that name;
+#   * a column that has one.  That is not seen here: the reader knows the
+#     columns of its tables.
+#
+# What is not understood is taken to hold one: a cast to a type that has only
+# a name here, a value handed in, an expression of a class this module does
+# not know.  Erring that way costs a read some speed.
+
+_ZONED_FUNCTIONS_BY_NAME = frozenset({
+    "now", "get_current_timestamp", "transaction_timestamp", "current_timestamp",
+    "get_current_time", "current_time", "to_timestamp", "make_timestamptz",
+    "timezone", "strptime", "try_strptime", "uuid_extract_timestamp",
+})
+#: Read as a column, and taken for the function when no table has one.
+_ZONED_WHEN_NO_COLUMN = frozenset({"current_timestamp", "current_time"})
+_ZONED_FUNCTIONS: Optional[FrozenSet[str]] = None
+
+_ASK_FOR_ZONED_FUNCTIONS = (
+    "SELECT list(DISTINCT lower(function_name)) FROM duckdb_functions() "
+    "WHERE return_type LIKE '%WITH TIME ZONE%' AND NOT list_contains("
+    "list_transform(parameter_types, x -> x LIKE '%WITH TIME ZONE%'), true)"
+)
+
+
+def _zoned_functions() -> FrozenSet[str]:
+    """The functions that give a value with a zone without being handed
+    one, by name in lower case: those named above, and those the engine
+    lists as such."""
+    global _ZONED_FUNCTIONS
+    known = _ZONED_FUNCTIONS
+    if known is None:
+        names = set(_ZONED_FUNCTIONS_BY_NAME)
+        try:
+            listed = _ask(_ASK_FOR_ZONED_FUNCTIONS)[0]
+            names.update(str(name).casefold() for name in (listed or []) if name)
+        except Exception:                                  # pragma: no cover
+            pass                              # the names above are what is known
+        known = _ZONED_FUNCTIONS = frozenset(names)
+    return known
+
+
+def _names_a_zone(type_node: Any) -> bool:
+    """Whether a type of the tree has a zone, anywhere in it, or is a type
+    this module has only the name of."""
+    if isinstance(type_node, list):
+        return any(_names_a_zone(item) for item in type_node)
+    if not isinstance(type_node, dict):
+        return False
+    kind = type_node.get("id")
+    if isinstance(kind, str) and ("WITH TIME ZONE" in kind or kind in ("UNBOUND", "USER", "ANY")):
+        return True
+    return any(_names_a_zone(value) for value in type_node.values())
+
+
+def _may_hold_a_zone(node: Any, functions: FrozenSet[str]) -> bool:
+    """Whether something under *node* is, or may give, a value with a zone."""
+    if isinstance(node, list):
+        return any(_may_hold_a_zone(item, functions) for item in node)
+    if not isinstance(node, dict):
+        return False
+    expression = node.get("class")
+    name = node.get("function_name")
+    if isinstance(name, str) and name.casefold() in functions:
+        return True
+    if expression == "CAST":
+        if _names_a_zone(node.get("cast_type")):
+            return True
+    elif expression == "CONSTANT":
+        value = node.get("value")
+        if isinstance(value, dict) and _names_a_zone(value.get("type")):
+            return True
+    elif expression == "COLUMN_REF":
+        parts = node.get("column_names") or []
+        if (len(parts) == 1 and isinstance(parts[0], str)
+                and parts[0].casefold() in _ZONED_WHEN_NO_COLUMN):
+            return True
+    elif expression in ("PARAMETER", "TYPE"):
+        return True                           # a value handed in; a type as a value
+    elif expression is not None and expression not in _KNOWN_EXPRESSIONS:
+        return True
+    return any(_may_hold_a_zone(value, functions) for value in node.values())
+
+
+#: text of a condition -> whether it may hold a value with a zone.
+_ZONE_OF_CONDITIONS: Dict[str, bool] = {}
+
+
+def condition_may_hold_a_zone(text: Any) -> bool:
+    """Whether the condition *text* (the row filter of a role or of a share)
+    holds something that is, or may give, a value with a zone.  ``True`` for
+    a text DuckDB does not read as one expression.  Nothing is run."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    with _CONDITIONS_LOCK:
+        known = _ZONE_OF_CONDITIONS.get(text)
+    if known is not None:
+        return known
+    try:
+        statement = _statement_of(_ask(_READ, f"SELECT ({text})")[0], "a condition")
+        answer = _may_hold_a_zone(statement, _zoned_functions())
+    except Exception:
+        answer = True
+    if len(text) <= _REMEMBERED_CHARS:
+        with _CONDITIONS_LOCK:
+            _ZONE_OF_CONDITIONS[text] = answer
+            while len(_ZONE_OF_CONDITIONS) > _CONDITIONS_KEPT:
+                _ZONE_OF_CONDITIONS.pop(next(iter(_ZONE_OF_CONDITIONS)))
+    return answer
 
 
 # ---------------------------------------------------------------------------
@@ -1162,6 +1297,11 @@ def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
     # DuckDB's reading of conditions as they are written.
     conditions: set = set()
     _conditions_of(node, conditions)
+    # And whether the query can hold a value with a zone, as it is written.
+    try:
+        may_hold_a_zone = _may_hold_a_zone(statement, _zoned_functions())
+    except Exception:                                      # pragma: no cover
+        may_hold_a_zone = True
 
     walk = _Walk()
     walk.query(node, frozenset())
@@ -1256,6 +1396,7 @@ def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
         names=frozenset(anywhere),
         names_of=tuple(sorted((known, frozenset(names)) for known, names in asked_of.items())),
         conditions=frozenset(conditions),
+        may_hold_a_zone=may_hold_a_zone,
     )
 
 

@@ -6502,6 +6502,26 @@ def set_session_timezone(name: Optional[str]) -> None:
             _session_timezone_conflict = True
 
 
+#: The names of a zone that is UTC at every moment (in lower case).  A zone
+#: that is at +00:00 today need not have been always: Africa/Abidjan was not
+#: before 1912.
+_UTC_ZONE_NAMES = frozenset(name.lower() for name in (
+    "UTC", "Etc/UTC", "UCT", "Etc/UCT", "GMT", "Etc/GMT", "GMT0", "Etc/GMT0",
+    "GMT+0", "Etc/GMT+0", "GMT-0", "Etc/GMT-0", "Greenwich", "Etc/Greenwich",
+    "Universal", "Etc/Universal", "Zulu", "Etc/Zulu",
+))
+
+
+def session_timezone_is_utc() -> bool:
+    """True when the engine has said that it reads in UTC, and has never said
+    anything else.  False while it has said nothing: on a process's first
+    read."""
+    with _session_timezone_lock:
+        name = _session_timezone_name
+        conflict = _session_timezone_conflict
+    return bool(name) and not conflict and name.strip().lower() in _UTC_ZONE_NAMES
+
+
 def reset_session_timezone() -> None:
     """Forget the recorded zone. For tests and engine teardown."""
     global _session_timezone_name, _session_timezone_conflict
@@ -6624,22 +6644,30 @@ def _widen_naive_timestamp_bounds(plo, phi):
     """
     lo_pad, hi_pad = _MAX_UTC_OFFSET_EAST, _MAX_UTC_OFFSET_WEST
 
-    anchor = plo if isinstance(plo, datetime) else phi
-    if isinstance(anchor, datetime):
-        span = _session_offset_span(anchor)
-        if span is not None:
-            o_min, o_max = span
-            # A third reading, in a zone that changes its offset: a naive
-            # column compared with an instant (a TIMESTAMPTZ literal, which is
-            # a naive bound here like any other).  The engine turns the
-            # column's wall-clock times into instants, each with the offset of
-            # its own side of the change, and a time in the hour that is
-            # skipped moves forward: a naive 02:15 on that night is 03:15 to
-            # it.  A value can then meet the bound from up to the size of the
-            # change away, on either side, so neither pad is less than that.
-            shift = o_max - o_min
-            lo_pad = max(o_max, shift, timedelta(0))
-            hi_pad = max(-o_min, shift, timedelta(0))
+    # Each end is padded with the offsets the zone uses around that end's own
+    # date.  Both used to be padded with those of the lower end, and a zone's
+    # offsets are not the same in every year: America/Santiago kept -3 all
+    # through 2015 and is at -4 in a later winter, so the upper end of
+    # ``BETWEEN '2015-06-01' AND '2023-07-01'`` was moved by three hours
+    # where the engine reads it four hours on, and a file whose rows all lie
+    # in that last hour was ruled out.  (So America/Los_Angeles with a lower
+    # end in 1974, and America/Caracas across 2007.)
+    lo_span = _session_offset_span(plo) if isinstance(plo, datetime) else None
+    hi_span = _session_offset_span(phi) if isinstance(phi, datetime) else None
+    # A third reading, in a zone that changes its offset: a naive column
+    # compared with an instant (a TIMESTAMPTZ literal, which is a naive bound
+    # here like any other).  The engine turns the column's wall-clock times
+    # into instants, each with the offset of its own side of the change, and
+    # a time in the hour that is skipped moves forward: a naive 02:15 on that
+    # night is 03:15 to it.  A value can then meet the bound from up to the
+    # size of the change away, on either side, so neither pad is less than
+    # that.
+    if lo_span is not None:
+        o_min, o_max = lo_span
+        lo_pad = max(o_max, o_max - o_min, timedelta(0))
+    if hi_span is not None:
+        o_min, o_max = hi_span
+        hi_pad = max(-o_min, o_max - o_min, timedelta(0))
 
     # A bound at the first or the last moment there is cannot be moved past
     # it: left open on that side, which rules nothing out.
@@ -7520,37 +7548,154 @@ def _columns_of_several_types(
             several.add(low)
     if not several:
         return ()
+    return _columns_as_first_spelled(
+        kinds, in_turn, lambda name, _physical, _logical, _exact: name.lower() in several)
 
-    def column_of(name: str, exact: str) -> Optional[str]:
-        """The column a leaf is in, or ``None`` where that is not told."""
-        where = exact.partition(_EXACT_TYPE_IN)[2]
-        if where:
-            first = json.loads(where)[0]            # the first step into it
-            return first if isinstance(first, str) else None
-        if "." in name and not exact:
-            return None                             # the field of a struct, or a column
-        return name
 
+def _column_of_leaf(name: str, exact: str) -> Optional[str]:
+    """The column a leaf of the statistics is in, or ``None`` where that is
+    not told: a name with a dot in it, in a file described before the exact
+    type, is the field of a struct or a column of that name."""
+    where = exact.partition(_EXACT_TYPE_IN)[2]
+    if where:
+        first = json.loads(where)[0]                # the first step into it
+        return first if isinstance(first, str) else None
+    if "." in name and not exact:
+        return None
+    return name
+
+
+def _columns_as_first_spelled(
+        kinds: List[Tuple[Tuple[str, str, str, str], ...]],
+        in_turn: List[int],
+        wanted_leaf: Callable[[str, str, str, str], bool],
+) -> Optional[Tuple[str, ...]]:
+    """The columns that hold a leaf *wanted_leaf* says yes to, each once and
+    spelled as the first file that holds the column spells it (the files of
+    the numbers *in_turn*, in that order); ``None`` where that is not told.
+
+    These are names a reader is to find in its scan: a scan names a column
+    as the first file holding it does (``union_by_name``), and compares
+    names as ``fold_column_name`` does."""
     wanted: Set[str] = set()
     for n in in_turn:
-        for name, _physical, _logical, exact in kinds[n]:
-            if name.lower() in several:
-                column = column_of(name, exact)
+        for name, physical, logical, exact in kinds[n]:
+            if wanted_leaf(name, physical, logical, exact):
+                column = _column_of_leaf(name, exact)
                 if column is None:
                     return None
                 wanted.add(fold_column_name(column))
-
-    # Each as the first file that holds the column spells it.
+    if not wanted:
+        return ()
     spelled: Dict[str, str] = {}
     for n in in_turn:
         for name, _physical, _logical, exact in kinds[n]:
-            column = column_of(name, exact)
+            column = _column_of_leaf(name, exact)
             if column is not None:
                 spelled.setdefault(fold_column_name(column), column)
             elif any(fold_column_name(maybe) in wanted and fold_column_name(maybe) not in spelled
                      for maybe in (name, name.partition(".")[0])):
                 return None              # which file spells it first is not told
     return tuple(spelled[folded] for folded in spelled if folded in wanted)
+
+
+def _is_a_date(logical: str, exact: str) -> bool:
+    """Whether a leaf of the statistics is a DATE that a reader can keep
+    from being compared by its bounds: a column, or a field of a struct.
+    Not one inside a list or a map (``columns_of_dates_and_zones`` says
+    why)."""
+    if exact:
+        leaf, _in, where = exact.partition(_EXACT_TYPE_IN)
+        if not leaf.endswith(" DATE"):
+            return False
+        return not where or all(isinstance(step, str) for step in json.loads(where))
+    return str(logical or "").upper() == "DATE"
+
+
+def _zone_of_a_timestamp(physical: str, logical: str, exact: str) -> Optional[bool]:
+    """``True`` for a leaf that is a timestamp with a zone, ``False`` for one
+    that is not (and for what is no timestamp), ``None`` where the
+    statistics do not record which."""
+    if exact:
+        leaf = exact.partition(_EXACT_TYPE_IN)[0]
+        if " TIMESTAMP(" in leaf:
+            said = leaf.partition(" TIMESTAMP(")[2]
+            # One named only by its converted type is read with a zone by
+            # one reader and without by another.
+            return None if "converted" in said else ",utc" in said
+        return None if "~TIMESTAMP" in leaf.upper() else False
+    return None if str(logical or "").upper() == "TIMESTAMP" else False
+
+
+def columns_of_dates_and_zones(
+        file_keys: List[str],
+        stored_stats_df: Optional[polars.DataFrame],
+) -> Optional[Tuple[Tuple[str, ...], frozenset, frozenset]]:
+    """Of the files *file_keys*: the columns that hold a DATE, named as a
+    reader of the files in that order names them; the columns that hold a
+    timestamp with a zone; and those that hold a timestamp of which the
+    statistics do not record whether it has one (a file described before the
+    exact type).  The last two as ``fold_column_name`` gives names.  ``None``
+    when the statistics cannot say.
+
+    What it is for: the query engine decides a comparison of a DATE with a
+    value that has a zone from the column's least and greatest value where
+    it can, taking a date's midnight for midnight in UTC, while row by row
+    it takes it for midnight in the session's zone.  In a session that is
+    not in UTC, with the bounds close around the day compared with (a file
+    a day, and the files narrowed to that day), the row of that day was
+    lost or let through:
+
+        TimeZone Europe/Budapest, k DATE, one file holding 2024-03-31
+        WHERE k = TIMESTAMPTZ '2024-03-31 00:00:00'   returned nothing
+        WHERE k > TIMESTAMPTZ '2024-03-31 00:00:00'   returned the row
+
+    An in-memory table does the same, so does ``now()`` for the constant,
+    and a zoned column in a join.  The reader shows DATE columns through an
+    expression in such a read, which keeps the column's bounds from the
+    comparison (``engine_common.files_read``); these are the columns, and
+    what a query needs to be such a read.
+
+    A field of a struct is named by the column it is in.  A DATE inside a
+    list or a map is not named: the engine carries a list's bounds through
+    the expression, so ``l[1] = TIMESTAMPTZ '...'`` is decided as it was
+    whatever the reader shows (sealed in the tests, which say so when a
+    release changes it).  A DATE is told by its exact type, or by its
+    logical type in a file described before that; one whose footer has no
+    bounds for it there is not seen.
+    """
+    if not file_keys:
+        return (), frozenset(), frozenset()
+    if stored_stats_df is None or stored_stats_df.height == 0:
+        return None
+    try:
+        of_file, kinds = stats_derived(
+            stored_stats_df, ("column kinds",), lambda: _column_kinds(stored_stats_df))
+        met: Set[int] = set()
+        in_turn: List[int] = []
+        for fk in file_keys:
+            n = of_file[fk]
+            if n not in met:
+                met.add(n)
+                in_turn.append(n)
+        dates = _columns_as_first_spelled(
+            kinds, in_turn, lambda _name, _physical, logical, exact: _is_a_date(logical, exact))
+        if dates is None:
+            return None
+        with_zone: Set[str] = set()
+        not_recorded: Set[str] = set()
+        for n in in_turn:
+            for name, physical, logical, exact in kinds[n]:
+                zone = _zone_of_a_timestamp(physical, logical, exact)
+                if zone is False:
+                    continue
+                column = _column_of_leaf(name, exact)
+                # A name that cannot be placed is taken for both it can be.
+                for maybe in ((column,) if column is not None else (name, name.partition(".")[0])):
+                    (with_zone if zone else not_recorded).add(fold_column_name(maybe))
+        return dates, frozenset(with_zone), frozenset(not_recorded - with_zone)
+    except Exception:
+        return None                      # a file the statistics do not describe
 
 
 #: From how many kinds of one column on the order of the files can decide the

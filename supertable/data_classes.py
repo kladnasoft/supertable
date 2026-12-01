@@ -82,6 +82,21 @@ class SuperSnapshot:
     #: for a snapshot that is not made by ``DataEstimator.estimate``: its
     #: files are read as they always were.  Used by the DuckDB engine only.
     columns_of_several_types: Optional[Tuple[str, ...]] = ()
+    #: The columns of ``files`` that hold a DATE, named as a reader of the
+    #: files names them; ``None`` where that is not known, which stands for
+    #: every column.  And ``columns_with_a_zone``: the columns that hold a
+    #: timestamp with a zone, or one of which that is not known, as DuckDB
+    #: compares names (``fold_column_name``); ``None`` where that is not
+    #: known, which stands for "some do".  The engine decides a comparison
+    #: of a DATE column with a value that has a zone from the column's
+    #: bounds, in UTC whatever zone the session is in; in a session that is
+    #: not in UTC it shows DATE columns as it shows the columns of several
+    #: types, to a query that can hold such a value
+    #: (``DuckDBEngine._dates_compared_as_read``).  Both are set by
+    #: ``DataEstimator.estimate`` while the engine has not said that it reads
+    #: in UTC, and are empty otherwise.
+    columns_of_dates: Optional[Tuple[str, ...]] = ()
+    columns_with_a_zone: Optional[Tuple[str, ...]] = ()
 
 
 @dataclass

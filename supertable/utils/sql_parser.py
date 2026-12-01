@@ -1425,6 +1425,13 @@ class SQLParser:
 
         return result
 
+    def may_hold_a_zone(self) -> bool:
+        """Whether the query holds something that is, or may give, a value
+        with a zone, as DuckDB reads it (``engine_reading``: "A value with a
+        zone").  ``True`` where there is no such reading of the query."""
+        reading = getattr(self, "_reading", None)
+        return True if reading is None else bool(getattr(reading, "may_hold_a_zone", True))
+
     # ---------------- Predicate extraction (read-path pruning) ----------------
 
     def _conjunct_to_constraint(
@@ -1444,6 +1451,18 @@ class SQLParser:
         node = _unwrap_paren(node)
 
         def _resolve(col: exp.Column) -> Optional[str]:
+            # A name of three parts or more gives no bound.  SQLGlot reads
+            # ``e."user".id`` as the column ``id`` of a table ``user`` in a
+            # database ``e``.  DuckDB, in a query that has a table ``e``,
+            # reads it as the field ``id`` of the column ``user`` of that
+            # table.  Where the query also had a table called ``user``
+            # (``JOIN users AS "user"``) the bound was put on that table's
+            # ``id``, and every file of it without such an ``id`` was ruled
+            # out: a condition on one table took rows of another out of a
+            # pruned read.  Which of the two readings holds depends on what
+            # the tables have, which is not known here.
+            if col.args.get("db") or col.args.get("catalog"):
+                return None
             qualifier = col.table
             if qualifier:
                 return qualifier if qualifier in alias_to_phys else None

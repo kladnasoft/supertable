@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections import defaultdict
 from typing import Iterable, Set, List, Dict, Optional, Tuple
@@ -14,7 +15,7 @@ from supertable.config.defaults import logger
 from supertable.config.settings import settings
 from supertable.data_classes import Reflection, SuperSnapshot
 from supertable.super_table import SuperTable
-from supertable.utils.helper import dict_keys_to_lowercase
+from supertable.utils.helper import dict_keys_to_lowercase, fold_column_name
 from supertable.engine.plan_stats import PlanStats
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler
@@ -22,10 +23,12 @@ from supertable.redis_catalog import RedisCatalog  # Redis leaf pointers for sna
 
 from supertable.utils.sql_parser import TableDefinition
 from supertable.processing import (
+    columns_of_dates_and_zones,
     columns_of_several_types,
     load_stats,
     order_files_by_stats,
     prune_files_by_predicates,
+    session_timezone_is_utc,
     stats_derived,
     ROWID_COL,
     TIMESTAMP_COL,
@@ -125,6 +128,10 @@ def get_missing_columns(
                 results.append((t.super_name, t.simple_name, missing_original))
 
     return results
+
+
+#: A timestamp with a zone in a type of a snapshot's schema.
+_A_ZONE_IN_A_TYPE = re.compile(r"time_zone=(?!None)")
 
 
 class DataEstimator:
@@ -736,6 +743,44 @@ class DataEstimator:
             return None
         return None if ordered is files or ordered == files else ordered
 
+    @staticmethod
+    def _dates_and_zones(
+        files: List[str],
+        stats_df: Optional["polars.DataFrame"],
+        schema_types: Dict[str, str],
+    ) -> Tuple[Optional[Tuple[str, ...]], Optional[Tuple[str, ...]]]:
+        """``(columns_of_dates, columns_with_a_zone)`` of a table's *files*
+        for ``SuperSnapshot``; ``(None, None)`` where the statistics do not
+        say.
+
+        A timestamp of which the statistics do not record whether it has a
+        zone (a file described before the exact type) is taken for one
+        without only where the snapshot's schema says so; and a column the
+        schema gives a zone has one, whatever the statistics hold of it.
+        """
+        told = columns_of_dates_and_zones(files, stats_df)
+        if told is None:
+            return None, None
+        dates, with_zone, not_recorded = told
+        zoned = set(with_zone)
+        types = {fold_column_name(str(name)): str(kind) for name, kind in (schema_types or {}).items()}
+
+        def has_a_zone(kind: str) -> bool:
+            # as the schema writes a type: Datetime(time_unit='us', time_zone='UTC'),
+            # also inside a struct or a list
+            return _A_ZONE_IN_A_TYPE.search(kind) is not None
+
+        for name in not_recorded:
+            kind = types.get(name, "")
+            if has_a_zone(kind) or "time_zone=None" not in kind:
+                zoned.add(name)
+        for name, kind in types.items():
+            if has_a_zone(kind):
+                zoned.add(name)
+        # The system columns are not shown to a query or to a row filter.
+        zoned -= {ROWID_COL, TIMESTAMP_COL}
+        return dates, tuple(sorted(zoned))
+
     # ----------------------- projection-aware sizing -----------------------
 
     # Rough per-value byte widths for the type-width *fallback* (used only when
@@ -913,6 +958,11 @@ class DataEstimator:
 
         super_map = self._get_supertable_map()
 
+        # While the engine has not said that it reads in UTC, each table's
+        # DATE columns and zoned timestamps are worked out for it (see
+        # SuperSnapshot.columns_of_dates).  In UTC nothing is.
+        dates_matter = not session_timezone_is_utc()
+
         # Discover snapshots
         for super_name, tables in super_map:
             # The catalog is read ONCE per super_name, for all its tables in
@@ -992,7 +1042,8 @@ class DataEstimator:
                 # the row filter of a role or share, compares it.
                 stats_df: Optional["polars.DataFrame"] = None
                 if stats_file and (need_projection or has_predicate or order_by
-                                   or len(raw_keys) > 1):
+                                   or len(raw_keys) > 1
+                                   or (dates_matter and raw_keys)):
                     stats_df = load_stats(stats_file, allow_cache=True, profiler=prune_profiler)
 
                 # Read-path pruning: drop raw keys whose stats prove they cannot
@@ -1064,8 +1115,13 @@ class DataEstimator:
                     # named as a reader of the files in the order it is
                     # handed them names them; None where the statistics do
                     # not say (processing.columns_of_several_types).
+                    read_in_turn = in_read_order if in_read_order is not None else survivors
                     super_snapshot.columns_of_several_types = columns_of_several_types(
-                        in_read_order if in_read_order is not None else survivors, stats_df)
+                        read_in_turn, stats_df)
+                    if dates_matter:
+                        (super_snapshot.columns_of_dates,
+                         super_snapshot.columns_with_a_zone) = self._dates_and_zones(
+                            read_in_turn, stats_df, schema_types)
                     supers.append(super_snapshot)
 
                     # Keep the snapshot these files were listed from, for the

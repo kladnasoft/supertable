@@ -17,9 +17,10 @@ from supertable.config.defaults import logger
 from supertable.config.settings import settings
 from supertable.query_plan_manager import QueryPlanManager
 from supertable.utils.sql_parser import SQLParser
-from supertable.utils.engine_reading import name_as_compared
+from supertable.utils.engine_reading import condition_may_hold_a_zone, name_as_compared
 from supertable.data_classes import Reflection
 from supertable.processing import ROWID_COL as ROWID_SYSTEM_COL, TIMESTAMP_COL as TIMESTAMP_SYSTEM_COL
+from supertable.processing import session_timezone_is_utc
 
 from supertable.engine.engine_common import (
     hashed_table_name,
@@ -879,6 +880,7 @@ class DuckDBEngine:
             alias_to_version: Optional[dict] = None,
             alias_to_possible: Optional[dict] = None,
             alias_to_several: Optional[dict] = None,
+            dated: Optional[set] = None,
     ):
         """Build reflection -> tombstone -> RBAC views and rewrite the query.
 
@@ -936,7 +938,10 @@ class DuckDBEngine:
         ``alias_to_several`` names, per alias, the columns its files do not
         all hold as one type (``engine_common.files_read``): the reflection
         shows them so that a comparison is made on the value read.  It is
-        part of what a view is made of, too.
+        part of what a view is made of, too.  Its DATE columns are among
+        them for an alias in ``dated`` (``_dates_compared_as_read``); the
+        table of a materialised reflection is then read with every column
+        shown that way, in the view over it.
 
         Returns ``(executing_query, tried_presign)``.
         """
@@ -1180,10 +1185,16 @@ class DuckDBEngine:
             )
             if dv_table:
                 acquired_dv_keys.append(cache_key)
+            # A table has each column's least and greatest value as a file
+            # has, and nothing was written into it to keep them from a
+            # comparison of a DATE with a zoned value: this view does that.
+            # Handed on only where it applies, like the names above.
+            as_read = ({"every_column_as_read": True}
+                       if materialised and dated and alias in dated else {})
             if create_tombstone_view(con, source, view, tomb_def, dv_table=dv_table,
                                      expose_rowid=expose_rowid,
                                      storage=self.storage, presigned=tried_presign,
-                                     log_prefix=log_prefix):
+                                     log_prefix=log_prefix, **as_read):
                 tried_presign = True
             created_views.append(view)
             query_alias_to_name[alias] = view
@@ -1368,7 +1379,7 @@ class DuckDBEngine:
                 (alias_to_table_name, alias_to_files, alias_to_columns,
                  alias_to_column_types, alias_to_filter_only,
                  alias_to_version, paths, alias_to_possible,
-                 alias_to_several) = self._query_tables(
+                 alias_to_several, dated) = self._query_tables(
                     reflection, parser, log_prefix)
                 con = self._ready_connection(con, query_manager.temp_dir, paths)
                 st_file_access = database.state["file_access"]
@@ -1385,6 +1396,7 @@ class DuckDBEngine:
                     kept_views=kept_views, alias_to_version=alias_to_version,
                     alias_to_possible=alias_to_possible,
                     alias_to_several=alias_to_several,
+                    dated=dated,
                 )
                 apply_runtime_pragmas(con, engine_config)
 
@@ -1448,9 +1460,11 @@ class DuckDBEngine:
         """What each table of the query is read as: per alias the hashed
         name, the files, the columns, the column types, the columns read for
         a row filter only, the snapshot version, the names shown where the
-        files hold them and the columns the files do not all hold as one
-        type; and every path the query hands DuckDB.  Nothing here touches a
-        connection."""
+        files hold them and the columns shown through an expression of their
+        own value (those the files do not all hold as one type, and the DATE
+        columns of a read that needs it); every path the query hands DuckDB;
+        and the aliases whose DATE columns are among those columns.  Nothing
+        here touches a connection."""
         snapshots_by_key = {
             (sup.super_name, sup.simple_name): sup for sup in reflection.supers
         }
@@ -1461,10 +1475,12 @@ class DuckDBEngine:
         alias_to_version: dict = {}
         alias_to_possible: dict = {}
         alias_to_several: dict = {}
+        alias_to_snapshot: dict = {}
         for td in parser.get_table_tuples():
             sup = snapshots_by_key.get((td.super_name, td.simple_name))
             if not sup:
                 continue
+            alias_to_snapshot[td.alias] = sup
             cols = list(td.columns or [])
             # Names shown in this table's view where its files hold a column
             # of that name; see below.
@@ -1598,6 +1614,18 @@ class DuckDBEngine:
             elif several:
                 alias_to_several[td.alias] = tuple(several)
 
+        # And each table's DATE columns, in a read that may compare one with
+        # a value that has a zone while the session is not in UTC.
+        dates = self._dates_compared_as_read(
+            parser, alias_to_snapshot, alias_to_columns, alias_to_possible, rbac_views)
+        for alias, columns in dates.items():
+            already = tuple(alias_to_several.get(alias) or ())
+            if EVERY_COLUMN in already:
+                continue                      # every column is shown that way as it is
+            shown = {name_as_compared(c) for c in already}
+            alias_to_several[alias] = already + tuple(
+                c for c in columns if name_as_compared(c) not in shown)
+
         # Every path this query hands DuckDB: the data files, and the parts of
         # each deletion vector, which are resolved as the data files are.
         paths = [f for files in alias_to_files.values() for f in files]
@@ -1607,7 +1635,72 @@ class DuckDBEngine:
                          else [x for x in (tomb_path or []) if x])
         return (alias_to_table_name, alias_to_files, alias_to_columns,
                 alias_to_column_types, alias_to_filter_only,
-                alias_to_version, paths, alias_to_possible, alias_to_several)
+                alias_to_version, paths, alias_to_possible, alias_to_several,
+                set(dates))
+
+    @staticmethod
+    def _dates_compared_as_read(parser, alias_to_snapshot: dict, alias_to_columns: dict,
+                                alias_to_possible: dict, rbac_views: dict) -> dict:
+        """Per alias, the DATE columns the reflection is to show through an
+        expression of their own value (``engine_common.files_read``), every
+        column where they are not known; nothing for a read that needs none.
+
+        DuckDB decides a comparison of a DATE column with a value that has a
+        zone from the column's least and greatest value, with a date's
+        midnight taken in UTC, and row by row in the session's zone.  So a
+        read needs it when all of these hold:
+
+          * the engine has not said that it reads in UTC;
+          * a table of the query has a DATE column (the estimator names
+            them, and names none while the engine reads in UTC);
+          * something of the read is, or may give, a value with a zone: the
+            query as DuckDB reads it (a cast, ``now()``, CURRENT_TIMESTAMP:
+            ``engine_reading``), the row filter of a role or of a share, or
+            a column with a zone that a table shows the read.
+
+        A read that compares its dates with dates, with timestamps without a
+        zone or with text keeps them as they are, with what their bounds are
+        good for inside a file: on files of nine row groups the expression
+        costs a read by a DATE column between nothing and a third.
+        """
+        if session_timezone_is_utc():
+            return {}
+        with_dates = {alias: sup for alias, sup in alias_to_snapshot.items()
+                      if getattr(sup, "columns_of_dates", ()) != ()}
+        if not with_dates:
+            return {}
+
+        def a_zone_may_be_compared() -> bool:
+            try:
+                if parser.may_hold_a_zone():
+                    return True
+            except Exception:
+                return True
+            for alias, sup in alias_to_snapshot.items():
+                zoned = getattr(sup, "columns_with_a_zone", ())
+                if zoned is None:
+                    return True
+                if zoned:
+                    columns = alias_to_columns.get(alias) or []
+                    if not columns:
+                        return True                       # read in full
+                    shown = {name_as_compared(c) for c in columns}
+                    shown.update(alias_to_possible.get(alias) or ())
+                    if shown.intersection(zoned):
+                        return True
+                view_def = rbac_views.get(alias)
+                if view_def and condition_may_hold_a_zone(
+                        getattr(view_def, "where_clause", "") or ""):
+                    return True
+            return False
+
+        if not a_zone_may_be_compared():
+            return {}
+        return {
+            alias: ((EVERY_COLUMN,) if sup.columns_of_dates is None
+                    else tuple(sup.columns_of_dates))
+            for alias, sup in with_dates.items()
+        }
 
 
 class StreamHandle:

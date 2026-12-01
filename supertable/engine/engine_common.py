@@ -734,10 +734,34 @@ def _as_read_together(column: str) -> str:
 
     It is there to be something other than the column itself: see
     ``files_read``.  DuckDB does not take it for the column (it keeps the
-    ``CASE`` even where the column cannot be NULL), which the reads of
-    ``test_a_column_of_several_types_is_compared_as_it_is_read`` would show
-    if a release did."""
+    ``CASE`` even where the column cannot be NULL), and it does not carry
+    the column's least and greatest value through it (the NULL of the first
+    branch has none).  The reads of
+    ``test_a_column_of_several_types_is_compared_as_it_is_read`` and of
+    ``test_a_date_is_compared_with_a_zoned_value_as_it_is_read`` would show
+    if a release did otherwise."""
     return f"CASE WHEN {column} IS NULL THEN NULL ELSE {column} END"
+
+
+def shown_as_read(relation: str, columns: Optional[Any] = None) -> str:
+    """*relation* (a scan, or the name of a table) with each of *columns*
+    shown through an expression of its own value, every column for
+    ``EVERY_COLUMN`` among them; *relation* itself without any.
+
+    A name in *columns* must be a column of *relation* (DuckDB refuses a
+    ``REPLACE`` of one that is not) and is given once."""
+    names = [str(c) for c in (columns or ()) if c]
+    if not names:
+        return relation
+    if EVERY_COLUMN in names:
+        return f"(SELECT {_as_read_together('COLUMNS(*)')} FROM {relation})"
+    once_each: Dict[str, str] = {}
+    for name in names:
+        once_each.setdefault(name_as_compared(name), name)
+    replaced = ", ".join(
+        f"{_as_read_together(quote_if_needed(name))} AS {quote_if_needed(name)}"
+        for name in once_each.values())
+    return f"(SELECT * REPLACE ({replaced}) FROM {relation})"
 
 
 def files_read(files: List[str], several: Optional[Any] = None) -> str:
@@ -747,7 +771,9 @@ def files_read(files: List[str], several: Optional[Any] = None) -> str:
 
     *several* are the columns the files do not all hold as one type
     (``processing.columns_of_several_types``), spelled as the scan names
-    them, or ``EVERY_COLUMN`` among them where that is not known.
+    them, or ``EVERY_COLUMN`` among them where that is not known.  And the
+    columns that hold a DATE, in a read that can compare one with a value
+    that has a zone while the session is not in UTC: see below.
 
     A column that is BIGINT in one file and DOUBLE in another is read as
     DOUBLE.  DuckDB hands a comparison of a column with a constant down to
@@ -775,21 +801,21 @@ def files_read(files: List[str], several: Optional[Any] = None) -> str:
 
     Where the columns are not known every column is shown that way: nothing
     is then compared inside a file by its bounds, which is slower and right.
+
+    A DATE column is shown the same way for another reason.  DuckDB decides
+    a comparison of a DATE with a TIMESTAMP WITH TIME ZONE from the column's
+    least and greatest value where it can, and takes a date's midnight for
+    midnight in UTC there; row by row it takes it for midnight in the
+    session's zone.  In Europe/Budapest, over one file holding 2024-03-31,
+    ``k = TIMESTAMPTZ '2024-03-31 00:00:00'`` returned nothing and
+    ``k > ...`` returned the row; a table in memory answers the same, so
+    does ``now()`` for the constant.  The expression does not carry the
+    column's bounds, and the comparison is made row by row.  Which reads
+    need it is ``DuckDBEngine._dates_compared_as_read``'s to say.
     """
     listed = ", ".join(f"'{escape_parquet_path(f)}'" for f in files)
     scan = f"parquet_scan([{listed}], union_by_name=TRUE, HIVE_PARTITIONING=FALSE)"
-    names = [str(c) for c in (several or ()) if c]
-    if not names:
-        return scan
-    if EVERY_COLUMN in names:
-        return f"(SELECT {_as_read_together('COLUMNS(*)')} FROM {scan})"
-    once_each: Dict[str, str] = {}
-    for name in names:
-        once_each.setdefault(name_as_compared(name), name)
-    replaced = ", ".join(
-        f"{_as_read_together(quote_if_needed(name))} AS {quote_if_needed(name)}"
-        for name in once_each.values())
-    return f"(SELECT * REPLACE ({replaced}) FROM {scan})"
+    return shown_as_read(scan, several)
 
 
 def create_reflection_table(
@@ -2796,11 +2822,20 @@ def create_tombstone_view(
         storage=None,
         presigned: bool = False,
         log_prefix: str = "",
+        every_column_as_read: bool = False,
 ) -> bool:
     """
     Create a view that hides the system columns and drops tombstoned rows.
 
     Returns True when the vector's parts were read through presigned URLs.
+
+    ``every_column_as_read`` reads the source with each of its columns shown
+    through an expression of its own value (``shown_as_read``).  It is for a
+    materialised reflection whose DATE columns a query may compare with a
+    value that has a zone: a table has the least and greatest value of each
+    column as a file has, and the engine decides such a comparison from
+    them in UTC (``files_read``).  Every column, because the table holds
+    the columns of this one query and not all that the files have.
 
     ``expose_rowid`` keeps ``__rowid__`` in the projection. It exists for
     OData, which needs the row identity as an entity key and as a pagination
@@ -2854,17 +2889,20 @@ def create_tombstone_view(
             URLs, so the parts are signed before the first attempt.
     """
     tomb_parts = vector_parts(tombstone_def)
+    source = source_table
+    if every_column_as_read:
+        source = f"{shown_as_read(source_table, (EVERY_COLUMN,))} AS {source_table}"
 
     def _without_the_vector() -> None:
         # The source has no __rowid__: none of its rows is named by the
         # vector (``source_has_no_rowid``).
-        select = tombstone_select(source_table, source_table, expose_rowid=expose_rowid)
+        select = tombstone_select(source, source_table, expose_rowid=expose_rowid)
         con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
 
     if not dv_table and tomb_parts:
         def _inline(parts: List[str]) -> None:
             select = tombstone_select(
-                source_table, source_table, parts=parts, expose_rowid=expose_rowid)
+                source, source_table, parts=parts, expose_rowid=expose_rowid)
             con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
 
         try:
@@ -2879,7 +2917,7 @@ def create_tombstone_view(
             return False
 
     select = tombstone_select(
-        source_table, source_table, dv_table=dv_table, expose_rowid=expose_rowid)
+        source, source_table, dv_table=dv_table, expose_rowid=expose_rowid)
     try:
         con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
     except duckdb.BinderException as e:
