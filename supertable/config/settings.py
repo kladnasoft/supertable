@@ -221,6 +221,17 @@ class Settings:
     # overwrite_resolve_fallback counter: a DuckDB version bump alone will
     # disable it, because extensions are pinned to the exact duckdb version.
     SUPERTABLE_DUCKDB_WRITE_PROBE: bool = False    # SUPERTABLE_DUCKDB_WRITE_PROBE
+    # Mirrors (Parquet, Delta, Iceberg) are read by engines that know nothing
+    # of a table's deletion vector.  On (the default), a mirror is handed
+    # files that hold the live rows only: every data file a delete or an
+    # upsert took rows out of is written once more, without them, under
+    # tables/<table>/mirror_live, by the write that took them out and under
+    # the table's lock.  That is what a mirror costs a table whose rows are
+    # replaced: a write that deletes one row from each of N files rewrites N
+    # files for its mirrors.  Off, the mirrors are copies of the table's
+    # files as they are, as they were before: fast, and they show every
+    # deleted and replaced row until a compaction drains the vector.
+    SUPERTABLE_MIRROR_LIVE_ROWS: bool = True       # SUPERTABLE_MIRROR_LIVE_ROWS
     # Deletion-vector (tombstone) table cache.  Each entry is a small
     # `DISTINCT __rowid__` table keyed by the stable tombstone path; the
     # tombstone view ANTI JOINs it instead of re-reading the parquet every
@@ -643,6 +654,7 @@ def _build_settings() -> Settings:
         SUPERTABLE_DUCKDB_FILE_ACCESS_LOCK=_env_bool("SUPERTABLE_DUCKDB_FILE_ACCESS_LOCK", True),
         SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES=_env_str("SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES"),
         SUPERTABLE_DUCKDB_WRITE_PROBE=_env_bool("SUPERTABLE_DUCKDB_WRITE_PROBE", False),
+        SUPERTABLE_MIRROR_LIVE_ROWS=_env_bool("SUPERTABLE_MIRROR_LIVE_ROWS", True),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE=_env_int("SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE", 8),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC", 300),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_INCREMENTAL=_env_bool(

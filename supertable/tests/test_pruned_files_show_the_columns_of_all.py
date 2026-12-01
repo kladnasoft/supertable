@@ -272,13 +272,14 @@ def _random_statistics(seed: int) -> pl.DataFrame:
         columns = rng.sample(names, rng.randint(1, len(names)))
         if rng.random() < 0.2:
             columns.append(rng.choice(columns))                 # a name twice in a file
-        kinds = [(name, rng.choice(["INT64", "DOUBLE", "BYTE_ARRAY", None]), rng.choice(["", "STRING", None]))
+        kinds = [(name, rng.choice(["INT64", "DOUBLE", "BYTE_ARRAY", None]), rng.choice(["", "STRING", None]),
+                  rng.choice(["", None, "INT64", "INT32 INT(8,signed)", 'INT64 in ["s","a"]', "x\x1fy"]))
                  for name in columns]
         for group in range(rng.randint(1, 3)):
-            for name, physical, logical in kinds:
+            for name, physical, logical, exact in kinds:
                 row = {key: None for key in STATS_SCHEMA}
                 row.update(file_path=f"f{number}", row_group_id=group, column_name=name,
-                           physical_type=physical, logical_type=logical)
+                           physical_type=physical, logical_type=logical, exact_type=exact)
                 rows.append(row)
         if rng.random() < 0.1:
             row = {key: None for key in STATS_SCHEMA}
@@ -298,8 +299,10 @@ def test_a_large_frame_is_grouped_by_the_engine_to_the_answer_of_the_walk(seed):
     walked = processing._column_kinds_row_by_row(stats)
     assert processing._column_kinds_of_many_rows(stats) == walked
     assert processing._column_kinds(stats) == walked
-    without_kinds = stats.drop("physical_type", "logical_type")
-    assert processing._column_kinds_of_many_rows(without_kinds) == processing._column_kinds_row_by_row(without_kinds)
+    for gone in (["exact_type"], ["physical_type", "logical_type"], ["physical_type", "logical_type", "exact_type"]):
+        without = stats.drop(gone)                  # an artifact from before one of them was recorded
+        assert processing._column_kinds_of_many_rows(without) == processing._column_kinds_row_by_row(without)
+    assert all(len(column) == 4 for sequence in walked[1] for column in sequence)
 
 
 def test_the_engine_is_asked_from_a_size_on(monkeypatch):

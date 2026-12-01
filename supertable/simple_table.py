@@ -115,6 +115,68 @@ def _with_the_columns_it_had(previous: Any, new: Any) -> Any:
     return {**new, **kept} if kept else new
 
 
+def _in_the_places_of(current: List[Dict[str, Any]], sunset: set, new_resources: List[Dict[str, Any]],
+                      placed: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """A table's files after a write: the ones that stay, in the order they
+    had, and the new ones.
+
+    A new file goes to the end of the list, as it always did, unless it was
+    written from files of the table that are leaving it (*placed*: ``new
+    file -> [source files]``, a source being a file of *current* or another
+    new file that has sources of its own).  Then it stands where the first
+    of those files stood.
+
+    The order of the list is the order a read takes the files in, and two
+    things are decided by it: the order of the columns of ``SELECT *`` (each
+    where it first appears), and the type of a column that is of three or
+    more kinds in the table's files (which depends on the order the kinds
+    are first met in).  A merge or a drain rewrites rows and changes none;
+    with what it wrote put at the end, a file that had not been touched came
+    to stand before the rows of files it had followed, and a read after it
+    could show the columns in another order, or a DECIMAL column in another
+    precision, than the read before it.
+    """
+    kept = [res for res in current if res.get("file") not in sunset]
+    if not placed or not new_resources:
+        return kept + list(new_resources)
+    position = {res.get("file"): at for at, res in enumerate(current)}
+
+    def first_place(path) -> Optional[int]:
+        """The earliest place, in *current*, of a leaving file *path* was
+        written from; through new files that were written from others."""
+        found: Optional[int] = None
+        seen = set()
+        waiting = [path]
+        while waiting:
+            for source in placed.get(waiting.pop()) or ():
+                if source in seen:
+                    continue
+                seen.add(source)
+                at = position.get(source)
+                if at is None:
+                    waiting.append(source)
+                elif source in sunset and (found is None or at < found):
+                    found = at
+        return found
+
+    standing_at: Dict[int, List[Dict[str, Any]]] = {}
+    at_the_end: List[Dict[str, Any]] = []
+    for res in new_resources:
+        at = first_place(res.get("file"))
+        if at is None:
+            at_the_end.append(res)
+        else:
+            standing_at.setdefault(at, []).append(res)
+    if not standing_at:
+        return kept + at_the_end
+    out: List[Dict[str, Any]] = []
+    for at, res in enumerate(current):
+        out.extend(standing_at.get(at, ()))
+        if res.get("file") not in sunset:
+            out.append(res)
+    return out + at_the_end
+
+
 class SimpleTable:
     """
     Simple-table layout on storage (heavy data) + Redis leaf pointer (meta).
@@ -439,7 +501,7 @@ class SimpleTable:
         }
 
     def update(self, new_resources, sunset_files, model_df, last_snapshot=None, last_snapshot_path=None, lineage=None, profiler: Optional[Profiler] = None,
-               keep_columns: bool = False):
+               keep_columns: bool = False, placed: Optional[Dict[str, Any]] = None):
         """
         Build and write a new heavy snapshot on storage.
         Returns: (snapshot_dict, snapshot_path)
@@ -466,6 +528,11 @@ class SimpleTable:
                 a column made that column unreadable by name.  A write
                 leaves it False: what a write records is its own frame's
                 schema.
+            placed: for a new file that was written from files of the table
+                (a merge, a drain of the deletion vector), those files:
+                ``new file -> [source files]`` (``_in_the_places_of``).  The
+                new file then stands in the list where the first of them
+                stood, instead of at its end.
         """
         p = profiler or get_null_profiler()
         if last_snapshot is not None and last_snapshot_path is not None:
@@ -479,8 +546,7 @@ class SimpleTable:
         with p.span("simple_update.merge_resources"):
             current_resources = last_simple_table.get("resources", [])
             sunset_set = set(sunset_files)
-            updated_resources = [res for res in current_resources if res.get("file") not in sunset_set]
-            updated_resources.extend(new_resources)
+            updated_resources = _in_the_places_of(current_resources, sunset_set, new_resources, placed)
             last_simple_table["resources"] = updated_resources
 
         # Update metadata

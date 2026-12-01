@@ -44,6 +44,10 @@ _EXPECTED_SCHEMA: list[tuple[str, pl.DataType]] = [
     ("stats_available", pl.Boolean),
     ("min_is_exact", pl.Boolean),
     ("max_is_exact", pl.Boolean),
+    # Added after 3.5.9, last, so that an artifact from before it is the same
+    # columns in the same places: what a column is exactly, where the two type
+    # names above do not say (test_statistics_record_what_a_column_is_exactly.py).
+    ("exact_type", pl.Utf8),
 ]
 
 
@@ -108,6 +112,12 @@ def test_built_artifact_matches_schema_and_routes_lanes(tmp_path):
     for r in by_col.values():
         assert r["compressed_bytes"] is not None
         assert r["compressed_bytes"] > 0
+
+    # What each column is, exactly.
+    assert {name: r["exact_type"] for name, r in by_col.items()} == {
+        "id": "INT64", "name": "BYTE_ARRAY STRING", "amount": "DOUBLE",
+        "ts": "INT64 TIMESTAMP(microseconds,local)",
+    }
 
 
 def test_system_columns_never_emitted(tmp_path):

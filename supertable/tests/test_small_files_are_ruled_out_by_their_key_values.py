@@ -637,11 +637,41 @@ class TestWhichCandidatesAreDropped:
                             schema={"tenant": pl.Int64, "id": pl.Int64})
         assert dropped(files, both, ["tenant", "id"]) == []
 
-    def test_a_column_of_another_type_leaves_the_other_to_decide(self):
+    def test_a_column_whose_values_are_not_compared_leaves_the_other_to_decide(self):
+        """Text in the file and the same texts as categories incoming: the
+        values are not compared here, the join compares them, and the other
+        key column has no value in common."""
+        frame = pl.DataFrame({"id": [10, 11], "code": ["x", "y"]})
+        files = [known_file("a", frame, ["id", "code"])]
+        incoming = pl.DataFrame({"id": [99], "code": pl.Series(["x"], dtype=pl.Categorical)})
+        assert dropped(files, incoming, ["id", "code"]) == ["a"]
+
+    def test_a_file_whose_key_the_join_would_refuse_is_left_for_the_join(self):
+        """Whole numbers in the file, fractions incoming: the join refuses
+        the two as keys.  The file was dropped all the same, for the other
+        key column, by a process that had met it; a process that had not met
+        it read the file and the write failed.  The same write, the same
+        table: it is left for the join in both.  (This was
+        ``test_a_column_of_another_type_leaves_the_other_to_decide``, which
+        said the file is dropped.)"""
         frame = pl.DataFrame({"id": [10, 11], "code": ["x", "y"]})
         files = [known_file("a", frame, ["id", "code"])]
         incoming = pl.DataFrame({"id": [10.0], "code": ["z"]})
-        assert dropped(files, incoming, ["id", "code"]) == ["a"]
+        assert dropped(files, incoming, ["id", "code"]) == []
+        # a type the join takes beside the file's: dropped for the other column, as before
+        narrower = pl.DataFrame({"id": pl.Series([10], dtype=pl.Int8), "code": ["z"]})
+        assert dropped(files, narrower, ["id", "code"]) == ["a"]
+
+    def test_a_file_met_before_its_key_types_were_kept_is_judged_by_its_values(self):
+        frame = pl.DataFrame({"id": [10, 11], "code": ["x", "y"]})
+        files = [known_file("a", frame, ["id", "code"])]
+        path, _overlap, size = files[0]
+        assert KNOWN.types(path, size) == {"id": pl.Int64, "code": pl.Utf8}
+        with KNOWN._lock:
+            del KNOWN._entries[(path, size)][2:]
+        assert KNOWN.types(path, size) is None
+
+        assert dropped(files, pl.DataFrame({"id": [10.0], "code": ["z"]}), ["id", "code"]) == ["a"]
 
     # -- many incoming values ---------------------------------------------------
 
@@ -1206,7 +1236,11 @@ class TestWithTheProbeOn:
         assert scans == [["older.parquet"], ["newer.parquet", "older.parquet"]]
         assert counts["overwrite_resolve_fallback"] == 1 and counts["probe_retry_all_files"] == 1
         assert counts["files_read"] == 1                          # the older file only
-        assert pairs.height == 0                                  # read as a frame, a file without a key column is skipped
+        # Read as a frame, the older file's missing ``region`` is NULL too, and
+        # its row matches the incoming NULL as it does for the scan.  It was
+        # passed over here, so the same upsert left the old row in the table
+        # or took it out by which way it happened to be matched.
+        assert pairs.to_dicts() == [{TOMBSTONE_FILE_COL: older[0], ROWID_COL: 10}]
 
     def test_a_scan_that_fails_is_not_run_again_when_nothing_was_dropped(self, tmp_path, probe_on):
         newer, older, incoming = self._evolved(tmp_path)

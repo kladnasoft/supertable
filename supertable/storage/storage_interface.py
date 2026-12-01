@@ -4,6 +4,8 @@ import json
 from typing import Any, Dict, Iterator, List, Optional
 import pyarrow as pa
 
+from supertable.utils.helper import fold_column_name
+
 
 def json_text(data: Any) -> str:
     """*data* as the JSON text every backend's ``write_json`` stores.
@@ -216,10 +218,33 @@ class StorageInterface(abc.ABC):
         raising a binder error.  Returns the projection list to hand the parquet
         reader, or ``None`` to read every column (nothing requested, or none of
         the requested columns exist in this file).
+
+        The list names the columns as the file spells them.  A requested
+        column the file has only in another case (``ID`` for ``id``) is in it
+        under the file's spelling; the caller that asked knows which name it
+        asked for.
         """
         if not columns:
             return None
-        present = [c for c in columns if c in set(available)]
+        there = set(available)
+        present = [c for c in columns if c in there]
+        if len(present) < len(columns):
+            # A requested column the file spells in another case is read
+            # under the file's spelling: to a read ``ID`` in one file and
+            # ``id`` in another are one column (``fold_column_name``), and a
+            # caller that matches rows by it must be handed it.  The first
+            # such column of the file, as for a read, and none that is
+            # requested by its own name.
+            first: Dict[str, str] = {}
+            for name in available:
+                first.setdefault(fold_column_name(name), name)
+            asked = set(columns)
+            for c in columns:
+                if c in there:
+                    continue
+                other = first.get(fold_column_name(c))
+                if other is not None and other not in asked and other not in present:
+                    present.append(other)
         return present or None
 
     # -------------------------

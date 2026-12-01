@@ -38,12 +38,13 @@ Table code constructs relative logical paths:
     snapshots/
     stats/
     tombstone/
+    mirror_live/
   staging/
     <staging_name>/
     <staging_name>_files.json
 ```
 
-`data/` contains Parquet resources; `snapshots/` contains JSON versions of a simple table. Statistics and tombstones are separate Parquet resources when produced by writes. Staging data and its JSON file index live outside the simple-table directories. The `super/` directory is created for local storage; the super-table root metadata itself lives in Redis.
+`data/` contains Parquet resources; `snapshots/` contains JSON versions of a simple table. Statistics and tombstones are separate Parquet resources when produced by writes. `mirror_live/` exists only for a table that is mirrored while it has a deletion vector: the files of live rows its mirrors are copied from ([mirroring](13_mirroring.md)). Staging data and its JSON file index live outside the simple-table directories. The `super/` directory is created for local storage; the super-table root metadata itself lives in Redis.
 
 Object backends prepend `SUPERTABLE_PREFIX`, if set, to the logical path. For example, prefix `warehouse` and path `acme/sales/tables/orders/data/part.parquet` address object key `warehouse/acme/sales/tables/orders/data/part.parquet` in the configured bucket or container. Supply paths without that prefix to ordinary read/write methods: `_with_base()` prepends it and does not detect an already-prefixed key.
 

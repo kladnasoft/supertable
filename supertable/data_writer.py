@@ -29,7 +29,7 @@ from supertable.monitoring.partitions import MONITORING_SINK_TABLES
 from supertable.monitoring_writer import MonitoringWriter  # async monitoring
 from supertable.super_table import SuperTable
 from supertable import redis_keys as RK
-from supertable.simple_table import SimpleTable
+from supertable.simple_table import SimpleTable, _in_the_places_of
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.processing import (
@@ -46,6 +46,7 @@ from supertable.processing import (
     build_stats_file,
     extract_stats_rows,
     probe_ranges_from_df,
+    probe_kinds_from_df,
     prune_overlapping_files_by_stats,
     load_stats,
     cache_stats,
@@ -57,6 +58,11 @@ from supertable.processing import (
     undrained_vector,
     should_compact_small_files,
     select_small_files_to_merge,
+    files_left_alone_by_a_merge,
+    remember_files_left_alone,
+    kinds_for_merging,
+    small_file_groups,
+    groups_to_merge,
     count_small_files,
     _max_tombstone_rows,
     _read_parquet_safe,
@@ -989,6 +995,13 @@ class DataWriter:
             # to write carries identical footer min/max, so comparing the df
             # range to the stored stats is equivalent to comparing footers,
             # without opening any file.
+            # The table's statistics, for the pruning here and for the
+            # matching below (which asks them whether the files agree about
+            # the key's type before it lets DuckDB scan them).
+            stored_stats_df = None
+            # What the pruning met in the statistics for the key and version
+            # columns: the matching asks the same of the same rows.
+            stats_kinds_seen: dict = {}
             if overwrite_columns:
                 stats_file = last_simple_table.get("stats_file")
                 if stats_file:
@@ -1005,6 +1018,11 @@ class DataWriter:
                             stored_stats_df,
                             probe,
                             profiler=profiler,
+                            probe_kinds=probe_kinds_from_df(dataframe, probe),
+                            incoming_types={
+                                c: dataframe.schema[c] for c in overwrite_columns if c in dataframe.columns},
+                            also_walk=[newer_than] if newer_than else None,
+                            kinds_out=stats_kinds_seen,
                         )
                         pruned = before - len(overlapping_files)
                         logger.debug(lp(
@@ -1068,6 +1086,8 @@ class DataWriter:
                     profiler=profiler,
                     dead_rowids=stale_dv_df,
                     without_rowid=rows_without_rowid,
+                    statistics=stored_stats_df,
+                    kinds_seen=stats_kinds_seen or None,
                 )
                 if rows_without_rowid:
                     raise RowsWithoutRowIdError(
@@ -1397,9 +1417,43 @@ class DataWriter:
                      if r.get("file") not in sunset_files]
                     + new_resources
                 )
-                compaction_gate = should_compact_small_files(
-                    post_write_resources, table_config
-                )
+                # Not counted: the small files the last merge selected and
+                # could not merge with any other (they agree with none about
+                # their columns' types).  Counted, they would open the gate on
+                # every write, for a merge that has nothing to merge.
+                _left_alone = files_left_alone_by_a_merge(simple_table.data_dir)
+                _countable = (
+                    [r for r in post_write_resources if r.get("file") not in _left_alone]
+                    if _left_alone else post_write_resources)
+                compaction_gate = should_compact_small_files(_countable, table_config)
+                # Where the statistics say what every small file's columns
+                # are, the files that may be merged with one another are a
+                # group, and each group is asked for itself whether it has
+                # gathered enough (``small_file_groups``): a file no other
+                # may be merged with opens no gate, and files of two kinds
+                # are not merged before either kind has a file's worth.
+                # This is what a process knows that has merged nothing yet
+                # (one that makes a single write knows nothing else).  It is
+                # asked only when the gate would open: the statistics are
+                # then read here instead of a little later, when this
+                # write's own are added to them.
+                _merge_stats = stored_stats_df
+                _told_apart = False
+                if compaction_gate:
+                    try:
+                        if _merge_stats is None and last_simple_table.get("stats_file"):
+                            _merge_stats = load_stats(
+                                last_simple_table.get("stats_file"), allow_cache=True, profiler=profiler)
+                        _groups = small_file_groups(
+                            _countable, table_config, _merge_stats, footers=footer_md_cache)
+                    except Exception as e:  # noqa: BLE001 - only how often a merge is tried
+                        logger.debug(lp(f"the small files were not told apart beforehand: {e}"))
+                        _groups = None
+                    if _groups is not None:
+                        _told_apart = True
+                        compaction_gate = bool(groups_to_merge(_groups, table_config))
+                        if not compaction_gate:
+                            profiler.add("compact_gate_no_group_has_enough", 1)
                 tombstone_threshold_hit = (
                     combined_tombstone_df is not None
                     and combined_tombstone_df.height >= _max_tombstone_rows(table_config)
@@ -1409,6 +1463,10 @@ class DataWriter:
                 # the reads/writes they perform can be attributed precisely (the
                 # incoming-data write already ran above, so any delta below is
                 # purely compaction).  Trackers default to "phase did not run".
+                # What each file the two phases write was written from: it
+                # takes that file's place in the table's list
+                # (``SimpleTable.update``).
+                _placed: dict = {}
                 _cio_files0 = profiler.counts.get("files_written", 0)
                 _cio_bw0 = profiler.counts.get("bytes_written", 0)
                 _cio_fr0 = profiler.counts.get("files_read", 0)
@@ -1459,6 +1517,7 @@ class DataWriter:
                             profiler=profiler,
                             footer_md_out=footer_md_cache,
                             left_out=_not_drained,
+                            placed=_placed,
                         )
                         new_resources.extend(tomb_new)
                         sunset_files |= tomb_sunset
@@ -1530,8 +1589,28 @@ class DataWriter:
                     # write (select_small_files_to_merge).
                     to_merge = select_small_files_to_merge(
                         live_resources, table_config)
+                    if _told_apart:
+                        # Group by group: the groups that have enough, each
+                        # selected from as a table is.  (Asked again: the
+                        # drain above may have written files anew.)
+                        try:
+                            _groups = small_file_groups(
+                                live_resources, table_config, _merge_stats, footers=footer_md_cache)
+                        except Exception as e:  # noqa: BLE001
+                            logger.debug(lp(f"the small files were not told apart beforehand: {e}"))
+                            _groups = None
+                        if _groups is not None:
+                            _chosen = {
+                                r.get("file")
+                                for group in groups_to_merge(_groups, table_config)
+                                for r in select_small_files_to_merge(group, table_config)}
+                            to_merge = [r for r in live_resources if r.get("file") in _chosen]
                     _comp_left = max(0, count_small_files(
                         live_resources, table_config) - len(to_merge))
+                    # What each of them is, where the statistics (and the
+                    # footers of the files this write wrote) say it of all:
+                    # the merge then reads no file it has nothing to merge
+                    # with, and takes files of one kind together.
                     considered, comp_rows, comp_new, comp_sunset = compact_resources(
                         snapshot={"resources": to_merge},
                         data_dir=simple_table.data_dir,
@@ -1540,7 +1619,12 @@ class DataWriter:
                         small_only=True,
                         profiler=profiler,
                         footer_md_out=footer_md_cache,
+                        kinds=kinds_for_merging(
+                            _merge_stats, [r.get("file") for r in to_merge], footers=footer_md_cache),
+                        placed=_placed,
                     )
+                    remember_files_left_alone(simple_table.data_dir, [
+                        r.get("file") for r in to_merge if r.get("file") not in comp_sunset])
                     if comp_new or comp_sunset:
                         _comp_considered = considered
                         _comp_files_written = len(comp_new)
@@ -1680,12 +1764,21 @@ class DataWriter:
                         last_simple_table, start_rowid, incoming_rows
                         if not delete_only else 0)
                 )
+                # keep_columns, for a write that merged: the schema is then
+                # taken from the files it wrote, and the files the merge did
+                # not take are still the table's.  A column only they hold
+                # (a file of another kind is merged with its like, not with
+                # these; a kind that has not gathered enough is not merged
+                # yet) was dropped from the schema, and a query that named it
+                # was refused where it had been answered before the write.
                 new_snapshot_dict, new_snapshot_path = simple_table.update(
                     new_resources, sunset_files, schema_model_df,
                     last_snapshot=last_simple_table,
                     last_snapshot_path=last_simple_table_path,
                     lineage=eff_lineage,
                     profiler=profiler,
+                    keep_columns=bool(compaction_ran),
+                    placed=_placed,
                 )
                 mark("update_simple")
 
@@ -2126,6 +2219,10 @@ class DataWriter:
             # once more for its schema, with the table lock held throughout.
             footer_md_cache: dict = {}
 
+            # What each file written below was written from: it takes that
+            # file's place in the table's list (``SimpleTable.update``).
+            placed: dict = {}
+
             should_run_tombstones = tombstone_rows > 0
             # The pairs the drain could not take out (compact_tombstones'
             # ``left_out``): they stay the table's vector.
@@ -2139,6 +2236,7 @@ class DataWriter:
                     table_config=table_config,
                     footer_md_out=footer_md_cache,
                     left_out=tomb_not_drained,
+                    placed=placed,
                 )
                 logger.info(lp(
                     f"tombstone compaction removed {tomb_compacted_rows} rows "
@@ -2147,19 +2245,28 @@ class DataWriter:
                 # Apply the tombstone-step delta to the snapshot *in memory*
                 # so the small-file step works against the post-tombstone
                 # resource set.
+                # The survivors of a file stand where the file stood.
                 current_resources = last_simple_table.get("resources") or []
-                survivors = [
-                    r for r in current_resources
-                    if r.get("file") not in tomb_sunset
-                ]
-                survivors.extend(tomb_new_resources)
-                last_simple_table["resources"] = survivors
+                last_simple_table["resources"] = _in_the_places_of(
+                    current_resources, set(tomb_sunset), tomb_new_resources, placed)
 
             result["tombstone_rows_removed"] = tomb_compacted_rows
             result["tombstone_files_rewritten"] = len(tomb_sunset)
             mark("tombstone_compact")
 
             # --- Phase B: small-file compaction ------------------------------
+            # What each file is, where the statistics say it of every
+            # candidate: files of one kind are then merged together, and a
+            # file no other may be merged with is not read.
+            try:
+                _merge_kinds = kinds_for_merging(
+                    load_stats(last_simple_table.get("stats_file"), allow_cache=True)
+                    if last_simple_table.get("stats_file") else None,
+                    [r.get("file") for r in (last_simple_table.get("resources") or []) if r.get("file")],
+                    footers=footer_md_cache)
+            except Exception as e:  # noqa: BLE001 - only what is read, and in which order
+                logger.debug(lp(f"the files' columns were not told beforehand: {e}"))
+                _merge_kinds = None
             considered, small_total_rows, small_new_resources, small_sunset = (
                 compact_resources(
                     snapshot=last_simple_table,
@@ -2168,6 +2275,8 @@ class DataWriter:
                     table_config=table_config,
                     small_only=small_only,
                     footer_md_out=footer_md_cache,
+                    kinds=_merge_kinds,
+                    placed=placed,
                 )
             )
             mark("small_file_compact")
@@ -2347,6 +2456,7 @@ class DataWriter:
                     last_snapshot_path=last_simple_table_path,
                     lineage=eff_lineage,
                     keep_columns=True,
+                    placed=placed,
                 )
                 mark("update_simple")
 
@@ -2367,10 +2477,13 @@ class DataWriter:
                         logger.warning(lp(
                             "published without the table lock: the mirrors are left to the next write"))
                     else:
+                        # tidy: a table that is no longer mirrored is rid
+                        # of what was made for its mirrors.
                         MirrorFormats.mirror_if_enabled(
                             super_table=self.super_table,
                             table_name=simple_name,
                             simple_snapshot=new_snapshot_dict,
+                            tidy=True,
                         )
                 except Exception as e:
                     logger.error(lp(f"mirroring failed: {e}"))

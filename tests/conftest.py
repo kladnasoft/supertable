@@ -112,8 +112,16 @@ def _no_key_values_from_another_test():
     """
     from supertable import processing
     processing._FILE_KEY_VALUES.clear()
+    processing._LEFT_ALONE_BY_A_MERGE.clear()      # the same, for files a merge left unmerged
+    processing._KINDS_TOLD_BY_THE_SCAN.clear()     # and for what the scan told of a file's types
+    processing._KINDS_TO_RECORD.clear()
+    processing._MERGE_KINDS_OF_FILE.clear()        # and of what a file's columns are, for a merge
     yield
     processing._FILE_KEY_VALUES.clear()
+    processing._LEFT_ALONE_BY_A_MERGE.clear()
+    processing._KINDS_TOLD_BY_THE_SCAN.clear()
+    processing._KINDS_TO_RECORD.clear()
+    processing._MERGE_KINDS_OF_FILE.clear()        # and of what a file's columns are, for a merge
 
 
 @pytest.fixture(autouse=True)

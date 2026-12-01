@@ -14,6 +14,20 @@ def dict_keys_to_lowercase(dict_to_change: Dict[str, Any]) -> Dict[str, Any]:
     return {key.lower(): value for key, value in dict_to_change.items()}
 
 
+_ASCII_LOWER = {code: code + 32 for code in range(ord("A"), ord("Z") + 1)}
+
+
+def fold_column_name(name: str) -> str:
+    """*name* as the engine compares column names: the letters A to Z without case.
+
+    A read takes the files of a table by name, and DuckDB takes ``ID`` in one
+    file and ``id`` in another for one column; ``É`` and ``é`` stay two.
+    Whatever says which column of a file a name means has to say it the same
+    way, or a row is one thing to a read and another to a write.
+    """
+    return name.translate(_ASCII_LOWER)
+
+
 def collect_schema(model_df) -> Dict[str, str]:
     """
     Collects the schema (column names and dtypes) of a DataFrame.

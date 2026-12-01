@@ -766,10 +766,48 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
         },
     )
 
+    # The copies of files made for the mirrors (mirror_live) that this
+    # version no longer names.  A data file's own copy has one name for good;
+    # a file of its live rows is made anew whenever more of its rows are
+    # deleted, and every one of them was copied here and left: a table whose
+    # rows are replaced grew by a copy of each touched file with every write.
+    # The metadata just written names the current ones, and no version
+    # before it is kept by this mirror.
+    _remove_stale_live_copies(storage, data_dir, {dst for _src, dst, _r in copied_files})
+
     logger.info(
         f"[mirror][iceberg] wrote standard v{metadata_version} "
         f"(files={len(entries)}, manifest={os.path.basename(manifest_path_obj)}, manifest_list={os.path.basename(manifest_list_obj)})"
     )
+
+
+def _remove_stale_live_copies(storage, data_dir: str, named) -> int:
+    """Delete from *data_dir* the copies of ``mirror_live`` files that are
+    not among *named* (the paths the version just written names); how many.
+
+    Only such copies: ``<8 hex>_`` and then a name ``mirror_live`` gives.  The
+    copy of a data file is never touched here.  Whatever goes wrong leaves
+    the files where they are."""
+    from supertable.mirroring.mirror_live import is_live_file
+
+    removed = 0
+    try:
+        kept = {str(path).rstrip("/").split("/")[-1] for path in named}
+        entries = storage.list_files(data_dir, "*") or []
+        for entry in entries:
+            name = str(entry).rstrip("/").split("/")[-1]
+            if name in kept or len(name) < 10 or name[8] != "_":
+                continue
+            if not all(c in "0123456789abcdef" for c in name[:8]) or not is_live_file(name[9:]):
+                continue
+            try:
+                storage.delete(os.path.join(data_dir, name))
+                removed += 1
+            except Exception as e:
+                logger.warning(f"[mirror][iceberg] could not remove {name}: {e}")
+    except Exception as e:
+        logger.warning(f"[mirror][iceberg] stale copies under {data_dir} were not looked for: {e}")
+    return removed
 
 
 # Patch the original entrypoint to *also* attempt writing standard Iceberg.

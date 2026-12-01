@@ -54,7 +54,13 @@ MIB = 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
-# The function as it was at cd932c5 (3.5.8), unchanged
+# The function as it was at cd932c5 (3.5.8): one join a file.
+#
+# Unchanged but for one rule, which was wrong there and is not a matter of how
+# many files are joined at once: a file that does not have a key column was
+# passed over, where every read of the table shows NULL in that column for
+# its rows.  An incoming key that is NULL there matches them
+# (test_a_key_column_a_file_lacks_is_null_to_a_keyed_write.py).
 # ---------------------------------------------------------------------------
 
 def _identify_as_it_was(
@@ -93,8 +99,13 @@ def _identify_as_it_was(
             continue
         if ROWID_COL not in existing_df.columns:
             continue
-        if not all(c in existing_df.columns for c in overwrite_columns):
-            continue
+        lacking = [c for c in overwrite_columns if c not in existing_df.columns]
+        if lacking:
+            if incoming_keys.filter(polars.all_horizontal(
+                    [polars.col(c).is_null() for c in lacking])).height == 0:
+                continue                   # no incoming key is NULL there: no row of the file matches
+            existing_df = existing_df.with_columns([
+                polars.lit(None, dtype=incoming_keys.schema[c]).alias(c) for c in lacking])
 
         with p.span("delete.semi_join"):
             # nulls_equal=True so a NULL in an overwrite key matches an existing
