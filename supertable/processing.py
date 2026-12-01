@@ -2,6 +2,7 @@
 
 import decimal
 import hashlib
+import json
 import logging
 import os
 import io
@@ -2118,6 +2119,7 @@ def _delete_pairs_of_one_file(
         incoming_keys: polars.DataFrame,
         overwrite_columns: List[str],
         p,
+        without_rowid: Optional[List[Tuple[str, int]]] = None,
 ) -> Optional[polars.DataFrame]:
     """The ``(file, __rowid__)`` pairs of one file, by a join of its own.
 
@@ -2133,6 +2135,10 @@ def _delete_pairs_of_one_file(
         )
     if matched.height == 0:
         return None
+    if without_rowid is not None:
+        nameless = int(matched.get_column(ROWID_COL).null_count())
+        if nameless:
+            without_rowid.append((file, nameless))
 
     part = (
         matched.select(polars.col(ROWID_COL).cast(polars.Int64))
@@ -2149,6 +2155,7 @@ def _delete_pairs_of_batch(
         incoming_keys: polars.DataFrame,
         overwrite_columns: List[str],
         p,
+        without_rowid: Optional[List[Tuple[str, int]]] = None,
 ) -> Optional[polars.DataFrame]:
     """The ``(file, __rowid__)`` pairs of several files, by one join.
 
@@ -2182,6 +2189,11 @@ def _delete_pairs_of_batch(
     rowids = matched.get_column(ROWID_COL).cast(polars.Int64)
     with_rowid = rowids.is_not_null() if rowids.null_count() else None
     if with_rowid is not None:
+        if without_rowid is not None:
+            # Matched rows that cannot be named in the vector: said, not passed
+            # over (the caller refuses the write).  Which file is not worked
+            # out for several: the first stands for them.
+            without_rowid.append((files[0], int(rowids.len() - with_rowid.sum())))
         rowids = rowids.filter(with_rowid)
     if rowids.len() == 0:
         return None
@@ -2216,6 +2228,7 @@ def identify_deleted_rowids(
         file_cache: Optional[Dict[str, polars.DataFrame]] = None,
         profiler: Optional[Profiler] = None,
         read_columns: Optional[List[str]] = None,
+        without_rowid: Optional[List[Tuple[str, int]]] = None,
 ) -> List[Tuple[str, int]]:
     """Find the ``(file, __rowid__)`` pairs of existing rows matching a delete predicate.
 
@@ -2232,9 +2245,12 @@ def identify_deleted_rowids(
     given, the rows of a file in the order they have in it.
 
     Files lacking a ``__rowid__`` column (legacy data written before rowids
-    existed) cannot be tombstoned by id and are skipped.  A file that cannot
-    be read, or is not in the storage, raises (``_CandidateReads``): it is
-    not taken for a file without a matching row.
+    existed) cannot be tombstoned by id, and neither can a row whose id is
+    NULL: they give no pair.  When *without_rowid* is given, the rows that
+    match and have no id are counted into it as ``(file, rows)``, so that the
+    caller can refuse a delete that would leave them in the table.  A file
+    that cannot be read, or is not in the storage, raises
+    (``_CandidateReads``): it is not taken for a file without a matching row.
     """
     p = profiler or get_null_profiler()
     parts: List[polars.DataFrame] = []
@@ -2272,7 +2288,9 @@ def identify_deleted_rowids(
         if not frames:
             return
         try:
-            part = _delete_pairs_of_batch(frames, files, incoming_keys, overwrite_columns, p)
+            noted = len(without_rowid) if without_rowid is not None else 0
+            part = _delete_pairs_of_batch(
+                frames, files, incoming_keys, overwrite_columns, p, without_rowid)
         except Exception as e:
             if len(frames) == 1:
                 # One file, the join it always met: what it raises is raised.
@@ -2286,9 +2304,11 @@ def identify_deleted_rowids(
                 f"matching them one by one: {e}"
             )
             p.add("delete_join_one_by_one", 1)
+            if without_rowid is not None:
+                del without_rowid[noted:]       # counted again, file by file
             for frame, file in zip(frames, files):
                 _keep(_delete_pairs_of_one_file(
-                    frame, file, incoming_keys, overwrite_columns, p))
+                    frame, file, incoming_keys, overwrite_columns, p, without_rowid))
             return
         _keep(part)
 
@@ -2320,6 +2340,15 @@ def identify_deleted_rowids(
             if existing_df is None:
                 continue
             if ROWID_COL not in existing_df.columns:
+                # A file from before row ids.  None of its rows can be named,
+                # so those that match are counted for the caller to refuse.
+                if without_rowid is not None and all(
+                        c in existing_df.columns for c in overwrite_columns):
+                    nameless = existing_df.join(
+                        incoming_keys, on=overwrite_columns, how="semi", nulls_equal=True,
+                    ).height
+                    if nameless:
+                        without_rowid.append((file, int(nameless)))
                 continue
             if not all(c in existing_df.columns for c in overwrite_columns):
                 continue
@@ -2329,7 +2358,7 @@ def identify_deleted_rowids(
                 # after the files before it.
                 _match_waiting()
                 _keep(_delete_pairs_of_one_file(
-                    existing_df, file, incoming_keys, overwrite_columns, p))
+                    existing_df, file, incoming_keys, overwrite_columns, p, without_rowid))
                 continue
 
             # Only the key and row-id columns are held while a file waits.
@@ -2369,7 +2398,12 @@ def identify_all_rowids(
 ) -> List[Tuple[str, int]]:
     """Collect every ``(file, __rowid__)`` pair across all data files.
 
-    This is the delete-all tombstone set used by ``delete_only`` writes that
+    Not what a delete of every row does any more: ``DataWriter.write`` takes
+    the files themselves out of the table for it, which needs no row id and
+    leaves no row behind (the rows of files without ``__rowid__`` were left by
+    this).  Kept for callers that want the pairs.
+
+    This was the delete-all tombstone set used by ``delete_only`` writes that
     pass no *overwrite_columns*: the whole table is logically emptied by
     tombstoning every live ``__rowid__``. Files lacking a ``__rowid__`` column
     (legacy data written before rowids existed) cannot be tombstoned by id and
@@ -2656,6 +2690,7 @@ def _derive_stale_and_deletes(
         newer_than_col: Optional[str],
         profiler: Optional[Profiler] = None,
         dead_rowids=None,
+        without_rowid: Optional[List[Tuple[str, int]]] = None,
 ) -> Tuple[polars.DataFrame, List[Tuple[str, int]]]:
     """Derive (filtered incoming df, delete pairs) from the probe's matched rows.
 
@@ -2701,10 +2736,23 @@ def _derive_stale_and_deletes(
             matched_surviving = matched.join(
                 surviving_keys, on=overwrite_columns, how="semi", nulls_equal=True
             )
+        if without_rowid is not None:
+            # Matched rows no pair can name: counted for the caller to refuse.
+            nameless = int(matched_surviving.get_column(ROWID_COL).null_count())
+            if nameless:
+                without_rowid.append(("", nameless))
         pairs = as_delete_pairs(
             matched_surviving.select([TOMBSTONE_FILE_COL, ROWID_COL]).drop_nulls()
         )
         p.add("delete_rows_matched", pairs.height)
+    elif without_rowid is not None and matched.height:
+        # Only files from before row ids were matched.
+        nameless = matched.join(
+            filtered.select(overwrite_columns).unique(),
+            on=overwrite_columns, how="semi", nulls_equal=True,
+        ).height
+        if nameless:
+            without_rowid.append(("", int(nameless)))
     return filtered, pairs
 
 
@@ -2715,6 +2763,7 @@ def resolve_overwrite_writes(
         newer_than_col: Optional[str] = None,
         profiler: Optional[Profiler] = None,
         dead_rowids=None,
+        without_rowid: Optional[List[Tuple[str, int]]] = None,
 ) -> Tuple[polars.DataFrame, List[Tuple[str, int]]]:
     """Single-pass overwrite resolution: stale filtering + delete-vector pairs.
 
@@ -2729,6 +2778,11 @@ def resolve_overwrite_writes(
     *newer_than_col* falsy ⇒ no stale filtering (delete/upsert without conflict
     resolution); the incoming df is returned unchanged and every overlapping row
     matched by an incoming key is tombstoned.
+
+    *without_rowid*, when given, receives ``(file, rows)`` for the matched
+    rows that have no row id and so give no pair (see
+    ``identify_deleted_rowids``): a caller that must not leave them behind
+    refuses the write.
     """
     p = profiler or get_null_profiler()
     overlap_true = [(f, sz) for f, has_overlap, sz in overlapping_files if has_overlap]
@@ -2790,12 +2844,15 @@ def resolve_overwrite_writes(
             )
     if matched is not None:
         try:
+            noted = len(without_rowid) if without_rowid is not None else 0
             return _derive_stale_and_deletes(
                 incoming_df, matched, overwrite_columns, newer_than_col, profiler=p,
-                dead_rowids=dead_rowids,
+                dead_rowids=dead_rowids, without_rowid=without_rowid,
             )
         except Exception as e:
             logging.warning(f"[write-probe] derive failed, using polars path: {e}")
+            if without_rowid is not None:
+                del without_rowid[noted:]       # counted again below
 
     # ---- Fallback: original polars full-read path (semantics oracle) ----
     p.add("overwrite_resolve_fallback", 1)
@@ -2829,6 +2886,7 @@ def resolve_overwrite_writes(
     pairs = identify_deleted_rowids(
         filtered, overlapping_files, overwrite_columns,
         file_cache=file_cache, profiler=p, read_columns=read_columns,
+        without_rowid=without_rowid,
     )
     return filtered, pairs
 
@@ -3092,16 +3150,69 @@ def _to_us_datetime(v) -> Optional[datetime]:
     return None
 
 
-def _route_stats(stat) -> Tuple[Optional[str], object, object]:
+#: The whole numbers the ``*_bigint`` columns of the artifact hold.
+_BIGINT_MIN, _BIGINT_MAX = -(2 ** 63), 2 ** 63 - 1
+
+#: The length from which a text bound may have been cut by the writer.  Polars
+#: keeps 64 bytes of a longer one, less the bytes of a character that would be
+#: cut in two (the upper bound moved up so that it still bounds), and the
+#: footer does not say that it did: a bound of this length or more is a bound,
+#: and is not taken for a value of the column.  (Not told either: the bounds
+#: of an Enum column, which are those of its categories.)
+_TEXT_BOUND_CUT = 61
+
+_EPOCH = datetime(1970, 1, 1)
+
+
+def _timestamp_unit(stat) -> str:
+    """The unit a TIMESTAMP column's values are stored in (``nanoseconds``,
+    ``microseconds``, ``milliseconds``), or ``""`` when the footer does not
+    say."""
+    try:
+        return str(json.loads(stat.logical_type.to_json()).get("timeUnit") or "")
+    except Exception:
+        return ""
+
+
+def _nanosecond_bounds(stat) -> Optional[Tuple[datetime, datetime, bool, bool]]:
+    """The bounds of a nanosecond TIMESTAMP column as microsecond datetimes
+    that still bound it: the lower one rounded down, the upper one rounded up.
+
+    The artifact holds microseconds.  Both bounds used to be cut to the
+    microsecond below, and an upper bound below the column's greatest value
+    is no bound: a file whose last row was at ``00:00:05.000000999`` was
+    recorded as ending at ``00:00:05`` and ruled out for ``t > '...00:00:05'``.
+    Returns ``(min, max, min is exact, max is exact)``, or ``None`` when the
+    footer does not give the stored whole numbers.
+    """
+    try:
+        lo, hi = int(stat.min_raw), int(stat.max_raw)
+    except Exception:
+        return None
+    low, high = lo // 1000, -(-hi // 1000)
+    try:
+        return (_EPOCH + timedelta(microseconds=low), _EPOCH + timedelta(microseconds=high),
+                lo % 1000 == 0, hi % 1000 == 0)
+    except OverflowError:
+        return None
+
+
+def _route_stats_exactly(stat) -> Tuple[Optional[str], object, object, bool, bool]:
     """Route a footer ``Statistics`` to a typed column.
 
-    Returns ``(category, min_val, max_val)`` where ``category`` is one of
-    ``bigint`` / ``double`` / ``timestamp`` / ``string`` (with normalised
-    values), or ``(None, None, None)`` when the type is unsupported for pruning
-    (decimal — lossy as double, binary, time, etc.).  Conservative: an
+    Returns ``(category, min_val, max_val, min is exact, max is exact)`` where
+    ``category`` is one of ``bigint`` / ``double`` / ``timestamp`` / ``string``
+    (with normalised values), or ``(None, None, None, False, False)`` when the
+    type is unsupported for pruning (decimal — lossy as double, binary, time,
+    etc.) or the bounds are ones the artifact cannot hold.  Conservative: an
     unsupported type yields no usable range, so the column is never used to
     exclude a file.
+
+    A bound is exact when it is a value the column holds.  One that is not is
+    still a bound: it is at or below every value (the lower one) or at or
+    above (the upper one).
     """
+    nothing = (None, None, None, False, False)
     # Decimal is intentionally unsupported: routing through double is lossy and
     # could cause false negatives.
     #
@@ -3113,33 +3224,66 @@ def _route_stats(stat) -> Tuple[Optional[str], object, object]:
     # Reading the values only to discover we had no use for them aborted the
     # entire write: a table with one Decimal column could not be ingested at
     # all, even though the decimal data itself round-trips intact.
-    if _logical_type_name(stat).upper() == "DECIMAL":
-        return None, None, None
+    logical = _logical_type_name(stat).upper()
+    if logical == "DECIMAL":
+        return nothing
 
-    mn, mx = stat.min, stat.max
+    # Nanoseconds do not fit the artifact's microseconds: rounded outwards,
+    # from the whole numbers the footer stores.
+    if logical == "TIMESTAMP" and _timestamp_unit(stat) == "nanoseconds":
+        rounded = _nanosecond_bounds(stat)
+        if rounded is None:
+            return nothing
+        return ("timestamp",) + rounded
+
+    try:
+        mn, mx = stat.min, stat.max
+    except Exception:
+        # A bound no Python value holds: a timestamp past the year 9999 (the
+        # last day of that year, in a zone west of UTC, is one in UTC), a
+        # date before the year 1.  No range, as for any bound that cannot be
+        # used; raised from here, it failed the write that carried the value.
+        return nothing
     # Second, value-based check: an encoding may decode to Decimal without
     # declaring a DECIMAL logical type (PyArrow's FIXED_LEN_BYTE_ARRAY form
     # decodes fine, so this branch is reachable and is not dead).
     if isinstance(mn, decimal.Decimal) or isinstance(mx, decimal.Decimal):
-        return None, None, None
+        return nothing
     # date / timestamp → micros (datetime is a date subclass; both routed here)
     if isinstance(mn, date):
         a = _to_us_datetime(mn)
         b = _to_us_datetime(mx)
         if a is None or b is None:
-            return None, None, None
-        return "timestamp", a, b
+            return nothing
+        return "timestamp", a, b, True, True
     # bool(0/1) and all integer widths → bigint (bool is an int subclass)
     if isinstance(mn, bool):
-        return "bigint", int(mn), int(mx)
+        return "bigint", int(mn), int(mx), True, True
     if isinstance(mn, int):
-        return "bigint", int(mn), int(mx)
+        mn, mx = int(mn), int(mx)
+        # An unsigned 64-bit column can hold more than the artifact's signed
+        # column does.  Such a row group has no usable range; putting the
+        # number into the frame raised, and the write with it.
+        if not (_BIGINT_MIN <= mn <= _BIGINT_MAX and _BIGINT_MIN <= mx <= _BIGINT_MAX):
+            return nothing
+        return "bigint", mn, mx, True, True
     if isinstance(mn, float):
-        return "double", float(mn), float(mx)
+        mn, mx = float(mn), float(mx)
+        if mn != mn or mx != mx:
+            return nothing               # not a number: bounds nothing
+        return "double", mn, mx, True, True
     if isinstance(mn, str):
-        return "string", str(mn), str(mx)
+        mn, mx = str(mn), str(mx)
+        return ("string", mn, mx,
+                len(mn.encode("utf-8", "replace")) < _TEXT_BOUND_CUT,
+                len(mx.encode("utf-8", "replace")) < _TEXT_BOUND_CUT)
     # bytes / binary / anything else → unsupported
-    return None, None, None
+    return nothing
+
+
+def _route_stats(stat) -> Tuple[Optional[str], object, object]:
+    """``_route_stats_exactly`` without the two exactness answers."""
+    return _route_stats_exactly(stat)[:3]
 
 
 def _read_footer_metadata(path: str, profiler: Optional[Profiler] = None):
@@ -3183,10 +3327,13 @@ def _stats_rows_for_metadata(file_path: str, md) -> List[dict]:
             row["column_name"] = name
             row["physical_type"] = str(col.physical_type or "")
             row["logical_type"] = _logical_type_name(stat) if stat is not None else ""
+            # Not known when the footer has no statistics for the column: a
+            # count of 0 would say that there are no NULLs.
             row["null_count"] = (
                 int(stat.null_count)
                 if stat is not None and stat.null_count is not None
-                else 0
+                and getattr(stat, "has_null_count", True)
+                else None
             )
             row["row_group_rows"] = rg_rows
             # On-disk (compressed) bytes of this column-chunk — the bytes a
@@ -3196,26 +3343,27 @@ def _stats_rows_for_metadata(file_path: str, md) -> List[dict]:
                 row["compressed_bytes"] = int(tcs) if tcs is not None else None
             except Exception:
                 row["compressed_bytes"] = None
-            # We never truncate footer stats, so min/max are always exact.
-            row["min_is_exact"] = True
-            row["max_is_exact"] = True
+            # Whether each bound is a value of the column, or only bounds it
+            # (a text cut short by the writer, a nanosecond rounded outwards).
+            # Not known, and left empty, where there are no bounds.
+            row["min_is_exact"] = None
+            row["max_is_exact"] = None
             row["stats_available"] = False
 
             if stat is not None and stat.has_min_max:
-                category, mn, mx = _route_stats(stat)
+                category, mn, mx, min_exact, max_exact = _route_stats_exactly(stat)
                 if category == "bigint":
                     row["min_bigint"], row["max_bigint"] = mn, mx
-                    row["stats_available"] = True
                 elif category == "double":
                     row["min_double"], row["max_double"] = mn, mx
-                    row["stats_available"] = True
                 elif category == "timestamp":
                     row["min_timestamp"], row["max_timestamp"] = mn, mx
-                    row["stats_available"] = True
                 elif category == "string":
                     row["min_string"], row["max_string"] = mn, mx
-                    row["stats_available"] = True
                 # else: unsupported type → stats_available stays False
+                if category is not None:
+                    row["stats_available"] = True
+                    row["min_is_exact"], row["max_is_exact"] = bool(min_exact), bool(max_exact)
             rows.append(row)
     return rows
 
@@ -3279,6 +3427,45 @@ def extract_stats_rows(
     return polars.DataFrame(all_rows, schema=STATS_SCHEMA)
 
 
+#: How much of a table is read again in one write to describe files the
+#: statistics no longer describe (``build_stats_file``): a footer is read with
+#: its whole file, so the work is bounded by files and by bytes, and a table
+#: larger than that is described over several writes.
+_STATS_REBUILD_MAX_FILES = 256
+_STATS_REBUILD_MAX_BYTES = 512 << 20
+
+
+def _rows_for_files_not_described(
+        described: Optional[polars.DataFrame],
+        surviving: List[Tuple[str, int]],
+        profiler: Optional[Profiler] = None,
+) -> Tuple[Optional[polars.DataFrame], int]:
+    """Statistics rows, read from the footers, for the files of *surviving*
+    that *described* has no row for.
+
+    *surviving* is ``[(path, size in bytes)]``.  Returns ``(rows or None,
+    files left for another time)``: at most ``_STATS_REBUILD_MAX_FILES`` files
+    and ``_STATS_REBUILD_MAX_BYTES`` are read in one call (one file always
+    is).  A file whose footer cannot be read gets no rows, as in
+    ``extract_stats_rows``.
+    """
+    known: Set[str] = set()
+    if described is not None and described.height and STATS_FILE_PATH_COL in described.columns:
+        known = set(described.get_column(STATS_FILE_PATH_COL).unique().to_list())
+    missing = [(path, int(size or 0)) for path, size in surviving if path and path not in known]
+    if not missing:
+        return None, 0
+    take: List[str] = []
+    taken = 0
+    for path, size in missing:
+        if take and (len(take) >= _STATS_REBUILD_MAX_FILES or taken + size > _STATS_REBUILD_MAX_BYTES):
+            break
+        take.append(path)
+        taken += size
+    rows = extract_stats_rows(take, profiler=profiler)
+    return (rows if rows.height else None), len(missing) - len(take)
+
+
 def build_stats_file(
         stats_dir: str,
         prev_stats_path: Optional[str],
@@ -3286,6 +3473,8 @@ def build_stats_file(
         removed_files: Optional[Set[str]],
         compression_level: int,
         profiler: Optional[Profiler] = None,
+        surviving: Optional[Callable[[], List[Tuple[str, int]]]] = None,
+        verify: bool = False,
 ) -> Tuple[Optional[str], Optional[polars.DataFrame]]:
     """Carry forward the previous stats parquet and apply this write's delta.
 
@@ -3293,6 +3482,17 @@ def build_stats_file(
     in *removed_files*) + *new_rows*.  Mirrors :func:`build_tombstone_file`: each
     change writes a NEW immutable, versioned file — an existing artifact is never
     mutated.
+
+    *surviving* returns the data files that stay in the table, as ``[(path,
+    size in bytes)]``.  It is asked for when the artifact the snapshot names
+    cannot be read (it is gone, or damaged): what it held is then read again
+    from the footers of those files, as far as one write may
+    (``_rows_for_files_not_described``).  Without it the new artifact held
+    this write's files and nothing else, every file from before was left
+    without statistics for good, and nothing said so.  With *verify* the same
+    is done for an artifact that was read: the files it has no row for are
+    looked for and described.  That costs a pass over the artifact, so it is
+    what a compaction asks for and a write does not.
 
     Returns ``(stats_path, combined_df)``:
       - no new rows AND nothing removed → ``(prev_stats_path, None)`` — pure
@@ -3330,6 +3530,22 @@ def build_stats_file(
             combined = kept_prev
     else:
         combined = new_df
+
+    if surviving is not None and (verify or (prev_stats_path and prev_df is None)):
+        again, left = _rows_for_files_not_described(combined, surviving(), profiler=p)
+        if again is not None:
+            combined = polars.concat([combined, again], how="vertical_relaxed")
+            p.add("stats_files_described_again", int(again.get_column(STATS_FILE_PATH_COL).n_unique()))
+        if prev_stats_path and prev_df is None:
+            logging.warning(
+                f"[stats] the statistics file {prev_stats_path} could not be read; "
+                f"the files it described are read again from their footers"
+            )
+        if left:
+            logging.warning(
+                f"[stats] {left} data file(s) are still without statistics under {stats_dir}; "
+                f"a compaction describes them, and until then reads of the table rule no file out"
+            )
 
     new_path = _partitioned_new_path(stats_dir, "stats")
     _write_df_parquet(combined, new_path, compression_level, profiler=p, label="stats")
@@ -4086,8 +4302,16 @@ def _offset_span_for_day(name: str, year: int, month: int, day: int):
 
     at = datetime(year, month, day)
     probes = []
-    for candidate in (at, at - timedelta(days=1), at + timedelta(days=1),
-                      at.replace(month=1, day=15), at.replace(month=7, day=15)):
+    for moved in (timedelta(0), timedelta(days=-1), timedelta(days=1)):
+        try:
+            # the first and the last day there is have no day before or after
+            candidate = at + moved
+            offset = zone.utcoffset(candidate)
+        except Exception:
+            continue
+        if offset is not None:
+            probes.append(offset)
+    for candidate in (at.replace(month=1, day=15), at.replace(month=7, day=15)):
         try:
             offset = zone.utcoffset(candidate)
         except Exception:
@@ -4148,17 +4372,23 @@ def _widen_naive_timestamp_bounds(plo, phi):
       * the column is zone-aware -> the instant is ``L - offset``, for any
         offset the zone uses near that date.
 
-    So the union is ``[L - max(o_max, 0), L + max(-o_min, 0)]``:
+    So the union of those two is ``[L - max(o_max, 0), L + max(-o_min, 0)]``,
+    one-sided for any given zone: an eastern zone can only move the instant
+    earlier, a western one only later.
 
-      Europe/Budapest,  o in {+1h, +2h}  ->  [L - 2h,  L     ]
-      America/New_York, o in {-5h, -4h}  ->  [L,       L + 5h]
+    A zone with daylight saving has a third reading (see the code below): a
+    naive column against an instant, where a value up to the size of the
+    change ``s = o_max - o_min`` away can meet the bound on either side.  With
+    it the bound is ``[L - max(o_max, s, 0), L + max(-o_min, s, 0)]``:
+
+      Europe/Budapest,  o in {+1h, +2h}  ->  [L - 2h,  L + 1h]
+      America/New_York, o in {-5h, -4h}  ->  [L - 1h,  L + 5h]
+      Asia/Tokyo,       o = +9h          ->  [L - 9h,  L     ]
       UTC,              o = 0            ->  [L,       L     ]
 
-    Each is a superset of both readings, which is the only property that
+    Each is a superset of every reading, which is the only property that
     matters — pruning may keep a file it did not need to, never drop one it
-    did. Note the padding is one-sided for any given zone: an eastern zone can
-    only move the instant earlier, a western one only later. Having to pad
-    both directions at once is most of why the planet-wide bound is so wide.
+    did.
     """
     lo_pad, hi_pad = _MAX_UTC_OFFSET_EAST, _MAX_UTC_OFFSET_WEST
 
@@ -4167,13 +4397,30 @@ def _widen_naive_timestamp_bounds(plo, phi):
         span = _session_offset_span(anchor)
         if span is not None:
             o_min, o_max = span
-            lo_pad = max(o_max, timedelta(0))
-            hi_pad = max(-o_min, timedelta(0))
+            # A third reading, in a zone that changes its offset: a naive
+            # column compared with an instant (a TIMESTAMPTZ literal, which is
+            # a naive bound here like any other).  The engine turns the
+            # column's wall-clock times into instants, each with the offset of
+            # its own side of the change, and a time in the hour that is
+            # skipped moves forward: a naive 02:15 on that night is 03:15 to
+            # it.  A value can then meet the bound from up to the size of the
+            # change away, on either side, so neither pad is less than that.
+            shift = o_max - o_min
+            lo_pad = max(o_max, shift, timedelta(0))
+            hi_pad = max(-o_min, shift, timedelta(0))
 
+    # A bound at the first or the last moment there is cannot be moved past
+    # it: left open on that side, which rules nothing out.
     if isinstance(plo, datetime) and plo.tzinfo is None:
-        plo = plo - lo_pad
+        try:
+            plo = plo - lo_pad
+        except OverflowError:
+            plo = None
     if isinstance(phi, datetime) and phi.tzinfo is None:
-        phi = phi + hi_pad
+        try:
+            phi = phi + hi_pad
+        except OverflowError:
+            phi = None
     return plo, phi
 
 
@@ -4423,6 +4670,109 @@ def _string_lane_overlaps(pred: PredInterval, s_min: str, s_max: str) -> bool:
     return True
 
 
+# A numeric bound of a predicate is compared with a file's bounds the way the
+# engine compares the column with the literal, and that depends on what the
+# literal is (``sql_parser._numeric_literal``): a whole number (``int``), a
+# DECIMAL (``decimal.Decimal``) or a DOUBLE (``float``).
+#
+# They were all compared as Python compares numbers, which is exactly.  The
+# engine does not: against a DOUBLE literal it turns a BIGINT column into
+# DOUBLE, and 9007199254740993 then equals 9007199254740992e0; against a
+# whole number or a DECIMAL it turns a FLOAT column's literal into a FLOAT,
+# and the FLOAT that 0.1 becomes is 0.100000001490116.  A file whose rows the
+# engine would have returned was ruled out in both cases.
+
+#: By how much a bound is moved outwards before it is compared with a FLOAT or
+#: DOUBLE column, when the literal is not a DOUBLE and so is first turned into
+#: the column's type.  A FLOAT holds a value to one part in 2^24; turning a
+#: literal into one can be off by a unit and a half of its last place.  Two
+#: units, relative, and four times the smallest FLOAT for values around zero.
+#: A DOUBLE column loses nothing it needs by the same margin.
+_FLOAT_SLACK = 2.0 ** -22
+_FLOAT_TINY = 2.0 ** -147
+
+
+def _whole_number_pred_is_empty(pred: PredInterval) -> bool:
+    """Whether no whole number at all can be between the two bounds of *pred*.
+
+    Told only for two bounds that are compared alike (both as DOUBLE, or both
+    exactly); ``False`` for any other pair, which keeps the file.
+    """
+    lo, hi = pred.lo, pred.hi
+    if lo is None or hi is None or isinstance(lo, float) != isinstance(hi, float):
+        return False
+    return lo > hi or (lo == hi and not (pred.lo_incl and pred.hi_incl))
+
+
+def _numeric_overlaps_whole_numbers(pred: PredInterval, s_min, s_max) -> bool:
+    """Whether a value between the whole numbers *s_min* and *s_max* can meet
+    *pred*, for a column of whole numbers (or of booleans).
+
+    A whole-number or DECIMAL bound is compared exactly, as the engine
+    compares it.  A DOUBLE bound is compared with the DOUBLE the stored value
+    becomes: turning a whole number into a DOUBLE keeps the order, so if the
+    largest value of the file does not reach a lower bound as a DOUBLE, none
+    does, and likewise for the smallest and an upper bound.
+    """
+    try:
+        if _whole_number_pred_is_empty(pred):
+            return False
+        lo, hi = pred.lo, pred.hi
+        if lo is not None:
+            top = float(s_max) if isinstance(lo, float) else s_max
+            if top < lo or (top == lo and not pred.lo_incl):
+                return False
+        if hi is not None:
+            bottom = float(s_min) if isinstance(hi, float) else s_min
+            if bottom > hi or (bottom == hi and not pred.hi_incl):
+                return False
+        return True
+    except (TypeError, ValueError, ArithmeticError):
+        return True      # bounds that cannot be compared rule nothing out
+
+
+def _float_bound(value, inclusive: bool, lower: bool):
+    """A bound of a predicate as it is compared with a FLOAT or DOUBLE column:
+    ``(value as DOUBLE, inclusive)``.
+
+    A DOUBLE literal is compared as it is.  Any other is turned into the
+    column's type by the engine first, which is not reproduced here: neither
+    which type that is (the statistics hold FLOAT and DOUBLE alike) nor how a
+    DECIMAL is converted (9007199254740993.5 becomes 9007199254740992 as a
+    DOUBLE, one step from the nearest).  It is moved outwards by
+    ``_FLOAT_SLACK`` instead and taken as inclusive.
+    """
+    if isinstance(value, float):
+        return value, inclusive
+    as_double = float(value)
+    slack = abs(as_double) * _FLOAT_SLACK + _FLOAT_TINY
+    return (as_double - slack if lower else as_double + slack), True
+
+
+def _numeric_overlaps_floats(pred: PredInterval, s_min, s_max) -> bool:
+    """Whether a value between *s_min* and *s_max* can meet *pred*, for a
+    FLOAT or DOUBLE column (the statistics hold both as DOUBLE, exactly)."""
+    try:
+        if s_min != s_min or s_max != s_max:
+            return True              # a bound that is not a number bounds nothing
+        lo = hi = None
+        if pred.lo is not None:
+            lo, lo_incl = _float_bound(pred.lo, pred.lo_incl, lower=True)
+            if s_max < lo or (s_max == lo and not lo_incl):
+                return False
+        if pred.hi is not None:
+            hi, hi_incl = _float_bound(pred.hi, pred.hi_incl, lower=False)
+            if s_min > hi or (s_min == hi and not hi_incl):
+                return False
+        if lo is not None and hi is not None:
+            # a predicate no value can meet, judged by the bounds as compared
+            if lo > hi or (lo == hi and not (lo_incl and hi_incl)):
+                return False
+        return True
+    except (TypeError, ValueError, ArithmeticError):
+        return True      # bounds that cannot be compared rule nothing out
+
+
 def _pred_overlaps_stored(pred: PredInterval, stored: Tuple[str, object, object]) -> bool:
     """True if a value in the stored row-group range ``[s_min, s_max]`` could
     satisfy the predicate interval *pred*.
@@ -4433,24 +4783,11 @@ def _pred_overlaps_stored(pred: PredInterval, stored: Tuple[str, object, object]
     """
     p_lane = pred.lane
     s_lane, s_min, s_max = stored
-    if p_lane == "numeric" and s_lane in ("bigint", "double"):
-        # Compared AS THEY ARE, never through float().  A float64 has 53 bits of
-        # mantissa, so past 2^53 it cannot separate adjacent integers: at the
-        # epoch-nanosecond scale (~1.77e18) one double covers 256 consecutive
-        # int64 values.  Rounding a file's max and an exclusive bound one nano
-        # below it onto the same double collapsed the range to a single point,
-        # and `low == high` with `low_incl=False` then PROVED the file could not
-        # match — dropping exactly the rows just past the bound.  That is the
-        # keyset-pagination shape (`WHERE ts_ns > :last_seen`), so it is
-        # reachable from the OData continuation path.
-        #
-        # Python compares int and float exactly across the whole int64 range
-        # (it does not coerce the int), so a mixed bigint-column/float-literal
-        # predicate stays correct without any widening of our own.  The twin of
-        # this bug, and the same resolution, is in engine/arrow_result.py.
-        smin, smax = s_min, s_max
-        plo, phi = pred.lo, pred.hi
-    elif p_lane == "timestamp" and s_lane == "timestamp":
+    if p_lane == "numeric" and s_lane == "bigint":
+        return _numeric_overlaps_whole_numbers(pred, s_min, s_max)
+    if p_lane == "numeric" and s_lane == "double":
+        return _numeric_overlaps_floats(pred, s_min, s_max)
+    if p_lane == "timestamp" and s_lane == "timestamp":
         smin, smax = s_min, s_max
         plo, phi = _widen_naive_timestamp_bounds(pred.lo, pred.hi)
     elif p_lane == "string" and s_lane == "string":
@@ -4540,8 +4877,35 @@ def _bounds_index(
         fp = row["file_path"]
         rg = row["row_group_id"]
         col = row["column_name"]
-        index.setdefault(fp, {}).setdefault(rg, {})[col] = _stored_lane(row)
+        index.setdefault(fp, {}).setdefault(rg, {})[col] = _upper_bound_made_safe(
+            _stored_lane(row), row.get("logical_type"))
     return index
+
+
+#: By how much the greatest value recorded for a timestamp column is taken to
+#: be too low (``_upper_bound_made_safe``).
+_TIMESTAMP_BOUND_SLACK = timedelta(microseconds=1)
+
+
+def _upper_bound_made_safe(stored, logical_type):
+    """*stored*, with the upper bound of a timestamp column moved up by a
+    microsecond.
+
+    The artifact holds microseconds, and the greatest value of a nanosecond
+    column was recorded cut to the microsecond below: up to 999 ns under a
+    value of the column.  Rows are written with the bound rounded up now, but
+    the rows of every file written before stay as they are for as long as the
+    file does, and nothing in a row says which way it was written.  So every
+    timestamp upper bound is read as a microsecond more than recorded.  A
+    DATE column has whole days and is left alone.
+    """
+    if not stored or stored[0] != "timestamp" or str(logical_type or "").upper() == "DATE":
+        return stored
+    lane, low, high = stored
+    try:
+        return lane, low, high + _TIMESTAMP_BOUND_SLACK
+    except Exception:
+        return stored            # the last moment there is: nothing above it
 
 
 def prune_files_by_predicates(
@@ -4566,12 +4930,42 @@ def prune_files_by_predicates(
     Files absent from the stats are always retained.  ``file_keys`` are matched
     against the stats ``file_path`` column, so callers must pass the raw storage
     keys (not resolved/presigned URLs).
+
+    The files returned show a reader the columns that all of *file_keys* show
+    it: the same names in the same order, of the same kinds
+    (``_with_the_columns_of_all``).  For a table whose files differ in their
+    columns this adds files back, and when one of the files is absent from the
+    stats while another would be dropped, all are returned: what a reader of
+    all of them finds is then not known.
     """
     p = profiler or get_null_profiler()
     if not occurrences or any(not occ for occ in occurrences):
         return file_keys
     if stored_stats_df is None or stored_stats_df.height == 0:
         return file_keys
+
+    # What each file's columns are.  A file the statistics do not describe
+    # could hold any column of any type, and what a reader of all the files
+    # makes of them is then not known: nothing is ruled out.
+    try:
+        of_file, kinds = stats_derived(
+            stored_stats_df, ("column kinds",), lambda: _column_kinds(stored_stats_df))
+        listed = {of_file[fk] for fk in file_keys}
+    except Exception:
+        return file_keys
+    # A column that is not of one kind in every file is compared by the
+    # engine in a type that none of the files may have (a BIGINT and a FLOAT
+    # file together are read as FLOAT, a DATE and a TIMESTAMP file as
+    # TIMESTAMP), and a file's own bounds do not say what its values are in
+    # that type.  No file is ruled out by such a column.
+    several = _columns_of_several_kinds(listed, kinds)
+    if several:
+        occurrences = [
+            {c: pred for c, pred in occ.items() if c.lower() not in several}
+            for occ in occurrences
+        ]
+        if any(not occ for occ in occurrences):
+            return file_keys
 
     constrained_cols = sorted({c for occ in occurrences for c in occ})
     # The bounds of these columns, per file and row group.  They depend on the
@@ -4606,11 +5000,250 @@ def prune_files_by_predicates(
     # their own; the only thing they are needed for is binding column names.
     if not kept:
         covering = _schema_covering_subset(file_keys, stored_stats_df)
+        covering = _with_the_columns_of_all(file_keys, covering, stored_stats_df)
         p.add("read_pruned_files", len(file_keys) - len(covering))
         p.add("read_prune_emptied", 1)
         return covering
-    p.add("read_pruned_files", pruned)
+    # The files left must look to a reader as all of them do: see
+    # ``_with_the_columns_of_all``.
+    if len(kept) < len(file_keys):
+        kept = _with_the_columns_of_all(file_keys, kept, stored_stats_df)
+    p.add("read_pruned_files", len(file_keys) - len(kept))
     return kept
+
+
+#: From how many rows on the statistics are grouped by the query engine to
+#: find each file's columns (``_column_kinds``).  Below it the rows are walked
+#: here, which is faster for a small frame: one expression costs the engine a
+#: millisecond or two whatever the frame.
+_COLUMN_KINDS_IN_ENGINE_FROM = 15000
+
+
+def _column_kinds(
+        stored_stats_df: polars.DataFrame,
+) -> Tuple[Dict[str, int], List[Tuple[Tuple[str, str, str], ...]]]:
+    """Which columns each file has and of which kind, in footer order.
+
+    ``_column_sequences`` with the kind of each column beside its name: the
+    physical and the logical type the statistics record for it.  Returns
+    ``(file_path -> n, kinds)`` where ``kinds[n]`` is the file's
+    ``(name, physical type, logical type)`` for every column; files that agree
+    in all of it share one *n*.
+
+    Made once for a statistics frame and asked by every read with a
+    condition, so a large frame is not walked row by row: each file's columns
+    are joined into one text by the engine, and only the files that differ
+    from all before them are looked at here (``_column_kinds_of_many_rows``).
+    """
+    if stored_stats_df.height >= _COLUMN_KINDS_IN_ENGINE_FROM:
+        try:
+            return _column_kinds_of_many_rows(stored_stats_df)
+        except Exception:                                  # pragma: no cover
+            pass                    # walked instead: slower, and the same answer
+    return _column_kinds_row_by_row(stored_stats_df)
+
+
+def _kind_columns(stored_stats_df: polars.DataFrame) -> Tuple[list, list]:
+    """The two columns of the statistics that say a column's kind, or empty
+    texts for a frame that does not record them (it then tells the files
+    apart by name alone)."""
+    def kind(column: str) -> list:
+        if column in stored_stats_df.columns:
+            return stored_stats_df.get_column(column).to_list()
+        return [None] * stored_stats_df.height
+    return kind("physical_type"), kind("logical_type")
+
+
+def _column_kinds_row_by_row(
+        stored_stats_df: polars.DataFrame,
+) -> Tuple[Dict[str, int], List[Tuple[Tuple[str, str, str], ...]]]:
+    """``_column_kinds``, every row looked at here."""
+    physicals, logicals = _kind_columns(stored_stats_df)
+    by_file: Dict[str, List[Tuple[str, str, str]]] = {}
+    for group, fp, name, physical, logical in zip(
+            stored_stats_df.get_column("row_group_id").to_list(),
+            stored_stats_df.get_column("file_path").to_list(),
+            stored_stats_df.get_column("column_name").to_list(),
+            physicals, logicals):
+        if group == 0 and fp is not None and name is not None:
+            by_file.setdefault(fp, []).append((name, physical or "", logical or ""))
+    known: Dict[Tuple[Tuple[str, str, str], ...], int] = {}
+    kinds: List[Tuple[Tuple[str, str, str], ...]] = []
+    of_file: Dict[str, int] = {}
+    for fp, columns in by_file.items():
+        sequence = tuple(columns)
+        n = known.get(sequence)
+        if n is None:
+            n = known[sequence] = len(kinds)
+            kinds.append(sequence)
+        of_file[fp] = n
+    return of_file, kinds
+
+
+def _column_kinds_of_many_rows(
+        stored_stats_df: polars.DataFrame,
+) -> Tuple[Dict[str, int], List[Tuple[Tuple[str, str, str], ...]]]:
+    """``_column_kinds`` for a large frame: the same answer, in the same order.
+
+    The engine joins the columns of each file into one text (name, physical
+    and logical type, in the order of the rows).  Files with the same text
+    have the same columns, so the rows of one file a text are all that is
+    walked here: for a table whose files agree, the rows of one file.
+    """
+    def text(column: str):
+        if column in stored_stats_df.columns:
+            return polars.col(column).cast(polars.Utf8).fill_null("")
+        return polars.lit("")
+
+    # Only the columns that are asked about are filtered: the frame has some
+    # twenty more, and a filter copies what it is given.
+    first_groups = stored_stats_df.select(
+        "row_group_id", "file_path", "column_name",
+        text("physical_type").alias("physical_type"), text("logical_type").alias("logical_type"),
+    ).filter(
+        (polars.col("row_group_id") == 0)
+        & polars.col("file_path").is_not_null() & polars.col("column_name").is_not_null())
+    joined = first_groups.group_by("file_path", maintain_order=True).agg(
+        polars.concat_str(
+            [polars.col("column_name").cast(polars.Utf8), polars.col("physical_type"),
+             polars.col("logical_type")],
+            separator="\x1f",
+        ).str.join("\x1e").alias("__columns__"))
+    paths = joined.get_column("file_path").to_list()
+    texts = joined.get_column("__columns__").to_list()
+
+    number_of_text: Dict[str, int] = {}
+    one_file_a_text: List[str] = []
+    of_file: Dict[str, int] = {}
+    for fp, columns in zip(paths, texts):
+        n = number_of_text.get(columns)
+        if n is None:
+            n = number_of_text[columns] = len(one_file_a_text)
+            one_file_a_text.append(fp)
+        of_file[fp] = n
+
+    # The columns themselves, read from the rows of one file a text: not
+    # taken apart from the text, which a column name could hold a piece of.
+    sample = first_groups.filter(polars.col("file_path").is_in(one_file_a_text))
+    physicals, logicals = _kind_columns(sample)
+    of_sample: Dict[str, List[Tuple[str, str, str]]] = {}
+    for fp, name, physical, logical in zip(
+            sample.get_column("file_path").to_list(),
+            sample.get_column("column_name").to_list(), physicals, logicals):
+        of_sample.setdefault(fp, []).append((name, physical or "", logical or ""))
+    kinds = [tuple(of_sample.get(fp, ())) for fp in one_file_a_text]
+
+    # Two texts can stand for the same columns only if a name holds a
+    # separator; then the numbers are made one again, as the walk gives them.
+    if len(set(kinds)) != len(kinds):
+        known: Dict[Tuple[Tuple[str, str, str], ...], int] = {}
+        merged: List[Tuple[Tuple[str, str, str], ...]] = []
+        renumbered: Dict[int, int] = {}
+        for n, sequence in enumerate(kinds):
+            if sequence not in known:
+                known[sequence] = len(merged)
+                merged.append(sequence)
+            renumbered[n] = known[sequence]
+        of_file = {fp: renumbered[n] for fp, n in of_file.items()}
+        kinds = merged
+    return of_file, kinds
+
+
+def _columns_of_several_kinds(
+        listed: Set[int],
+        kinds: List[Tuple[Tuple[str, str, str], ...]],
+) -> Set[str]:
+    """The columns (in lower case) that the files numbered *listed* do not
+    agree about: recorded with another physical or logical type in one file
+    than in another, or twice in one file (the statistics give a struct's
+    field ``s.a`` and a column named ``"s.a"`` the same name)."""
+    seen: Dict[str, Tuple[str, str]] = {}
+    several: Set[str] = set()
+    for n in listed:
+        here: Set[str] = set()
+        for name, physical, logical in kinds[n]:
+            low = name.lower()
+            if low in here:
+                several.add(low)
+            here.add(low)
+            if seen.setdefault(low, (physical, logical)) != (physical, logical):
+                several.add(low)
+    return several
+
+
+def _with_the_columns_of_all(
+        file_keys: List[str],
+        kept: List[str],
+        stored_stats_df: Optional[polars.DataFrame],
+) -> List[str]:
+    """*kept*, with as many of the other files of *file_keys* added back as it
+    takes for a reader of them to find the columns a reader of all would.
+
+    A table's files need not have the same columns: a column is added by one
+    write and missing from the files before it.  The scan reads them by name
+    (``union_by_name``), so the columns a query sees are those of the files it
+    is handed: every name where it first appears, each with a type that all
+    files holding it can be read as.  Handed fewer files, ``SELECT *`` came
+    back with fewer columns, a column named in the query could be unknown to
+    the reader, and a column could change its type.  Which files hold rows
+    for a query is no reason for any of that.
+
+    So the files left by pruning are compared with all of them by what the
+    statistics record for each file: its columns in footer order, each with
+    its physical and logical type.  A file is added back for every column or
+    kind of column the rest would otherwise not show; the rows it holds are
+    filtered by the query's own ``WHERE`` like any other.  When the order of
+    the columns cannot be kept that way, or a file is not described by the
+    statistics at all, every file is handed over.
+
+    Tables whose files all agree, which is nearly every table, are answered
+    after one look-up per file.
+
+    Not told from the statistics, which record a column's physical type and
+    the name of its logical type: the width and the sign of a whole number
+    (``INT`` of 8 or 16 bits, signed or not, are one kind), the unit and the
+    zone of a timestamp, the precision and scale of a decimal, and a struct's
+    field ``s.a`` from a column named ``"s.a"``.  Files that differ only in
+    that are taken to agree, and a read handed some of them can give such a
+    column another type than a read of all (no row is lost by it).
+    """
+    if stored_stats_df is None or stored_stats_df.height == 0 or len(kept) >= len(file_keys):
+        return kept
+    try:
+        of_file, kinds = stats_derived(
+            stored_stats_df, ("column kinds",), lambda: _column_kinds(stored_stats_df))
+        listed = [of_file[fk] for fk in file_keys]
+    except KeyError:
+        return file_keys                 # a file the statistics do not describe
+    except Exception:                                  # pragma: no cover
+        return file_keys
+    if len(set(listed)) == 1:
+        return kept                      # every file has the same columns
+
+    names = [tuple(name for name, _physical, _logical in sequence) for sequence in kinds]
+    lowered = [frozenset((name.lower(), physical, logical) for name, physical, logical in sequence)
+               for sequence in kinds]
+    wanted: Set[Tuple[str, str, str]] = set()
+    for n in set(listed):
+        wanted |= lowered[n]
+
+    chosen = set(kept)
+    have: Set[Tuple[str, str, str]] = set()
+    for fk in kept:
+        have |= lowered[of_file[fk]]
+    if have != wanted:
+        for fk in file_keys:
+            if fk in chosen or lowered[of_file[fk]] <= have:
+                continue
+            chosen.add(fk)
+            have |= lowered[of_file[fk]]
+            if have == wanted:
+                break
+    together = [fk for fk in file_keys if fk in chosen]
+    if (_columns_read_together([of_file[fk] for fk in together], names)
+            != _columns_read_together(listed, names)):
+        return file_keys
+    return together
 
 
 def _schema_covering_subset(

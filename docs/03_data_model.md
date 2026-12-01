@@ -117,6 +117,10 @@ Statistics are extracted from Parquet row-group metadata. Each row identifies a 
 
 `__rowid__` and `__timestamp__` are excluded from this artifact. Unsupported or unavailable bounds cannot establish that a file is irrelevant. Write-overlap pruning and read-predicate pruning use the stored bounds conservatively. Updating statistics removes entries for sunset resources and adds entries for newly written files.
 
+A stored bound is at or below every value of its row group (the minimum) or at or above (the maximum). `min_is_exact` and `max_is_exact` say whether it is also a value the column holds. It is not for a nanosecond timestamp that does not fall on a microsecond, which the artifact's microsecond columns hold rounded down (minimum) and up (maximum), and not for a text bound of 64 bytes or more, which the Parquet writer may have cut short. The flags are empty where there are no bounds. Bounds the artifact cannot hold give no range: a whole number outside the signed 64-bit range (an unsigned column can hold one), and a bound that is not a number. `null_count` is empty when the footer has no statistics for the column; it is not 0 then.
+
+When the artifact a snapshot names cannot be read, the next write reads the statistics of the files that stay in the table again from their footers, up to 256 files and 512 MiB in one write (a footer is read with its file). A compaction also looks for files the artifact has no row for and describes them, within the same bound. Files left over are described by later compactions.
+
 Source: [`STATS_SCHEMA`, extraction, and pruning](../supertable/processing.py).
 
 ## Versions and historical files

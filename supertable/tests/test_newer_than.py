@@ -297,24 +297,54 @@ class TestNoOp:
 
 
 # ---------------------------------------------------------------------------
-# Scenario 10: _read_parquet_safe returns None (file vanished) → allow through
+# Scenario 10: a candidate file that is not in the storage → the write stops
 # ---------------------------------------------------------------------------
+#
+# This scenario used to hand the function ``None`` for the file's rows, as if
+# the read had found nothing, and expect the incoming row to pass.  That
+# cannot happen: a candidate is a file the snapshot names, it is read with
+# ``must_exist``, and a file that is gone raises.  Taken for a file without
+# rows, a newer row in it would no longer hold an older incoming one back.
 
 class TestFileVanished:
 
-    @patch("supertable.processing._read_parquet_safe")
-    def test_vanished_file(self, mock_read):
-        mock_read.return_value = None  # file disappeared
+    def test_vanished_file(self, tmp_path, monkeypatch):
+        from supertable import processing
+        from supertable.storage.local_storage import LocalStorage
 
+        storage = LocalStorage()
+        monkeypatch.setattr(processing, "_get_storage", lambda: storage)
+        gone = str(tmp_path / "gone.parquet")
+        incoming = pl.DataFrame({"user_id": [5], "name": ["Bob"], "updated_at": [1]})
+
+        with pytest.raises(processing.SnapshotFileMissing):
+            filter_stale_incoming_rows(
+                incoming_df=incoming,
+                overlapping_files=_make_overlapping_set([gone]),
+                overwrite_columns=["user_id"],
+                newer_than_col="updated_at",
+            )
+
+    def test_the_same_file_in_the_storage_is_read(self, tmp_path, monkeypatch):
+        """The row it holds is newer, and the incoming one does not pass."""
+        from supertable import processing
+        from supertable.storage.local_storage import LocalStorage
+
+        storage = LocalStorage()
+        monkeypatch.setattr(processing, "_get_storage", lambda: storage)
+        there = str(tmp_path / "there.parquet")
+        pl.DataFrame({"user_id": [5], "name": ["Al"], "updated_at": [9],
+                      "__rowid__": [1]}).write_parquet(there)
         incoming = pl.DataFrame({"user_id": [5], "name": ["Bob"], "updated_at": [1]})
 
         result = filter_stale_incoming_rows(
             incoming_df=incoming,
-            overlapping_files=_make_overlapping_set(["gone.parquet"]),
+            overlapping_files=_make_overlapping_set([there]),
             overwrite_columns=["user_id"],
             newer_than_col="updated_at",
         )
-        assert result.height == 1
+
+        assert result.height == 0
 
 
 # ---------------------------------------------------------------------------

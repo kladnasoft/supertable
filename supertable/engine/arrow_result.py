@@ -15,8 +15,11 @@ DECIMALS WITH SCALE ZERO
         9007199254740996   via float64
 
     A scale-zero decimal casts to ``int64`` losslessly, which is both. Only
-    above 2**63 does that fail, and then float64 is the honest fallback — the
-    value is beyond exact representation either way.
+    above 2**63 does that fail, and then the column is left as the decimal it
+    is: exact, as DuckDB computed it. It used to be widened to float64 there,
+    on the grounds that exactness was gone at that magnitude anyway. It was
+    not: ``SUM`` of 2**62 + 1 and 2**62 + 2 is 9223372036854775811, and came
+    back as 9.223372036854776e18.
 
 DECIMALS WITH A SCALE
     Left as float64, matching the old path. Keeping them exact would be
@@ -89,16 +92,22 @@ def normalize_arrow_types(table: pa.Table, *, for_pandas: bool = False) -> pa.Ta
     try:
         return table.cast(pa.schema(fields))
     except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as e:
-        # A sum past 2**63. Exactness is already gone at that magnitude, so
-        # widen to float rather than fail the query.
-        logger.debug(f"[arrow] exact int cast failed, widening to float: {e}")
-        wide = [pa.field(f.name, pa.float64(), f.nullable)
-                if pa.types.is_decimal(f.type) and f.type.scale == 0 else f
-                for f in table.schema]
+        # A value past 2**63 in one of the columns.  That column stays the
+        # exact decimal it is; every other is still cast.
+        logger.debug(f"[arrow] exact int cast failed, keeping the decimal: {e}")
+        columns = []
+        for position, target in enumerate(fields):
+            column = table.column(position)
+            if target.type != column.type:
+                try:
+                    column = column.cast(target.type)
+                except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                    pass          # left as Decimal rather than lose a digit
+            columns.append(column)
         try:
-            return table.cast(pa.schema(wide))
+            return pa.Table.from_arrays(columns, names=table.schema.names)
         except Exception:
-            return table          # leave it as Decimal rather than lose data
+            return table
 
 
 def deduplicate_column_names(table: pa.Table) -> pa.Table:

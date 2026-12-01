@@ -237,19 +237,26 @@ class RedisLocking:
 
     # ------------------------------------------------------------------ release
 
-    def release(self, key: str, token: str) -> bool:
+    def release(self, key: str, token: str, strict: bool = False) -> bool:
         """
         Release the lock on *key* only if it is still held by *token*.
 
         Uses a Lua script for atomic compare-and-delete.
         Returns ``True`` if the lock was released, ``False`` otherwise.
+
+        ``False`` is also the answer when Redis could not be asked, unless
+        *strict*: then the error is raised, once this instance has stopped
+        renewing the lock, so that a caller can tell "the lock was not ours"
+        from "nobody knows".
         """
+        failure: Optional[redis.RedisError] = None
         try:
             res = self._release_if_token(keys=[key], args=[token])
             released = int(res or 0) == 1
         except redis.RedisError as e:
             logger.debug(f"[redis-lock] release error on {key}: {e}")
             released = False
+            failure = e
 
         # Always remove from held tracking (even if Lua returned 0, the key
         # may have expired — either way this instance no longer owns it).
@@ -268,6 +275,8 @@ class RedisLocking:
         if should_stop_hb:
             self._stop_heartbeat()
 
+        if strict and failure is not None:
+            raise failure
         return released
 
     # ------------------------------------------------------------------ extend

@@ -175,18 +175,21 @@ def test_a_stale_row_does_not_win_because_a_file_could_not_be_read(lake):
     assert lake.vals() == ["a1", "b1"]
 
 
-def test_a_delete_of_everything_fails_when_a_file_cannot_be_read():
+def test_a_delete_of_everything_reads_no_file_and_is_not_stopped_by_one_that_cannot_be_read():
+    """It was stopped: every row was tombstoned by its id, so every file was
+    read, and a file that could not be read would have kept its rows in the
+    table that was to be emptied.  The files themselves leave the table now,
+    which needs nothing of them and leaves no row behind."""
     lake = Lake(max_memory_chunk_size=1024)                   # a file a write, none merged
     lake.write(rows(["a", "b"], ["a1", "b1"]))
     lake.write(rows(["c", "d"], ["c1", "d1"]))
     lake.another_process()
     one = lake.snapshot()[1]["resources"][0]["file"]
     with failing_reads(lambda path: path == one) as fault:
-        with pytest.raises(RuntimeError, match="injected read failure"):
-            lake.write(rows(["z"], ["z"]), keys=[], delete_only=True)
-    assert fault.failed and lake.vals() == ["a1", "b1", "c1", "d1"]
-    assert lake.write(rows(["z"], ["z"]), keys=[], delete_only=True)[3] == 4
+        assert lake.write(rows(["z"], ["z"]), keys=[], delete_only=True)[3] == 4
+    assert not fault.failed, "no file was opened"
     assert lake.vals() == []
+    assert lake.snapshot()[1]["resources"] == []
 
 
 def test_a_file_read_ahead_that_cannot_be_read_fails_the_write_too():
@@ -230,8 +233,10 @@ def test_an_upsert_fails_when_a_data_file_of_the_snapshot_is_gone(lake):
         lake.write(rows(["b"], ["b2"]), keys=["k"])
     with pytest.raises(processing.SnapshotFileMissing):
         lake.write(rows(["b"], ["x"]), keys=["k"], delete_only=True)
-    with pytest.raises(processing.SnapshotFileMissing):
-        lake.write(rows(["z"], ["z"]), keys=[], delete_only=True)
+    # A delete of everything takes the files out of the table and opens none:
+    # the one that is gone leaves with the rest.
+    assert lake.write(rows(["z"], ["z"]), keys=[], delete_only=True)[3] == 2
+    assert lake.vals() == [] and lake.snapshot()[1]["resources"] == []
 
 
 def test_an_append_does_not_read_the_tables_files_and_is_not_stopped_by_one_that_is_gone(lake):

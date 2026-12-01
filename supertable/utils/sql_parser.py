@@ -1,4 +1,6 @@
 # route: supertable.utils.sql_parser
+import decimal
+import math
 from datetime import date, datetime
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -83,6 +85,28 @@ def _is_row_bound_syntax(node: exp.Expression) -> bool:
     return False
 
 
+def _rows_depend_on_other_rows(select: exp.Expression) -> bool:
+    """Whether a table of *select* gives rows that depend on its other rows:
+    an ASOF or a positional join, or a sample (see where it is asked)."""
+    try:
+        if select.args.get("sample") is not None:
+            return True
+        for join in select.args.get("joins") or []:
+            if str(join.args.get("method") or "").upper() in ("ASOF", "POSITIONAL"):
+                return True
+        return any(True for _ in select.find_all(exp.TableSample))
+    except Exception:
+        return True          # not told: no condition is taken from this SELECT
+
+
+def _renames_columns(table: exp.Table) -> bool:
+    """Whether *table* is given other column names by its alias, as in
+    ``FROM t AS u(j, k)``: a condition on ``k`` is then not one on the
+    table's own ``k``."""
+    alias = table.args.get("alias")
+    return bool(alias is not None and alias.args.get("columns"))
+
+
 def _split_and(node: exp.Expression) -> List[exp.Expression]:
     """Flatten a top-level conjunction into its AND-connected leaves.
 
@@ -107,18 +131,187 @@ def _parse_datetime_literal(s: str) -> Optional[datetime]:
     return None
 
 
+# What a numeric literal is to the engine decides how a column is compared
+# with it, and a file may be ruled out only by the comparison the engine makes:
+#
+#   1, 3000000000        a whole number    compared exactly
+#   1.5, 0.1             a DECIMAL         compared exactly with a column of
+#                                          whole numbers; turned into the
+#                                          column's own type for a FLOAT or
+#                                          DOUBLE column
+#   1e3, 9007199254740992e0   a DOUBLE     the column is turned into a DOUBLE
+#
+# The last is where two whole numbers that differ can compare equal: past 2^53
+# a DOUBLE holds every second whole number, then every fourth, and so on.  A
+# BIGINT column holding 9007199254740993 answers ``k = 9007199254740992e0``
+# with true.  So the kind of the literal is kept with its value, as the type
+# of the Python value: ``int``, ``decimal.Decimal`` or ``float``.  The
+# comparison with a file's bounds is in ``processing._pred_overlaps_stored``.
+
+#: Digits past which a literal written with a point is not taken for a
+#: DECIMAL.  The engine reads one of more than 38 digits as a DOUBLE; this
+#: stays short of that, where the kind is not in doubt.
+_MAX_DECIMAL_LITERAL_DIGITS = 34
+
+#: Cast targets that leave a whole number as it is (or fail, or give NULL:
+#: then no row matches, and nothing is lost by keeping files).  Not the
+#: 128-bit types: the engine compares a column with two HUGEINT ends of a
+#: BETWEEN as DOUBLE, and does not turn a HUGEINT into the nearest DOUBLE.
+_WHOLE_NUMBER_TYPES = frozenset({
+    "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "BIGINT",
+    "UTINYINT", "USMALLINT", "UMEDIUMINT", "UINT", "UBIGINT",
+})
+
+#: A whole number written with more digits than this is not taken for one:
+#: from 2^127 the engine reads it as an unsigned 128-bit number or, negated or
+#: larger still, as a DOUBLE, which changes how a whole list is compared.
+_WHOLE_NUMBER_LIMIT = 2 ** 127
+
+#: The digits and decimals up to which a DECIMAL becomes the nearest DOUBLE
+#: however it is converted: the digits fit a DOUBLE exactly, and so does the
+#: power of ten they are divided by.  Past them the engine's conversion lands
+#: on a neighbouring DOUBLE often enough.
+_EXACT_DECIMAL_DIGITS = 15
+#: Cast targets that leave a text as it is.
+_TEXT_TYPES = frozenset({"TEXT", "VARCHAR", "CHAR", "NCHAR", "NVARCHAR"})
+#: Cast targets a date-shaped text becomes a point in time by, and the part of
+#: a second each of them keeps (in microseconds).  A text with a finer part
+#: is rounded by the cast, which is not reproduced here: no bound then.
+_TIMESTAMP_TYPES = {
+    "TIMESTAMP": 1, "TIMESTAMPNTZ": 1, "TIMESTAMPTZ": 1, "TIMESTAMPLTZ": 1, "DATETIME": 1,
+    "TIMESTAMP_NS": 1, "TIMESTAMP_MS": 1_000, "TIMESTAMP_S": 1_000_000,
+}
+
+
+def _numeric_literal(text: str) -> Optional[Tuple[str, object]]:
+    """A number as it is written, as the value the engine reads it as."""
+    text = text.strip()
+    try:
+        if "e" in text or "E" in text:
+            value = float(text)
+            return ("numeric", value) if math.isfinite(value) else None
+        if "." in text:
+            if sum(c.isdigit() for c in text) > _MAX_DECIMAL_LITERAL_DIGITS:
+                return None
+            return "numeric", decimal.Decimal(text)
+        value = int(text)
+        return ("numeric", value) if value < _WHOLE_NUMBER_LIMIT else None
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def _exact_double(value: object) -> Optional[float]:
+    """*value* as the DOUBLE the engine makes of it, when that is beyond doubt.
+
+    A DOUBLE is itself.  A whole number of a BIGINT's size becomes the nearest
+    DOUBLE, here as there.  A DECIMAL is taken only when a DOUBLE holds it
+    exactly and it is short enough to be converted without rounding on the
+    way (``_EXACT_DECIMAL_DIGITS``).
+    """
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, float):
+        return value
+    try:
+        if isinstance(value, int):
+            return float(value) if -2 ** 63 <= value < 2 ** 63 else None
+        if isinstance(value, decimal.Decimal):
+            _sign, digits, exponent = value.as_tuple()
+            if (not isinstance(exponent, int) or len(digits) > _EXACT_DECIMAL_DIGITS
+                    or not -_EXACT_DECIMAL_DIGITS <= exponent <= 0):
+                return None
+            as_double = float(value)
+            return as_double if decimal.Decimal(as_double) == value else None
+    except (OverflowError, ValueError, ArithmeticError):
+        return None
+    return None
+
+
+def _as_one_comparison(values: List[object]) -> Optional[List[object]]:
+    """The values of one comparison as the engine compares them.
+
+    The list of an ``IN`` and the two ends of a ``BETWEEN`` are brought to one
+    type first, and that type is DOUBLE as soon as one of them is a DOUBLE:
+    ``k BETWEEN 1 AND 9007199254740992e0`` compares both ends as DOUBLE.
+    ``None`` when one of them cannot be given as the DOUBLE it becomes.
+    """
+    if not any(isinstance(v, float) for v in values):
+        return values
+    as_doubles = [_exact_double(v) for v in values]
+    return None if any(v is None for v in as_doubles) else as_doubles
+
+
+def _cast_literal(node: exp.Expression) -> Optional[Tuple[str, object]]:
+    """The value of a literal under a cast, when the cast leaves no doubt.
+
+    A cast can change the value it is given: ``CAST(1.1 AS INTEGER)`` is 1,
+    ``CAST('2024-01-01 23:59:59' AS DATE)`` is that day's midnight,
+    ``CAST('5' AS INTEGER)`` compares a text column as numbers.  The value
+    under the cast was taken for the value of the cast, and a file holding
+    only ``1`` was ruled out for ``k >= CAST(1.1 AS INTEGER)``.  Only casts
+    whose result is certain give a bound; every other gives none, and the
+    file is read.
+    """
+    to = node.args.get("to")
+    kind = getattr(getattr(to, "this", None), "name", None)
+    kind = str(kind).upper() if kind else ""
+    inner = node.this
+
+    if kind == "DATE" or kind in _TIMESTAMP_TYPES:
+        if not (isinstance(inner, exp.Literal) and inner.is_string):
+            return None
+        if getattr(to, "expressions", None):
+            # TIMESTAMP(3), DATETIME(0): the engine cuts or rounds the text to
+            # that many digits, which is not reproduced here.
+            return None
+        moment = _parse_datetime_literal(inner.this)
+        if moment is None:
+            return None
+        if kind == "DATE":
+            # the time of day is dropped by the cast
+            return "timestamp", datetime(moment.year, moment.month, moment.day)
+        if moment.microsecond % _TIMESTAMP_TYPES[kind]:
+            return None
+        return "timestamp", moment
+
+    value = _literal_to_lane_value(inner)
+    if value is None:
+        return None
+    lane, held = value
+    if kind in _WHOLE_NUMBER_TYPES:
+        # a whole number stays what it is; anything else is rounded by the cast
+        if lane == "numeric" and isinstance(held, int):
+            return "numeric", int(held)
+        return None
+    if kind == "DOUBLE":
+        if lane != "numeric":
+            return None
+        as_double = _exact_double(held)
+        return None if as_double is None else ("numeric", as_double)
+    if kind in _TEXT_TYPES:
+        return ("string", held) if lane == "string" else None
+    return None
+
+
 def _literal_to_lane_value(node: exp.Expression) -> Optional[Tuple[str, object]]:
     """Reduce a literal-ish expression to ``(lane, value)`` or ``None``.
 
-    Lanes: ``numeric`` (ints/floats/bools), ``string`` (quoted strings) and
-    ``timestamp`` (DATE/TIMESTAMP casts of date-shaped strings).  Any expression
-    that isn't a pure literal (a column, a function, an arithmetic node, a
-    subquery) yields ``None`` → that predicate contributes no constraint.
+    Lanes: ``numeric`` (whole numbers, DECIMALs, DOUBLEs and booleans, each as
+    the Python type that says which it is: see ``_numeric_literal``),
+    ``string`` (quoted strings) and ``timestamp`` (DATE/TIMESTAMP casts of
+    date-shaped strings).  Any expression that isn't a pure literal (a column,
+    a function, an arithmetic node, a subquery, a cast that changes the value)
+    yields ``None`` → that predicate contributes no constraint.
     """
     node = _unwrap_paren(node)
 
     if isinstance(node, exp.Neg):
-        inner = _literal_to_lane_value(node.this)
+        # The number itself only.  A minus in front of a cast is taken in the
+        # type cast to, and an unsigned one wraps: -CAST(5 AS UTINYINT) is 251.
+        negated = _unwrap_paren(node.this)
+        if not isinstance(negated, (exp.Literal, exp.Neg)):
+            return None
+        inner = _literal_to_lane_value(negated)
         if inner is not None and inner[0] == "numeric":
             return "numeric", -inner[1]
         return None
@@ -127,29 +320,12 @@ def _literal_to_lane_value(node: exp.Expression) -> Optional[Tuple[str, object]]
         return "numeric", 1 if node.this else 0
 
     if isinstance(node, (exp.Cast, exp.TryCast)):
-        to = node.args.get("to")
-        type_name = ""
-        if to is not None and getattr(to, "this", None) is not None:
-            type_name = str(to.this).upper()
-        inner = node.this
-        if any(t in type_name for t in ("DATE", "TIMESTAMP", "DATETIME")):
-            if isinstance(inner, exp.Literal) and inner.is_string:
-                dt = _parse_datetime_literal(inner.this)
-                return ("timestamp", dt) if dt is not None else None
-            return None
-        # Numeric / textual cast → fall through to the inner literal.
-        return _literal_to_lane_value(inner)
+        return _cast_literal(node)
 
     if isinstance(node, exp.Literal):
         if node.is_string:
             return "string", node.this
-        text = node.this
-        try:
-            if any(c in text for c in (".", "e", "E")):
-                return "numeric", float(text)
-            return "numeric", int(text)
-        except (TypeError, ValueError):
-            return None
+        return _numeric_literal(node.this)
 
     return None
 
@@ -167,8 +343,21 @@ def _interval_for_op(op: str, lane: str, value: object) -> PredInterval:
     return PredInterval(lane, None, True, value, True)
 
 
+def _compared_alike(a: object, b: object) -> bool:
+    """Whether two bounds are compared with a column in the same way: both as
+    DOUBLE, or neither (see ``_numeric_literal``)."""
+    return isinstance(a, float) == isinstance(b, float)
+
+
 def _max_lower(alo, ai, blo, bi):
-    """Tighter (greater) of two lower bounds; ``None`` == -inf."""
+    """Tighter (greater) of two lower bounds; ``None`` == -inf.
+
+    Each bound is one condition of the query and is kept as it is, with its
+    own way of being compared.  Two bounds of the same value are made one
+    (exclusive if either is) only when they are compared alike: ``k >= 2^53``
+    as a DOUBLE and ``k > 2^53`` as a whole number are both met by 2^53 + 1,
+    and "above 2^53 as a DOUBLE" is not.
+    """
     if alo is None:
         return blo, bi
     if blo is None:
@@ -177,11 +366,14 @@ def _max_lower(alo, ai, blo, bi):
         return alo, ai
     if alo < blo:
         return blo, bi
-    return alo, (ai and bi)
+    if _compared_alike(alo, blo):
+        return alo, (ai and bi)
+    return (blo, bi) if (ai and not bi) else (alo, ai)
 
 
 def _min_upper(ahi, ai, bhi, bi):
-    """Tighter (lesser) of two upper bounds; ``None`` == +inf."""
+    """Tighter (lesser) of two upper bounds; ``None`` == +inf.  As
+    ``_max_lower`` for two bounds of the same value."""
     if ahi is None:
         return bhi, bi
     if bhi is None:
@@ -190,7 +382,9 @@ def _min_upper(ahi, ai, bhi, bi):
         return ahi, ai
     if ahi > bhi:
         return bhi, bi
-    return ahi, (ai and bi)
+    if _compared_alike(ahi, bhi):
+        return ahi, (ai and bi)
+    return (bhi, bi) if (ai and not bi) else (ahi, ai)
 
 
 def _intersect_intervals(a: PredInterval, b: PredInterval) -> Optional[PredInterval]:
@@ -1088,7 +1282,10 @@ class SQLParser:
             hi_lv = _literal_to_lane_value(node.args.get("high"))
             if lo_lv is None or hi_lv is None or lo_lv[0] != hi_lv[0]:
                 return None
-            return alias, col.name, PredInterval(lo_lv[0], lo_lv[1], True, hi_lv[1], True)
+            ends = _as_one_comparison([lo_lv[1], hi_lv[1]])
+            if ends is None:
+                return None
+            return alias, col.name, PredInterval(lo_lv[0], ends[0], True, ends[1], True)
 
         # column IN (literal, literal, ...)
         if isinstance(node, exp.In):
@@ -1108,7 +1305,19 @@ class SQLParser:
             if len(lanes) != 1:
                 return None
             lane = lanes.pop()
-            values = [lv[1] for lv in lanes_values]
+            values = _as_one_comparison([lv[1] for lv in lanes_values])
+            if values is None:
+                return None
+            if lane == "string":
+                # The engine compares text without regard to case, and the
+                # pruner folds the two ends before it compares them: taken by
+                # code point, the ends of ('B', 'a') are 'B' and 'a', which
+                # fold to an empty range.  Text outside ASCII is not folded
+                # here; the pruner keeps the file for it.
+                if not all(isinstance(v, str) and v.isascii() for v in values):
+                    return None
+                return alias, col.name, PredInterval(
+                    lane, min(values, key=str.lower), True, max(values, key=str.lower), True)
             return alias, col.name, PredInterval(lane, min(values), True, max(values), True)
 
         return None
@@ -1153,12 +1362,27 @@ class SQLParser:
 
             per_alias: Dict[str, Dict[str, PredInterval]] = {a: {} for a in alias_to_phys}
             where = select.args.get("where")
-            if where is not None:
+            # A WHERE condition rules out a file only when it is a condition
+            # on that table's rows one by one.  It is not where the rows a
+            # table gives depend on its other rows: the looked-up side of an
+            # ASOF join gives its latest row before the condition is applied,
+            # a positional join pairs rows by their place, and a sample is
+            # drawn from all rows.  Without the rows a condition would later
+            # reject, each of them gives other rows (the ASOF join returned
+            # rows the full read does not return).  Nor is it a condition on
+            # the table's columns where the alias renames them.
+            renamed = {
+                name for name, src in scope.sources.items()
+                if isinstance(src, exp.Table) and _renames_columns(src)
+            }
+            if where is not None and not _rows_depend_on_other_rows(select):
                 for conj in _split_and(where.this):
                     parsed = self._conjunct_to_constraint(conj, alias_to_phys, single_alias)
                     if parsed is None:
                         continue
                     alias, col, interval = parsed
+                    if alias in renamed:
+                        continue
                     d = per_alias[alias]
                     if col in d:
                         merged = _intersect_intervals(d[col], interval)

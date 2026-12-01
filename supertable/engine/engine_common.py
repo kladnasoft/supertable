@@ -741,15 +741,29 @@ def duckdb_type_for_polars(polars_type: Optional[str]) -> str:
     base = text.split("(", 1)[0].strip().lower()
 
     if base == "decimal":
-        match = re.search(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", text)
-        return f"DECIMAL({match.group(1)},{match.group(2)})" if match else "DECIMAL(38,9)"
+        # ``Decimal(precision=18, scale=2)`` is how the type is recorded, and
+        # ``Decimal(18, 2)`` how it was once written.  Only the second was
+        # understood, so an emptied table of DECIMAL(18,2) read as
+        # DECIMAL(38,9).  A precision of ``None`` is the widest there is.
+        inside = text.split("(", 1)[1] if "(" in text else ""
+        match = re.search(
+            r"^\s*(?:precision\s*=\s*)?(\d+|None)\s*,\s*(?:scale\s*=\s*)?(\d+)\s*\)", inside)
+        if not match:
+            return "DECIMAL(38,9)"
+        precision = "38" if match.group(1) == "None" else match.group(1)
+        return f"DECIMAL({precision},{match.group(2)})"
 
     if base == "datetime":
         # Datetime(time_unit='us', time_zone='UTC') is tz-aware;
         # Datetime(time_unit='us', time_zone=None) is not.
         tail = text.split("time_zone", 1)[1] if "time_zone" in text else ""
         aware = bool(tail) and "None" not in tail[:16]
-        return "TIMESTAMPTZ" if aware else "TIMESTAMP"
+        if aware:
+            return "TIMESTAMPTZ"
+        # A file of nanoseconds without a zone is read as TIMESTAMP_NS; every
+        # other unit, and every zoned one, as microseconds.
+        unit = re.search(r"time_unit\s*=\s*'(\w+)'", text)
+        return "TIMESTAMP_NS" if unit and unit.group(1) == "ns" else "TIMESTAMP"
 
     return _DUCKDB_TYPE_BY_POLARS_BASE.get(base, _DUCKDB_TYPE_FALLBACK)
 

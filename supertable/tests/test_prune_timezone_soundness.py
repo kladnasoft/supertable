@@ -220,15 +220,22 @@ class TestKnownSessionZone:
 
     LITERAL = datetime(2026, 7, 15, 12, 0, 0)      # summer: DST in play
 
+    # A zone with daylight saving is padded by the hour it moves on the side
+    # its offsets do not reach: a naive column compared with an instant has a
+    # wall-clock time that does not exist read an hour on (02:15 on the night
+    # the clocks go forward is 03:15), so a value up to that hour away can
+    # meet the bound.  These four were 0 on that side, and such rows were
+    # lost: see ``test_a_naive_column_against_an_instant_on_the_night_the_clocks_change``
+    # and ``test_read_pruning_compares_as_the_engine_does.py``.
     @pytest.mark.parametrize("zone,lo_pad_h,hi_pad_h", [
         ("UTC", 0, 0),
-        ("Europe/London", 1, 0),            # +0/+1
-        ("Europe/Budapest", 2, 0),          # +1/+2
+        ("Europe/London", 1, 1),            # +0/+1
+        ("Europe/Budapest", 2, 1),          # +1/+2
         ("Asia/Kolkata", 5.5, 0),           # +5:30, no DST
         ("Asia/Tokyo", 9, 0),               # +9, no DST
         ("Pacific/Kiritimati", 14, 0),      # +14, the eastern extreme
-        ("America/New_York", 0, 5),         # -5/-4
-        ("America/St_Johns", 0, 3.5),       # -3:30/-2:30
+        ("America/New_York", 1, 5),         # -5/-4
+        ("America/St_Johns", 1, 3.5),       # -3:30/-2:30
         ("Pacific/Midway", 0, 11),          # -11
     ])
     def test_padding_matches_the_zones_own_offset_range(self, zone, lo_pad_h,
@@ -267,6 +274,25 @@ class TestKnownSessionZone:
                 f"{zone}: {instant} escapes [{lo}, {hi}] — a file holding a "
                 f"matching row could be pruned"
             )
+
+    @pytest.mark.parametrize("zone, literal, value, lower", [
+        # New York, 2024-03-10: 02:00 to 03:00 does not exist.  The column's
+        # 02:15 is 03:15 as an instant, and is not before the instant 03:10.
+        ("America/New_York", datetime(2024, 3, 10, 3, 10), datetime(2024, 3, 10, 2, 15), True),
+        # Budapest, 2024-03-31: the literal 02:30 does not exist and is 03:30,
+        # which the column's 03:05 is not after.
+        ("Europe/Budapest", datetime(2024, 3, 31, 2, 30), datetime(2024, 3, 31, 3, 5), False),
+        ("Europe/London", datetime(2024, 3, 31, 1, 30), datetime(2024, 3, 31, 2, 5), False),
+    ])
+    def test_a_naive_column_against_an_instant_on_the_night_the_clocks_change(
+            self, zone, literal, value, lower):
+        """The engine's answer is in ``test_read_pruning_compares_as_the_engine_does.py``;
+        here, that the file holding *value* is kept for the bound *literal*."""
+        set_session_timezone(zone)
+        stored = ("timestamp", value, value)
+        pred = _Pred("timestamp", lo=literal) if lower else _Pred("timestamp", hi=literal)
+
+        assert _pred_overlaps_stored(pred, stored) is True
 
     def test_a_dst_transition_inside_the_window_is_covered(self):
         """Europe/Budapest switches on the last Sunday of October.

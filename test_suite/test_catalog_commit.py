@@ -844,3 +844,379 @@ def test_the_real_writer_publishes_nothing_once_its_lock_is_another_writer_s(cat
     finally:
         other.delete(lock_key)
         other.close()
+
+
+# ---------------------------------------------------------------------------
+# The entry the snapshot was built from, and a commit that got no answer
+# ---------------------------------------------------------------------------
+#
+# The lock says that no other writer is at work now; the version of the entry
+# says that nothing was published since this writer read the table.  A commit
+# names the version it was built from, and the script publishes only over the
+# entry that is at it.  With it a commit can be sent again when its answer did
+# not arrive: had the first one run, the second is refused.
+
+VERSIONS_BEFORE = {
+    "no entry": -1,
+    "an entry this script wrote": 41,
+    "an entry the old script wrote": 41,
+    "an entry without payload": 12,
+    "spaces, as a person would write it": 5,
+    "not JSON": -1,
+}
+
+
+def _put(client, lake, leaf=None, root=None, lock=TOKEN):
+    for key, value in zip(_lake_keys(lake), (leaf, root, lock)):
+        if value is not None:
+            client.set(key, value)
+
+
+def test_every_entry_compared_here_has_its_version():
+    assert set(VERSIONS_BEFORE) == set(LEAVES_BEFORE)
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES_BEFORE))
+def test_a_commit_over_the_entry_it_was_built_from_is_the_commit_it_was(catalog, two_lakes, leaf):
+    client = catalog.r
+    snapshot = UNCHANGED_BY_EITHER["a table of files"]
+    for lake in two_lakes:
+        _put(client, lake, LEAVES_BEFORE[leaf], ROOTS_BEFORE["a root with flags"])
+    plain_lake, compared_lake = two_lakes
+
+    plain = _outcome(lambda: catalog.commit_leaf_and_bump_root(
+        ORG, plain_lake, "t", snapshot, PATH, now_ms=NOW, lock_token=TOKEN))
+    compared = _outcome(lambda: catalog.commit_leaf_and_bump_root(
+        ORG, compared_lake, "t", snapshot, PATH, now_ms=NOW, lock_token=TOKEN,
+        expected_version=VERSIONS_BEFORE[leaf]))
+
+    assert compared == plain == ("returned", (VERSIONS_BEFORE[leaf] + 1, 8))
+    for plain_key, compared_key in zip(_lake_keys(plain_lake)[:2], _lake_keys(compared_lake)[:2]):
+        assert client.get(compared_key) == client.get(plain_key), "byte for byte"
+
+
+@pytest.mark.parametrize("off_by", [-1, 1])
+@pytest.mark.parametrize("leaf", sorted(LEAVES_BEFORE))
+def test_a_commit_over_any_other_entry_writes_nothing(catalog, two_lakes, leaf, off_by):
+    from supertable.errors import LockLostError, SnapshotSupersededError
+    client, lake = catalog.r, two_lakes[1]
+    _put(client, lake, LEAVES_BEFORE[leaf], ROOTS_BEFORE["a root with flags"])
+    leaf_key, root_key, lock_key = _lake_keys(lake)
+    before = (client.get(leaf_key), client.get(root_key), client.get(lock_key))
+    built_from = VERSIONS_BEFORE[leaf] + off_by
+
+    with pytest.raises(SnapshotSupersededError) as raised:
+        catalog.commit_leaf_and_bump_root(ORG, lake, "t", _snapshot(2), PATH, now_ms=NOW,
+                                          lock_token=TOKEN, expected_version=built_from)
+
+    assert isinstance(raised.value, LockLostError)
+    assert (raised.value.expected_version, raised.value.found_version) == (
+        built_from, VERSIONS_BEFORE[leaf])
+    assert (client.get(leaf_key), client.get(root_key), client.get(lock_key)) == before
+
+
+def test_the_same_commit_sent_twice_is_in_once(catalog, two_lakes):
+    from supertable.errors import SnapshotSupersededError
+    client, lake = catalog.r, two_lakes[1]
+    _put(client, lake, VALUES_BEFORE["an entry this script wrote"], ROOTS_BEFORE["a root"])
+    leaf_key, root_key, _lock_key = _lake_keys(lake)
+    send = lambda: catalog.commit_leaf_and_bump_root(                       # noqa: E731
+        ORG, lake, "t", _snapshot(3), PATH, now_ms=NOW, lock_token=TOKEN, expected_version=41)
+
+    assert send() == (42, 4)
+    after_the_first = (client.get(leaf_key), client.get(root_key))
+    with pytest.raises(SnapshotSupersededError) as raised:
+        send()
+
+    assert raised.value.found_version == 42
+    assert (client.get(leaf_key), client.get(root_key)) == after_the_first
+    assert catalog.get_own_leaf(ORG, lake, "t")["path"] == PATH, "which is how the writer knows"
+
+
+def test_the_comparison_reads_the_ends_of_the_entry_once_more(catalog, two_lakes):
+    client, lake = catalog.r, two_lakes[1]
+    keys = _lake_keys(lake)
+    client.set(keys[2], TOKEN)
+    catalog.commit_leaf_and_bump_root(ORG, lake, "t", _snapshot(50), PATH, now_ms=NOW, lock_token=TOKEN)
+
+    made = _script_commands(client, keys, lambda: catalog.commit_leaf_and_bump_root(
+        ORG, lake, "t", _snapshot(51), PATH, now_ms=NOW + 1, lock_token=TOKEN, expected_version=0))
+
+    # the seven of a commit, and the entry's first and last bytes read again
+    assert made == {"get": 3, "getrange": 4, "set": 2}
+
+
+@pytest.mark.parametrize("root", ["no root", "a root with flags", "text that is not JSON"])
+@pytest.mark.parametrize("leaf", sorted(LEAVES_BEFORE))
+def test_without_payload_one_script_leaves_what_the_three_calls_leave(catalog, two_lakes, leaf, root):
+    """A snapshot the entry cannot hold (a number that is not finite) is
+    published as an entry without payload.  In three calls it was, the lock
+    read apart from the entry; now by the script, under its two checks."""
+    from supertable.errors import LockLostError
+    client = catalog.r
+    for lake in two_lakes:
+        _put(client, lake, LEAVES_BEFORE[leaf], ROOTS_BEFORE[root])
+    was_lake, now_lake = two_lakes
+
+    def in_three_calls():
+        if catalog.verify_simple_lock(ORG, was_lake, "t", TOKEN) is False:
+            raise LockLostError(ORG, was_lake, "t")
+        version = catalog.set_leaf_path_cas(ORG, was_lake, "t", PATH, now_ms=NOW)
+        return version, catalog.bump_root(ORG, was_lake, now_ms=NOW)
+
+    was = _outcome(in_three_calls)
+    now = _outcome(lambda: catalog.commit_leaf_and_bump_root(
+        ORG, now_lake, "t", {"ratio": float("nan")}, PATH, now_ms=NOW, lock_token=TOKEN,
+        path_only=True, expected_version=VERSIONS_BEFORE[leaf]))
+
+    assert now == was and now[0] == "returned"
+    for was_key, now_key in zip(_lake_keys(was_lake)[:2], _lake_keys(now_lake)[:2]):
+        assert client.get(now_key) == client.get(was_key), "byte for byte"
+    assert "payload" not in json.loads(client.get(_lake_keys(now_lake)[0]))
+
+
+def test_a_lock_given_up_is_released_and_a_redis_out_of_reach_is_told_from_a_lock_that_was_gone(
+        catalog, two_lakes):
+    client, lake = catalog.r, two_lakes[1]
+    _leaf_key, _root_key, lock_key = _lake_keys(lake)
+
+    client.set(lock_key, TOKEN)
+    assert catalog.give_up_simple_lock(ORG, lake, "t", TOKEN) is True
+    assert client.get(lock_key) is None
+    assert catalog.give_up_simple_lock(ORG, lake, "t", TOKEN) is False
+
+    client.set(lock_key, "another-writer")
+    assert catalog.give_up_simple_lock(ORG, lake, "t", TOKEN) is False
+    assert client.get(lock_key) == "another-writer"
+
+    from supertable.redis_catalog import RedisCatalog
+    out_of_reach = RedisCatalog.__new__(RedisCatalog)
+    out_of_reach.r = redis.Redis(host="127.0.0.1", port=1, socket_connect_timeout=1)
+    from supertable.locking.redis_lock import RedisLocking
+    out_of_reach._locker = RedisLocking(out_of_reach.r)
+    assert out_of_reach.release_simple_lock(ORG, lake, "t", TOKEN) is False
+    with pytest.raises(redis.RedisError):
+        out_of_reach.give_up_simple_lock(ORG, lake, "t", TOKEN)
+
+
+def _the_real_writer(monkeypatch, name):
+    """A table of the real writer's, its rows, a read of it, and a hook on
+    every sending of its commit."""
+    from supertable import redis_keys as RK
+    from supertable.data_reader import DataReader, Status, engine
+    from supertable.data_writer import DataWriter
+
+    monkeypatch.setattr(DataWriter, "_COMMIT_PAUSES_S", (0, 0, 0))
+    writer = DataWriter(super_name=SUPER, organization=ORG)
+    rows = lambda first: pa.table({"id": list(range(first, first + 3)),         # noqa: E731
+                                   "v": [f"r{i}" for i in range(first, first + 3)]})
+    lock_key = RK.lock_leaf(ORG, SUPER, name)
+    leaf_key = RK.meta_leaf(ORG, SUPER, name)
+    state = {"on_commit": None, "sent": 0}
+    real = redis.Redis.execute_command
+
+    def command(self, *args, **options):
+        if (state["on_commit"] is not None and str(args[0]).upper() == "EVALSHA"
+                and int(args[2]) == 3 and str(args[3]) == leaf_key):
+            state["sent"] += 1
+            return state["on_commit"](state["sent"], lambda: real(self, *args, **options))
+        return real(self, *args, **options)
+
+    monkeypatch.setattr(redis.Redis, "execute_command", command)
+
+    def read():
+        frame, status, message = DataReader(
+            super_name=SUPER, organization=ORG, query=f"SELECT id FROM {name} ORDER BY id",
+        ).execute(role_name=ROLE, engine=engine.DUCKDB)
+        assert status is Status.OK, message
+        return [row["id"] for row in frame.to_dicts()]
+
+    def write(first, a_writer=None):
+        return (a_writer or writer).write(ROLE, name, data=rows(first), overwrite_columns=[])
+
+    return writer, write, read, state, lock_key
+
+
+def test_the_real_writer_is_in_once_when_the_answer_of_its_commit_is_lost(catalog, monkeypatch):
+    """The script runs on the real Redis and the writer is told that the
+    connection timed out.  It sends the commit again, is refused (the entry
+    is one version on), finds its snapshot named by the entry, and returns.
+    In three steps the write was published a second time or, when the root
+    could not be bumped, raised with its rows already there to be read."""
+    name = "answer_lost"
+    _writer, write, read, state, _lock_key = _the_real_writer(monkeypatch, name)
+    write(0)
+    before = (catalog.get_leaf(ORG, SUPER, name)["version"], catalog.get_root(ORG, SUPER)["version"])
+
+    def on_commit(number, send):
+        if number == 1:
+            send()
+            raise redis.exceptions.TimeoutError("Timeout reading from socket")
+        return send()
+
+    state["on_commit"] = on_commit
+    result = write(3)
+    state["on_commit"] = None
+
+    assert result[2:] == (3, 0) and state["sent"] == 2
+    assert read() == list(range(6))
+    assert (catalog.get_leaf(ORG, SUPER, name)["version"],
+            catalog.get_root(ORG, SUPER)["version"]) == (before[0] + 1, before[1] + 1)
+
+
+def test_the_real_writer_that_never_gets_through_publishes_nothing_and_a_late_commit_neither(
+        catalog, monkeypatch):
+    name = "never_through"
+    from supertable.data_writer import DataWriter
+    _writer, write, read, state, lock_key = _the_real_writer(monkeypatch, name)
+    write(0)
+    before = (catalog.get_leaf(ORG, SUPER, name), catalog.get_root(ORG, SUPER))
+    held_back = []
+
+    def on_commit(_number, send):
+        held_back.append(send)
+        raise redis.exceptions.TimeoutError("Timeout reading from socket")
+
+    state["on_commit"] = on_commit
+    with pytest.raises(redis.exceptions.TimeoutError):
+        write(3)
+    state["on_commit"] = None
+
+    assert len(held_back) == DataWriter._COMMIT_ATTEMPTS
+    assert catalog.r.get(lock_key) is None, "the lock was given up"
+    assert [send() for send in held_back] == [[0]] * len(held_back), "each arrives late and is refused"
+    assert (catalog.get_leaf(ORG, SUPER, name), catalog.get_root(ORG, SUPER)) == before
+    assert read() == [0, 1, 2]
+
+    write(3)
+    assert read() == list(range(6)), "once"
+
+
+def test_the_real_writer_does_not_overwrite_a_commit_made_since_it_read_the_table(
+        catalog, monkeypatch):
+    """The lock key holds this writer's token when its commit arrives, and
+    another writer has published in between.  Refused by the version; without
+    it the other writer's rows were gone from the table."""
+    from supertable.data_writer import DataWriter
+    from supertable.errors import SnapshotSupersededError
+    name = "superseded"
+    _writer, write, read, state, lock_key = _the_real_writer(monkeypatch, name)
+    write(0)
+    other = DataWriter(super_name=SUPER, organization=ORG)
+
+    def on_commit(number, send):
+        if number == 1:
+            state["on_commit"] = None
+            token = catalog.r.get(lock_key)
+            catalog.r.delete(lock_key)
+            write(100, other)
+            catalog.r.set(lock_key, token)
+        return send()
+
+    state["on_commit"] = on_commit
+    with pytest.raises(SnapshotSupersededError):
+        write(3)
+    state["on_commit"] = None
+
+    assert read() == [0, 1, 2, 100, 101, 102]
+    write(3)
+    assert read() == [0, 1, 2, 3, 4, 5, 100, 101, 102]
+
+
+# ---------------------------------------------------------------------------
+# A table's first entry, on the real Redis
+# ---------------------------------------------------------------------------
+
+EMPTY_TABLE = {"simple_name": "t", "snapshot_version": 0, "schema": [], "resources": [],
+               "tombstone": None, "tombstone_rows": 0, "stats_file": None, "stats_rows": 0}
+FIRST_PATH = "correctness/commits/tables/t/snapshots/1795000000000_first_tables.json"
+
+
+def test_a_first_entry_is_stored_over_nothing_and_never_over_an_entry(catalog, two_lakes):
+    """It was stored over whatever was there: a first writer that had lost
+    its lock put an empty table in place of another writer's commit."""
+    client = catalog.r
+    was_lake, now_lake = two_lakes
+    was = catalog.set_leaf_payload_cas(ORG, was_lake, "t", EMPTY_TABLE, FIRST_PATH, now_ms=NOW)
+    now = catalog.create_leaf_if_absent(ORG, now_lake, "t", EMPTY_TABLE, FIRST_PATH, now_ms=NOW)
+
+    assert (was, now) == (0, True)
+    assert client.get(_lake_keys(now_lake)[0]) == client.get(_lake_keys(was_lake)[0]), "byte for byte"
+    assert catalog.get_leaf(ORG, now_lake, "t")["payload"] == EMPTY_TABLE
+
+    client.set(_lake_keys(now_lake)[2], TOKEN)
+    catalog.commit_leaf_and_bump_root(ORG, now_lake, "t", _snapshot(2), PATH, now_ms=NOW + 1,
+                                      lock_token=TOKEN, expected_version=0)
+    committed = client.get(_lake_keys(now_lake)[0])
+    assert catalog.create_leaf_if_absent(ORG, now_lake, "t", EMPTY_TABLE, "another.json", now_ms=NOW + 2) is False
+    assert client.get(_lake_keys(now_lake)[0]) == committed
+
+
+@pytest.mark.parametrize("leaf", sorted(set(LEAVES_BEFORE) - {"no entry"}))
+def test_no_kind_of_entry_is_replaced_by_a_first_one(catalog, two_lakes, leaf):
+    client, lake = catalog.r, two_lakes[1]
+    _put(client, lake, LEAVES_BEFORE[leaf])
+    before = client.get(_lake_keys(lake)[0])
+
+    assert catalog.create_leaf_if_absent(ORG, lake, "t", EMPTY_TABLE, FIRST_PATH, now_ms=NOW) is False
+
+    assert client.get(_lake_keys(lake)[0]) == before
+
+
+def test_the_entry_of_a_failed_first_write_is_removed_only_as_it_was_created(catalog, two_lakes):
+    client, lake = catalog.r, two_lakes[1]
+    leaf_key, _root_key, lock_key = _lake_keys(lake)
+    catalog.create_leaf_if_absent(ORG, lake, "t", EMPTY_TABLE, FIRST_PATH, now_ms=NOW)
+    created = client.get(leaf_key)
+
+    # not without the lock, not under another writer's lock, not for another snapshot
+    assert catalog.remove_created_leaf(ORG, lake, "t", FIRST_PATH, TOKEN) is False
+    client.set(lock_key, "another-writer")
+    assert catalog.remove_created_leaf(ORG, lake, "t", FIRST_PATH, TOKEN) is False
+    client.set(lock_key, TOKEN)
+    assert catalog.remove_created_leaf(ORG, lake, "t", "another.json", TOKEN) is False
+    assert catalog.remove_created_leaf(ORG, lake, "t", FIRST_PATH, "") is False
+    assert client.get(leaf_key) == created
+
+    assert catalog.remove_created_leaf(ORG, lake, "t", FIRST_PATH, TOKEN) is True
+    assert client.get(leaf_key) is None and client.get(lock_key) == TOKEN
+    assert catalog.remove_created_leaf(ORG, lake, "t", FIRST_PATH, TOKEN) is False
+
+    # and not once the table has been committed to
+    catalog.create_leaf_if_absent(ORG, lake, "t", EMPTY_TABLE, FIRST_PATH, now_ms=NOW)
+    catalog.commit_leaf_and_bump_root(ORG, lake, "t", _snapshot(1), PATH, now_ms=NOW + 1,
+                                      lock_token=TOKEN, expected_version=0)
+    committed = client.get(leaf_key)
+    assert catalog.remove_created_leaf(ORG, lake, "t", FIRST_PATH, TOKEN) is False
+    assert client.get(leaf_key) == committed
+
+
+def test_the_real_writer_whose_first_write_fails_leaves_no_table_and_the_next_one_creates_it(
+        catalog, monkeypatch):
+    from supertable.data_reader import DataReader, Status, engine
+    from supertable.data_writer import DataWriter
+    from supertable.storage.local_storage import LocalStorage
+
+    name = "first_fails"
+    writer = DataWriter(super_name=SUPER, organization=ORG)
+    rows = pa.table({"id": [1, 2, 3], "v": ["a", "b", "c"]})
+    real = LocalStorage.write_bytes
+
+    def fail(storage, path, value):
+        if "/data/" in path:
+            raise OSError("no space left")
+        return real(storage, path, value)
+
+    assert catalog.get_leaf(ORG, SUPER, name) is None
+    monkeypatch.setattr(LocalStorage, "write_bytes", fail)
+    with pytest.raises(OSError):
+        writer.write(ROLE, name, data=rows, overwrite_columns=[])
+    monkeypatch.undo()
+    assert catalog.get_leaf(ORG, SUPER, name) is None, "as before the write"
+
+    assert writer.write(ROLE, name, data=rows, overwrite_columns=[])[2:] == (3, 0)
+    frame, status, message = DataReader(
+        super_name=SUPER, organization=ORG, query=f"SELECT id FROM {name} ORDER BY id",
+    ).execute(role_name=ROLE, engine=engine.DUCKDB)
+    assert status is Status.OK, message
+    assert frame["id"].to_list() == [1, 2, 3]

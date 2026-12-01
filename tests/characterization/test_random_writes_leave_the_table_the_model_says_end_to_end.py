@@ -319,6 +319,14 @@ class Table:
         return frame if isinstance(frame, pl.DataFrame) else pl.from_pandas(frame)
 
     def expect_rows(self, got_frame, expected, what):
+        # The columns come back as the types they were written as.  The
+        # values are compared as numbers below, where 1 and 1.0 are the same:
+        # a key read as a fraction was not noticed.
+        for column in COLUMNS:
+            if column in got_frame.columns:
+                assert got_frame.schema[column] == SCHEMA[column], (
+                    f"{what}: column {column} reads as {got_frame.schema[column]}, "
+                    f"was written as {SCHEMA[column]}")
         got = _rows_of(got_frame)
         want = [{c: _norm(r[c]) for c in COLUMNS} for r in expected]
         got_vals, want_vals = sorted(r["val"] for r in got), sorted(r["val"] for r in want)
@@ -389,8 +397,10 @@ class Table:
             f"{len(all_ids)} physical rows - {len(dead_ids)} in the vector = {live}, "
             f"the table should hold {len(self.model)}")
         mark = snapshot.get("rowid_high_watermark")
-        assert mark is None or not all_ids or max(all_ids) <= int(mark), (
-            f"row id {max(all_ids)} is above the table's high-water mark {mark}")
+        if all_ids:
+            assert mark is not None, "the table has row ids and records no high-water mark"
+            assert max(all_ids) <= int(mark), (
+                f"row id {max(all_ids)} is above the table's high-water mark {mark}")
 
     # ------------------------------------------------------------ run
     def run(self, steps, faults=True):

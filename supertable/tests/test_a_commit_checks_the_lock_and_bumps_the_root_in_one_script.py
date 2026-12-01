@@ -34,8 +34,8 @@ os.environ.setdefault("SUPERTABLE_SUPERUSER_TOKEN", "test_token")
 
 from supertable import redis_catalog  # noqa: E402
 from supertable import redis_keys as RK  # noqa: E402
-from supertable.errors import LockLostError  # noqa: E402
-from supertable.redis_catalog import RedisCatalog  # noqa: E402
+from supertable.errors import LockLostError, SnapshotSupersededError  # noqa: E402
+from supertable.redis_catalog import LeafPayloadNotStorable, RedisCatalog  # noqa: E402
 
 ORG, LAKE, TABLE = "acme", "sales", "orders"
 PATH = "acme/sales/tables/orders/snapshots/1795000000001_ab12_tables.json"
@@ -120,9 +120,17 @@ def _three_calls(catalog: RedisCatalog, payload, path=PATH, now_ms=NOW, token=TO
     return leaf_version, catalog.bump_root(ORG, LAKE, now_ms=now_ms)
 
 
-def _one_call(catalog: RedisCatalog, payload, path=PATH, now_ms=NOW, token=TOKEN):
+def _one_call(catalog: RedisCatalog, payload, path=PATH, now_ms=NOW, token=TOKEN, **options):
     return catalog.commit_leaf_and_bump_root(ORG, LAKE, TABLE, payload, path, now_ms=now_ms,
-                                             lock_token=token)
+                                             lock_token=token, **options)
+
+
+def _three_calls_without_payload(catalog: RedisCatalog, path=PATH, now_ms=NOW, token=TOKEN):
+    """``DataWriter`` publishing a snapshot the entry cannot hold, as it did."""
+    if token and catalog.verify_simple_lock(ORG, LAKE, TABLE, token) is False:
+        raise LockLostError(ORG, LAKE, TABLE)
+    leaf_version = catalog.set_leaf_path_cas(ORG, LAKE, TABLE, path, now_ms=now_ms)
+    return leaf_version, catalog.bump_root(ORG, LAKE, now_ms=now_ms)
 
 
 def _run(function, *args, **options):
@@ -344,6 +352,238 @@ def test_one_table_s_lock_does_not_stand_for_another_s(side):
 
 
 # ---------------------------------------------------------------------------
+# The entry the snapshot was built from
+# ---------------------------------------------------------------------------
+#
+# The lock says that no other writer is at work now.  The version of the entry
+# says that nothing was published since this writer read the table.
+
+# The version of each entry, as the scripts read it (and as a writer that read
+# the entry with ``get_leaf`` has it, where the entry is JSON with a version).
+VERSIONS = {
+    "no leaf": -1,
+    "a leaf this release wrote": 41,
+    "a leaf an older release wrote": 41,
+    "a leaf without payload": 12,
+    "a leaf written by hand": 5,
+    "a leaf without a version": -1,
+    "text that is not JSON": -1,
+    "an empty value": -1,
+}
+
+
+def test_every_kind_of_entry_has_its_version_here():
+    assert set(VERSIONS) == set(LEAVES)
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_a_commit_over_the_entry_it_was_built_from_is_the_commit_it_was(twin, leaf):
+    """Byte for byte what the commit without the comparison leaves."""
+    without, with_it = twin
+    for one in twin:
+        one.put(LEAVES[leaf], ROOTS["a root with flags"])
+
+    plain = _run(_one_call, without.catalog, SNAPSHOT)
+    compared = _run(_one_call, with_it.catalog, SNAPSHOT, expected_version=VERSIONS[leaf])
+
+    assert compared == plain == ("returned", (VERSIONS[leaf] + 1, 8))
+    assert with_it.state() == without.state()
+    assert with_it.trips == [("EVALSHA", (LEAF, ROOT, LOCK))], "still one round trip"
+
+
+@pytest.mark.parametrize("off_by", [-1, 1, 7])
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_a_commit_over_any_other_entry_writes_nothing(side, leaf, off_by):
+    side.put(LEAVES[leaf], ROOTS["a root with flags"])
+    before = side.state()
+    built_from = VERSIONS[leaf] + off_by
+
+    with pytest.raises(SnapshotSupersededError) as raised:
+        _one_call(side.catalog, SNAPSHOT, expected_version=built_from)
+
+    assert (raised.value.expected_version, raised.value.found_version) == (built_from, VERSIONS[leaf])
+    assert (raised.value.organization, raised.value.super_name, raised.value.simple_name) == (
+        ORG, LAKE, TABLE)
+    assert side.state() == before, "neither the leaf nor the root was touched"
+    assert side.trips == [("EVALSHA", (LEAF, ROOT, LOCK))]
+
+
+def test_the_refusal_is_a_lost_lock_to_whoever_catches_one(side):
+    """Answered the same way: nothing was published, write again."""
+    side.put(LEAVES["a leaf this release wrote"], ROOTS["a root"])
+
+    with pytest.raises(LockLostError) as raised:
+        _one_call(side.catalog, SNAPSHOT, expected_version=40)
+
+    assert "Table changed during write" in str(raised.value)
+    assert "built from entry version 40, found 41" in str(raised.value)
+
+
+def test_the_same_commit_sent_twice_is_refused_the_second_time(side):
+    """A commit whose answer was lost and that is sent again: the entry is
+    one version on, and names the snapshot of the first."""
+    side.put(LEAVES["a leaf this release wrote"], ROOTS["a root"])
+
+    assert _one_call(side.catalog, SNAPSHOT, expected_version=41) == (42, 4)
+    after_the_first = side.state()
+    with pytest.raises(SnapshotSupersededError) as raised:
+        _one_call(side.catalog, SNAPSHOT, expected_version=41)
+
+    assert raised.value.found_version == 42
+    assert side.state() == after_the_first, "published once"
+    assert side.catalog.get_own_leaf(ORG, LAKE, TABLE)["path"] == PATH
+
+
+def test_the_lock_is_asked_before_the_version(side):
+    """A writer that lost the lock is told that, whatever the entry holds."""
+    side.put(LEAVES["a leaf this release wrote"], ROOTS["a root"], lock="another writer")
+
+    with pytest.raises(LockLostError) as raised:
+        _one_call(side.catalog, SNAPSHOT, expected_version=7)
+
+    assert not isinstance(raised.value, SnapshotSupersededError)
+
+
+def test_without_a_version_nothing_is_compared(side):
+    side.put(LEAVES["a leaf this release wrote"], ROOTS["a root"])
+
+    assert _one_call(side.catalog, SNAPSHOT, expected_version=None) == (42, 4)
+
+
+def test_the_version_is_read_by_the_lines_the_leaf_script_reads_it_by():
+    """Not a copy of them: the comparison cannot come to differ from the
+    version the commit goes on from."""
+    lines = RedisCatalog._LUA_LEAF_OLD_VERSION
+
+    assert lines in RedisCatalog._LUA_LEAF_PAYLOAD_CAS_SET
+    assert RedisCatalog._LUA_LEAF_COMMIT_FENCED.count(lines) == 2
+
+
+# ---------------------------------------------------------------------------
+# A snapshot the entry cannot hold: the entry without payload, by this script
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("root", ["no root", "a root", "a root with flags", "text that is not JSON"])
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_without_payload_it_leaves_what_the_three_calls_leave(twin, leaf, root):
+    was_side, now_side = twin
+    for one in twin:
+        one.put(LEAVES[leaf], ROOTS[root])
+
+    was = _run(_three_calls_without_payload, was_side.catalog)
+    now = _run(_one_call, now_side.catalog, {"ratio": float("nan")}, path_only=True)
+
+    assert now == was
+    assert now[0] == "returned" and type(now[1]) is tuple and len(now[1]) == 2
+    assert now_side.trips == [("EVALSHA", (LEAF, ROOT, LOCK))]
+    assert now_side.state() == was_side.state(), "byte for byte"
+    assert "payload" not in json.loads(now_side.state()[LEAF])
+
+    # and a commit with payload after it, which meets what this one left
+    was = _run(_three_calls, was_side.catalog, SNAPSHOT, path="next.json", now_ms=NOW + 1)
+    now = _run(_one_call, now_side.catalog, SNAPSHOT, path="next.json", now_ms=NOW + 1)
+    assert now == was
+    assert now_side.state() == was_side.state()
+
+
+def test_without_payload_the_payload_is_not_looked_at(side):
+    side.put(LEAVES["a leaf this release wrote"], ROOTS["a root"])
+
+    assert _one_call(side.catalog, {"when": object(), "ratio": float("inf")}, path_only=True) == (42, 4)
+
+    assert json.loads(side.client.get(LEAF)) == {"version": 42, "ts": NOW, "path": PATH}
+
+
+def test_without_payload_the_two_checks_are_made_all_the_same(side):
+    side.put(LEAVES["a leaf this release wrote"], ROOTS["a root"], lock="another writer")
+    before = side.state()
+    with pytest.raises(LockLostError):
+        _one_call(side.catalog, SNAPSHOT, path_only=True)
+    assert side.state() == before
+
+    side.put(lock=TOKEN)
+    before = side.state()
+    with pytest.raises(SnapshotSupersededError):
+        _one_call(side.catalog, SNAPSHOT, path_only=True, expected_version=40)
+    assert side.state() == before
+
+    assert _one_call(side.catalog, SNAPSHOT, path_only=True, expected_version=41) == (42, 4)
+
+
+# ---------------------------------------------------------------------------
+# What a writer asks once its commit got no answer
+# ---------------------------------------------------------------------------
+
+def test_the_lock_given_up_is_released_and_redis_says_whether_it_was_this_token_s(side):
+    side.put()
+    locker = side.catalog._locker
+    with locker._held_lock:
+        locker._held[LOCK] = (TOKEN, 30_000)
+
+    assert side.catalog.give_up_simple_lock(ORG, LAKE, TABLE, TOKEN) is True
+
+    assert side.client.get(LOCK) is None
+    assert LOCK not in locker._held, "and it is not renewed any more"
+    assert side.catalog.give_up_simple_lock(ORG, LAKE, TABLE, TOKEN) is False, "gone already"
+
+
+def test_a_lock_that_is_another_writer_s_is_left_to_it(side):
+    side.put(lock="another writer")
+
+    assert side.catalog.give_up_simple_lock(ORG, LAKE, TABLE, TOKEN) is False
+
+    assert side.client.get(LOCK) == "another writer"
+
+
+def test_a_redis_that_cannot_be_asked_raises_where_the_plain_release_says_no(side):
+    """``release_simple_lock`` answers ``False`` for both; a writer deciding
+    what became of its commit must tell them apart."""
+    side.put()
+    locker = side.catalog._locker
+    with locker._held_lock:
+        locker._held[LOCK] = (TOKEN, 30_000)
+
+    def refuse(*args, **options):
+        raise redis.exceptions.ConnectionError("Connection refused")
+
+    locker._release_if_token = refuse
+
+    assert side.catalog.release_simple_lock(ORG, LAKE, TABLE, TOKEN) is False
+    with locker._held_lock:
+        locker._held[LOCK] = (TOKEN, 30_000)
+    with pytest.raises(redis.exceptions.ConnectionError):
+        side.catalog.give_up_simple_lock(ORG, LAKE, TABLE, TOKEN)
+
+    assert LOCK not in locker._held, "not renewed any more, though Redis still holds it"
+    assert side.client.get(LOCK) == TOKEN
+
+
+def test_the_lake_s_own_entry_is_read_past_a_replica_s_source(side):
+    """``get_leaf`` follows a replica to its source.  A commit writes the
+    lake's own key, so what a commit left is read there."""
+    source_leaf = RK.meta_leaf(ORG, "source", TABLE)
+    side.put('{"version":3,"ts":1,"path":"own.json"}',
+             json.dumps({"version": 1, "clone_type": "replica", "cloned_from": "source"}))
+    side.client.set(source_leaf, '{"version":9,"ts":1,"path":"of-the-source.json"}')
+
+    assert side.catalog.get_leaf(ORG, LAKE, TABLE)["path"] == "of-the-source.json"
+    assert side.catalog.get_own_leaf(ORG, LAKE, TABLE)["path"] == "own.json"
+    side.client.delete(LEAF)
+    assert side.catalog.get_own_leaf(ORG, LAKE, TABLE) is None
+
+
+def test_a_redis_that_cannot_be_asked_for_the_entry_raises(side):
+    side.put(LEAVES["a leaf this release wrote"])
+
+    def refuse(*args, **options):
+        raise redis.exceptions.ConnectionError("Connection refused")
+
+    side.client.execute_command = refuse
+    with pytest.raises(redis.exceptions.ConnectionError):
+        side.catalog.get_own_leaf(ORG, LAKE, TABLE)
+
+
+# ---------------------------------------------------------------------------
 # What cannot be stored, and what Redis refuses
 # ---------------------------------------------------------------------------
 
@@ -356,9 +596,10 @@ def test_a_number_that_is_not_finite_is_refused_before_anything_is_sent(side, va
     payload = dict(SNAPSHOT, lineage={"ratio": value})
 
     with caplog.at_level(logging.ERROR, logger=LOGGER):
-        with pytest.raises(redis.ResponseError, match="not finite"):
+        with pytest.raises(redis.ResponseError, match="not finite") as raised:
             _one_call(side.catalog, payload)
 
+    assert type(raised.value) is LeafPayloadNotStorable, "told from every other error of Redis"
     assert side.trips == []
     assert side.state() == before
     assert not caplog.records
@@ -397,7 +638,7 @@ def test_an_error_of_redis_is_logged_and_raised(side, caplog):
                for r in caplog.records)
 
 
-@pytest.mark.parametrize("reply", [None, [], [2, 1, 1], [1, 5], "OK", 7])
+@pytest.mark.parametrize("reply", [None, [], [2, 1, 1], [2], [3, 1], [1, 5], "OK", 7])
 def test_a_reply_that_is_not_the_script_s_is_an_error(side, reply):
     side.put(LEAVES["a leaf this release wrote"], ROOTS["a root"])
     side.catalog._leaf_commit_fenced = lambda keys, args: reply
@@ -439,3 +680,163 @@ def test_the_leaf_call_still_logs_and_refuses_a_number_that_is_not_finite(side, 
         "[redis-catalog] leaf_payload_cas_set error: leaf payload holds a number that is not "
         "finite (NaN or Infinity)"]
     assert side.state() == before and side.trips == []
+
+
+# ---------------------------------------------------------------------------
+# A table's first entry is stored over nothing, and taken back only as it was
+# ---------------------------------------------------------------------------
+#
+# A first write creates its table: an empty snapshot and the entry naming it.
+# The entry was stored by the leaf script, which replaces what is there, so a
+# writer that had found no table and lost its lock put an empty table in place
+# of the one another writer had created and written to in between.
+
+EMPTY = {"simple_name": TABLE, "snapshot_version": 0, "schema": [], "resources": [],
+         "tombstone": None, "tombstone_rows": 0, "stats_file": None, "stats_rows": 0}
+FIRST = "acme/sales/tables/orders/snapshots/first_tables.json"
+
+
+def test_a_first_entry_is_what_the_leaf_script_stores_over_nothing(twin):
+    was_side, now_side = twin
+
+    was = was_side.catalog.set_leaf_payload_cas(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW)
+    now = now_side.catalog.create_leaf_if_absent(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW)
+
+    assert (was, now) == (0, True)
+    assert now_side.state() == was_side.state(), "byte for byte"
+    assert now_side.trips == [("EVALSHA", (LEAF,))], "one round trip, as it was"
+
+
+@pytest.mark.parametrize("leaf", sorted(set(LEAVES) - {"no leaf", "an empty value"}))
+def test_an_entry_that_is_there_is_left_as_it_is(side, leaf):
+    """Whatever it holds: another writer's commit, an older release's entry,
+    something that is not JSON."""
+    side.put(LEAVES[leaf], ROOTS["a root"])
+    before = side.state()
+
+    assert side.catalog.create_leaf_if_absent(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW) is False
+
+    assert side.state() == before
+
+
+def test_an_empty_value_is_no_entry(side):
+    """As a reader takes it: ``get_leaf`` answers ``None`` for it."""
+    side.put(LEAVES["an empty value"], ROOTS["a root"])
+
+    assert side.catalog.create_leaf_if_absent(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW) is True
+
+    assert json.loads(side.client.get(LEAF))["path"] == FIRST
+
+
+def test_the_root_is_not_touched_by_a_first_entry(side):
+    side.put(None, ROOTS["a root with flags"])
+
+    side.catalog.create_leaf_if_absent(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW)
+
+    assert json.loads(side.client.get(ROOT)) == _FLAGS
+
+
+def test_a_first_entry_redis_cannot_be_asked_for_raises(side, caplog):
+    def refuse(*args, **options):
+        raise redis.exceptions.ConnectionError("Connection refused")
+
+    side.catalog._leaf_create = refuse
+    with caplog.at_level(logging.ERROR, logger=LOGGER):
+        with pytest.raises(redis.exceptions.ConnectionError):
+            side.catalog.create_leaf_if_absent(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW)
+
+    assert side.client.get(LEAF) is None
+
+
+def _created(side, lock=TOKEN):
+    side.put(None, ROOTS["a root"], lock=lock)
+    side.catalog.create_leaf_if_absent(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW)
+    side.trips.clear()
+
+
+def test_the_entry_a_failed_first_write_created_is_removed(side):
+    _created(side)
+
+    assert side.catalog.remove_created_leaf(ORG, LAKE, TABLE, FIRST, TOKEN) is True
+
+    assert side.trips == [("EVALSHA", (LEAF, LOCK))], "compared and removed in one script"
+    left = side.state()
+    assert LEAF not in left
+    assert left[LOCK] == TOKEN and json.loads(left[ROOT])["version"] == 3
+
+
+@pytest.mark.parametrize("held_by", sorted(LOCKS))
+def test_it_is_not_removed_by_a_writer_that_does_not_hold_the_lock(side, held_by):
+    """Another writer may have read it, and be building on it."""
+    _created(side, lock=LOCKS[held_by])
+    before = side.state()
+
+    assert side.catalog.remove_created_leaf(ORG, LAKE, TABLE, FIRST, TOKEN) is False
+
+    assert side.state() == before
+
+
+@pytest.mark.parametrize("token", [None, ""])
+def test_it_is_not_removed_without_a_token(side, token):
+    _created(side, lock="")
+    before = side.state()
+
+    assert side.catalog.remove_created_leaf(ORG, LAKE, TABLE, FIRST, token) is False
+
+    assert side.state() == before
+
+
+def test_an_entry_that_has_been_committed_to_is_not_removed(side):
+    """The lock is this writer's, and the entry names another snapshot: a
+    commit, by whoever, since the table was created."""
+    _created(side)
+    side.catalog.commit_leaf_and_bump_root(ORG, LAKE, TABLE, SNAPSHOT, PATH, now_ms=NOW,
+                                           lock_token=TOKEN, expected_version=0)
+    before = side.state()
+
+    assert side.catalog.remove_created_leaf(ORG, LAKE, TABLE, FIRST, TOKEN) is False
+
+    assert side.state() == before
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_no_other_entry_is_removed(side, leaf):
+    side.put(LEAVES[leaf], ROOTS["a root"])
+    before = side.state()
+
+    assert side.catalog.remove_created_leaf(ORG, LAKE, TABLE, FIRST, TOKEN) is False
+
+    assert side.state() == before
+
+
+def test_a_removal_redis_cannot_be_asked_for_raises(side):
+    _created(side)
+
+    def refuse(*args, **options):
+        raise redis.exceptions.ConnectionError("Connection refused")
+
+    side.catalog._leaf_remove_created = refuse
+    with pytest.raises(redis.exceptions.ConnectionError):
+        side.catalog.remove_created_leaf(ORG, LAKE, TABLE, FIRST, TOKEN)
+
+    assert json.loads(side.client.get(LEAF))["path"] == FIRST
+
+
+# ---------------------------------------------------------------------------
+# The errors cross a process boundary
+# ---------------------------------------------------------------------------
+
+def test_the_errors_of_a_write_can_be_pickled():
+    """An error raised in a worker process reaches its parent pickled, and one
+    that is made from more than its message has to say what it is made of."""
+    import pickle
+
+    from supertable.errors import CommitOutcomeUnknownError, RowsWithoutRowIdError
+
+    for error in (LockLostError(ORG, LAKE, TABLE),
+                  SnapshotSupersededError(ORG, LAKE, TABLE, expected_version=4, found_version=5),
+                  CommitOutcomeUnknownError(ORG, LAKE, TABLE, PATH),
+                  RowsWithoutRowIdError(ORG, LAKE, TABLE, 3)):
+        again = pickle.loads(pickle.dumps(error))
+        assert type(again) is type(error) and str(again) == str(error)
+        assert vars(again) == vars(error)

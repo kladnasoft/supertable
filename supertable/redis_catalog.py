@@ -18,7 +18,7 @@ try:
 except ImportError:  # pragma: no cover
     from redis_connector import RedisConnector, RedisOptions
 
-from supertable.errors import LockLostError
+from supertable.errors import LockLostError, SnapshotSupersededError
 from supertable.locking.redis_lock import RedisLocking
 from supertable.rbac.permissions import RoleType as _RoleType
 from supertable import redis_keys as RK
@@ -26,6 +26,18 @@ from supertable import redis_keys as RK
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+class LeafPayloadNotStorable(redis.ResponseError):
+    """A snapshot the catalog entry cannot hold: it has a number that is not
+    finite, whose text is not JSON.
+
+    Raised before anything is sent to Redis, so nothing was published and the
+    entry is as it was.  A ``redis.ResponseError``, as it was before it had a
+    name of its own: the script raised that for such a payload when it still
+    encoded it.  The writers answer by storing an entry without payload, which
+    readers follow to the snapshot file.
+    """
 
 
 #: The clock ``_runs_read_only_scripts`` reads, so that a test can move it.
@@ -299,13 +311,10 @@ return new_version
     # set_leaf_payload_cas is the script's only caller and sends what
     # json.dumps made, with allow_nan=False, which is always JSON.  (An empty
     # text is stored as {}, as the old script stored what it could not decode.)
-    _LUA_LEAF_PAYLOAD_CAS_SET = """
-local key = KEYS[1]
-local payload_json = ARGV[1]
-local new_path = ARGV[2]
-local now_ms = tonumber(ARGV[3])
-
-local old_version = -1
+    # The version of the leaf that is there, as the leaf script reads it.  By
+    # itself so that the fenced commit below compares the version a snapshot
+    # was built from with the one these same lines find.
+    _LUA_LEAF_OLD_VERSION = """local old_version = -1
 local digits = string.match(redis.call('GETRANGE', key, 0, 39), '^{"version":(%d+)[,}]')
 if digits and redis.call('GETRANGE', key, -1, -1) == '}' then
   old_version = tonumber(digits)
@@ -318,7 +327,15 @@ else
     end
   end
 end
-local new_version = old_version + 1
+"""
+
+    _LUA_LEAF_PAYLOAD_CAS_SET = """
+local key = KEYS[1]
+local payload_json = ARGV[1]
+local new_path = ARGV[2]
+local now_ms = tonumber(ARGV[3])
+
+""" + _LUA_LEAF_OLD_VERSION + """local new_version = old_version + 1
 
 if not payload_json or payload_json == '' then
   payload_json = '{}'
@@ -370,19 +387,32 @@ redis.call('SET', key, cjson.encode(doc))
 return doc['version']
 """
 
-    # A commit in one round trip: is the table lock still ours, the leaf, the
-    # root.  They were three calls (a GET of the lock key compared here, then
-    # the two scripts above), and between the first and the second another
-    # writer could take the lock and commit, to be overwritten by this one.
-    # Inside one script nothing comes between: Redis runs a script whole.
+    # A commit in one round trip: is the table lock still ours, is the leaf the
+    # one this snapshot was built from, the leaf, the root.  They were three
+    # calls (a GET of the lock key compared here, then the two scripts above),
+    # and between the first and the second another writer could take the lock
+    # and commit, to be overwritten by this one.  Inside one script nothing
+    # comes between: Redis runs a script whole.
     #
-    # The two scripts above are used as they are, as two functions, so the
-    # leaf and the root this script stores are the ones they store.
+    # The scripts above are used as they are, as functions, so the leaf and the
+    # root this script stores are the ones they store.
     #
     #   KEYS  leaf, root, lock
-    #   ARGV  payload JSON, snapshot path, now in ms, lock token ('' = no check)
-    #   ->    {1, leaf version, root version}, or {0}: the lock key does not
-    #         hold the token, and nothing was written
+    #   ARGV  payload JSON, snapshot path, now in ms, lock token ('' = no
+    #         check), the version of the leaf the snapshot was built from
+    #         ('' = no check), '1' to store the leaf without its payload
+    #   ->    {1, leaf version, root version}, or, with nothing written:
+    #         {0}: the lock key does not hold the token
+    #         {2, leaf version}: the leaf is not at the version given
+    #
+    # The lock says that no other writer is at work now.  The version says
+    # that none was at work since this one read the table: a lock that was
+    # lost and taken by another writer who committed and let go of it is not
+    # held by anyone, and a writer that has lost it does not take it again
+    # under the same token, but a leaf written by something that takes no
+    # lock, or a commit of this writer's own that went through without its
+    # answer arriving and is sent again, shows only here.  The version is read as the leaf script reads it, by
+    # the same lines (``_LUA_LEAF_OLD_VERSION``).
     #
     # Everything that can fail to be read is read before the first write: the
     # lock, the root (once more than the root script needs, for this reason)
@@ -391,9 +421,15 @@ return doc['version']
         "local function commit_leaf(KEYS, ARGV)\n"
         + _LUA_LEAF_PAYLOAD_CAS_SET
         + "\nend\n"
+        + "local function commit_leaf_path(KEYS, ARGV)\n"
+        + _LUA_LEAF_CAS_SET
+        + "\nend\n"
         + "local function bump_root(KEYS, ARGV)\n"
         + _LUA_ROOT_BUMP
         + "\nend\n"
+        + "local function version_of_leaf(key)\n"
+        + _LUA_LEAF_OLD_VERSION
+        + "return old_version\nend\n"
         + """
 local token = ARGV[4]
 if token and token ~= '' then
@@ -401,12 +437,74 @@ if token and token ~= '' then
     return {0}
   end
 end
+local built_from = ARGV[5]
+if built_from and built_from ~= '' then
+  local found = version_of_leaf(KEYS[1])
+  if found ~= tonumber(built_from) then
+    return {2, found}
+  end
+end
 redis.call('GET', KEYS[2])
-local leaf_version = commit_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
+local leaf_version
+if ARGV[6] == '1' then
+  leaf_version = commit_leaf_path({KEYS[1]}, {ARGV[2], ARGV[3]})
+else
+  leaf_version = commit_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
+end
 local root_version = bump_root({KEYS[2]}, {ARGV[3]})
 return {1, leaf_version, root_version}
 """
     )
+
+    # The first entry of a table, stored only when the table has none.
+    #
+    # A table is created by its first writer: an empty snapshot and the entry
+    # that names it.  The entry was stored by the leaf script above, which
+    # replaces whatever is there.  A writer that had found no entry, lost its
+    # lock, and stored its empty one after another writer had created the
+    # table and committed to it, put an empty table in place of that commit.
+    # Stored only over nothing, an entry that came in between stands.
+    #
+    #   KEYS  leaf
+    #   ARGV  payload JSON, snapshot path, now in ms
+    #   ->    the version stored (0), or -1: there is an entry, nothing written
+    _LUA_LEAF_CREATE = (
+        "local function commit_leaf(KEYS, ARGV)\n"
+        + _LUA_LEAF_PAYLOAD_CAS_SET
+        + "\nend\n"
+        + """
+local cur = redis.call('GET', KEYS[1])
+if cur and cur ~= '' then
+  return -1
+end
+return commit_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
+"""
+    )
+
+    # The entry a first write created, removed again when that write failed.
+    # Only by the writer that holds the table's lock, and only while the entry
+    # still names the empty snapshot it was created with: compared and removed
+    # in one script, so that neither an entry another writer has since
+    # committed nor one created by somebody else is ever removed.
+    #
+    #   KEYS  leaf, lock
+    #   ARGV  lock token, the path of the snapshot the entry was created with
+    #   ->    1 removed, 0 left as it is
+    _LUA_LEAF_REMOVE_CREATED = """
+if ARGV[1] == '' or redis.call('GET', KEYS[2]) ~= ARGV[1] then
+  return 0
+end
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+  return 0
+end
+local ok, obj = pcall(cjson.decode, cur)
+if not ok or type(obj) ~= 'table' or obj['path'] ~= ARGV[2] then
+  return 0
+end
+redis.call('DEL', KEYS[1])
+return 1
+"""
 
     # ------------- RBAC Lua scripts ------------- #
 
@@ -678,6 +776,8 @@ return generation
         self._leaf_payload_cas_set = self.r.register_script(self._LUA_LEAF_PAYLOAD_CAS_SET)
         self._root_bump = self.r.register_script(self._LUA_ROOT_BUMP)
         self._leaf_commit_fenced = self.r.register_script(self._LUA_LEAF_COMMIT_FENCED)
+        self._leaf_create = self.r.register_script(self._LUA_LEAF_CREATE)
+        self._leaf_remove_created = self.r.register_script(self._LUA_LEAF_REMOVE_CREATED)
 
         # Distributed locking (delegates to supertable.locking.redis_lock)
         self._locker = RedisLocking(self.r)
@@ -1037,7 +1137,7 @@ return generation
                 json.dumps(payload or {})
             except Exception:
                 return "{}"
-            raise redis.ResponseError(
+            raise LeafPayloadNotStorable(
                 "leaf payload holds a number that is not finite (NaN or Infinity)"
             )
         except Exception:
@@ -1052,6 +1152,8 @@ return generation
             path: str,
             now_ms: Optional[int] = None,
             lock_token: Optional[str] = None,
+            expected_version: Optional[int] = None,
+            path_only: bool = False,
     ) -> Tuple[int, int]:
         """Publish a table's new snapshot in one round trip: lock, leaf, root.
 
@@ -1067,20 +1169,37 @@ return generation
         the lock key holds something else.  Without a *lock_token* nothing is
         checked.
 
-        Raises ``redis.ResponseError``, with nothing sent, for a payload
-        holding a number that is not finite, as ``set_leaf_payload_cas`` does;
-        any other ``redis.RedisError`` is logged and raised.  Everything the
-        script reads it reads before it writes, so an error from Redis leaves
-        the leaf and the root as they were.
+        *expected_version* is the version of the entry the snapshot was built
+        from (``get_leaf(...)["version"]``).  Raises
+        ``SnapshotSupersededError``, with nothing written, when the entry is
+        not at that version any more: something was published since the
+        snapshot was read.  That includes this very commit, sent a second time
+        after the first went through without its answer arriving, so a caller
+        told this reads the entry before it concludes that another writer was
+        there.  Without an *expected_version* nothing is compared.
+
+        *path_only* stores the entry without the payload, as
+        ``set_leaf_path_cas`` does: the way a snapshot is published that the
+        entry cannot hold.  *payload* is not looked at then.
+
+        Raises ``LeafPayloadNotStorable`` (a ``redis.ResponseError``), with
+        nothing sent, for a payload holding a number that is not finite, as
+        ``set_leaf_payload_cas`` does; any other ``redis.RedisError`` is logged
+        and raised.  Everything the script reads it reads before it writes, so
+        an error from Redis leaves the leaf and the root as they were.  An
+        error of the connection says nothing of the kind: the script may have
+        run, and its answer been lost.
         """
         lock_key = RK.lock_leaf(org, sup, simple)
         if lock_token and self._locker.is_known_lost(lock_key, lock_token):
             raise LockLostError(org, sup, simple)
-        payload_json = self._leaf_payload_text(payload)
+        payload_json = "" if path_only else self._leaf_payload_text(payload)
+        built_from = "" if expected_version is None else int(expected_version)
         try:
             reply = self._leaf_commit_fenced(
                 keys=[RK.meta_leaf(org, sup, simple), RK.meta_root(org, sup), lock_key],
-                args=[payload_json, path, int(now_ms or _now_ms()), lock_token or ""],
+                args=[payload_json, path, int(now_ms or _now_ms()), lock_token or "",
+                      built_from, "1" if path_only else ""],
             )
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] commit_leaf_and_bump_root error: {e}")
@@ -1090,7 +1209,83 @@ return generation
                 return int(reply[1] or 0), int(reply[2] or 0)
             if int(reply[0]) == 0:
                 raise LockLostError(org, sup, simple)
+            if int(reply[0]) == 2 and len(reply) == 2:
+                raise SnapshotSupersededError(
+                    org, sup, simple,
+                    expected_version=expected_version, found_version=int(reply[1]),
+                )
         raise redis.ResponseError(f"unexpected reply from the commit script: {reply!r}")
+
+    def create_leaf_if_absent(
+            self,
+            org: str,
+            sup: str,
+            simple: str,
+            payload: Dict[str, Any],
+            path: str,
+            now_ms: Optional[int] = None,
+    ) -> bool:
+        """Store a table's first entry, unless the table has one.
+
+        The entry is what ``set_leaf_payload_cas`` stores over nothing
+        (version 0).  Returns ``True`` when it was stored and ``False`` when
+        an entry was there, which is then left as it is: a table another
+        writer created in the meantime, perhaps with rows by now, is not
+        replaced by an empty one.  Raises ``redis.RedisError`` when Redis
+        could not be asked, and ``LeafPayloadNotStorable`` for a payload the
+        entry cannot hold.
+        """
+        payload_json = self._leaf_payload_text(payload)
+        try:
+            stored = self._leaf_create(
+                keys=[RK.meta_leaf(org, sup, simple)],
+                args=[payload_json, path, int(now_ms or _now_ms())],
+            )
+        except redis.RedisError as e:
+            logger.error(f"[redis-catalog] create_leaf_if_absent error: {e}")
+            raise
+        return int(stored if stored is not None else -1) >= 0
+
+    def remove_created_leaf(self, org: str, sup: str, simple: str, path: str,
+                            lock_token: str) -> bool:
+        """Remove the entry a first write created, when that write has failed.
+
+        Removed only if *lock_token* holds the table's lock and the entry
+        still names *path*, the empty snapshot it was created with; both are
+        compared by the script that removes it.  Returns whether it was
+        removed.  Raises ``redis.RedisError`` when Redis could not be asked.
+        """
+        try:
+            removed = self._leaf_remove_created(
+                keys=[RK.meta_leaf(org, sup, simple), RK.lock_leaf(org, sup, simple)],
+                args=[lock_token or "", path],
+            )
+        except redis.RedisError as e:
+            logger.error(f"[redis-catalog] remove_created_leaf error: {e}")
+            raise
+        return int(removed or 0) == 1
+
+    def get_own_leaf(self, org: str, sup: str, simple: str) -> Optional[Dict]:
+        """The entry of *simple* in this lake's own namespace, or ``None``.
+
+        ``get_leaf`` follows a replica to its source.  A commit writes the
+        lake's own entry, so a writer asking what its commit left there asks
+        this.  Raises when Redis cannot answer.
+        """
+        return self._get_leaf_raw(org, sup, simple)
+
+    def give_up_simple_lock(self, org: str, sup: str, simple: str, token: str) -> bool:
+        """Release the table lock, and say so only when Redis has done it.
+
+        ``release_simple_lock`` answers ``False`` both for a lock that was not
+        this token's and for a Redis that could not be reached.  A writer that
+        gives up a commit whose answer never came needs to tell the two apart:
+        once Redis has run the release, a commit of that writer's still on its
+        way finds the lock gone and writes nothing, so the entry read after
+        that is the outcome.  Returns whether the lock was this token's;
+        raises ``redis.RedisError`` when Redis could not be asked.
+        """
+        return self._locker.release(RK.lock_leaf(org, sup, simple), token, strict=True)
 
     # ------------- Mirror formats (Redis-backed) -------------
 

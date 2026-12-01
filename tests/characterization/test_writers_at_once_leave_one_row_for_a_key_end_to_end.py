@@ -4,11 +4,17 @@ Writers at once on one table leave one row for a key.
 Five writers upsert, delete and compact one table of twelve keys at the same
 time, with thresholds low enough that the deletion vector is checkpointed and
 drained and small files are merged while they run, and two readers read
-beside them.  Every read has at most one row for a key (a reader sees a
-snapshot, never half a write), no writer fails, and what is left at the end
-is consistent: the vector's pairs name live files and rows that are in them,
-row ids are unique and none is above the table's high-water mark, and the
-table reads as the rows the files hold less the ones the vector names.
+beside them.  Every read is the table as one commit left it: the rows the
+files of that commit's snapshot hold, less the ones its vector names, for a
+commit that was the table's at some moment between the read's start and its
+end (a reader sees a snapshot, never half a write, and never nothing in place
+of rows).  No writer fails, and what is left at the end is consistent: the
+vector's pairs name live files and rows that are in them, row ids are unique
+and none is above the table's high-water mark, and the table reads as the
+rows the files hold less the ones the vector names.
+
+A read used to be checked for one thing only, that no key came twice, which
+a read that returned nothing passed.
 
 Each writer reserves its row ids before it has the table's lock, so writers
 that commit in another order than they reserved in give their ids up and
@@ -36,8 +42,12 @@ import dataclasses
 import polars as pl
 import pytest
 
+import json
+
 import supertable.processing as processing
+from supertable import redis_keys as RK
 from supertable.config.settings import settings as real_settings
+from supertable.redis_catalog import RedisCatalog
 from supertable.engine import duckdb as engine_duckdb
 from supertable.data_reader import DataReader, engine
 from supertable.data_writer import DataWriter
@@ -59,6 +69,25 @@ def test_writers_at_once_never_leave_two_rows_for_a_key(seed, readers_on, monkey
     sup = f"cc_{uuid.uuid4().hex[:10]}"
     SuperTable(sup, ORG)
     rng0 = random.Random(seed)
+
+    # Every commit of the table, by the version it gave the catalog entry:
+    # the snapshot it published.  Version 0 is the empty table a first write
+    # creates.
+    committed = {0: {"resources": [], "tombstone": None}}
+    real_commit = RedisCatalog.commit_leaf_and_bump_root
+
+    def recording_commit(catalog, org, lake, simple, payload, path, **options):
+        versions = real_commit(catalog, org, lake, simple, payload, path, **options)
+        if lake == sup and simple == T:
+            committed[versions[0]] = json.loads(json.dumps(payload))
+        return versions
+
+    monkeypatch.setattr(RedisCatalog, "commit_leaf_and_bump_root", recording_commit)
+    leaf_key = RK.meta_leaf(ORG, sup, T)
+    client = RedisCatalog().r
+
+    def entry_version() -> int:
+        return int(json.loads(client.get(leaf_key))["version"])
     DataWriter(super_name=sup, organization=ORG).configure_table(
         role_name=ROLE, simple_name=T, max_memory_chunk_size=rng0.choice([1024, 65536]),
         max_overlapping_files=rng0.choice([3, 5, 100]), max_tombstone_rows=rng0.choice([2, 8, 1_000_000]))
@@ -90,14 +119,20 @@ def test_writers_at_once_never_leave_two_rows_for_a_key(seed, readers_on, monkey
         except BaseException as e:       # noqa: BLE001
             errors.append(f"writer {n}: {e!r}")
 
+    reads = []                       # (version before, version after, the rows read)
+
     def reader():
         try:
             while not stop.is_set():
+                before = entry_version()
                 frame, status, message = DataReader(
                     super_name=sup, organization=ORG, query=f"SELECT k, val FROM {T}",
                 ).execute(role_name=ROLE, engine=engine.DUCKDB)
+                after = entry_version()
                 assert str(status).endswith("OK"), message
                 keys = frame["k"].to_list()
+                with lock:
+                    reads.append((before, after, sorted(zip(keys, frame["val"].to_list()))))
                 twice = sorted({k for k in keys if keys.count(k) > 1})
                 if twice:
                     errors.append(f"a read saw keys twice: {twice} in {sorted(zip(keys, frame['val'].to_list()))}")
@@ -117,6 +152,33 @@ def test_writers_at_once_never_leave_two_rows_for_a_key(seed, readers_on, monkey
     assert errors == [], errors[:3]
 
     st = SimpleTable(SuperTable(sup, ORG), T)
+
+    # Every read is the table of one commit it ran beside.
+    of_commit = {}
+
+    def rows_of(version):
+        if version not in of_commit:
+            snapshot = committed[version]
+            gone = set()
+            for part in processing.tombstone_parts(snapshot.get("tombstone")):
+                gone |= set(pl.from_arrow(st.storage.read_parquet(part))["__rowid__"].to_list())
+            rows = []
+            for resource in snapshot.get("resources") or []:
+                held = pl.from_arrow(st.storage.read_parquet(resource["file"]))
+                rows.extend((k, v) for rid, k, v in zip(
+                    held["__rowid__"].to_list(), held["k"].to_list(), held["val"].to_list())
+                    if rid not in gone)
+            of_commit[version] = sorted(rows)
+        return of_commit[version]
+
+    assert sorted(committed) == list(range(len(committed))), "every commit was seen"
+    assert len(reads) >= 4, "the readers read"
+    assert any(rows for _b, _a, rows in reads), "and not nothing every time"
+    for before, after, rows in reads:
+        assert any(rows == rows_of(version) for version in range(before, after + 1)), (
+            f"a read between versions {before} and {after} returned {rows}, "
+            f"which no commit of that time left: {[rows_of(v) for v in range(before, after + 1)]}")
+
     snap, _ = st.get_simple_table_snapshot()
     ids, rows = [], []
     physical = {}

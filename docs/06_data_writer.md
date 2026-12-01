@@ -97,7 +97,7 @@ result = writer.write(
 
 The input supplies keys; it is not inserted. Rows already in the deletion vector are excluded from the reported new deletion count.
 
-With `delete_only=True` and `overwrite_columns=[]`, the implementation scans existing resources for every row ID to delete. Input rows do not narrow this operation. For example, a typed empty Arrow table can be supplied to clear visible rows while retaining table metadata:
+With `delete_only=True` and `overwrite_columns=[]`, every data file leaves the table and the deletion vector with them. No file is opened. Input rows do not narrow this operation. The reported deletion count is the row count of the table's files less the rows the vector already named. For example, a typed empty Arrow table can be supplied to clear visible rows while retaining table metadata:
 
 ```python
 result = writer.write(
@@ -109,7 +109,9 @@ result = writer.write(
 )
 ```
 
-The all-row scan skips files without `__rowid__` (data written before row IDs existed cannot be tombstoned by ID). A resource that cannot be read, or is not in the storage, fails the call and nothing is committed.
+Deleting every row used to tombstone the rows one by one, which read every file for its row IDs and left in the table every row that has none: after a delete of everything that reported success, the rows of files written before row IDs existed were still read. Dropping the files needs nothing of them, so a file that is damaged or gone from the storage leaves the table like any other.
+
+A delete or an upsert by key names the rows it removes by their row ID. A matching row that has none (a file written by a release before 2.3.0, or such rows after a merge) cannot be named, and the write is refused with `RowsWithoutRowIdError` before anything is written: it used to report success and leave the row, and an upsert left the old row beside the new one. Such a table is brought up to date by reading it, deleting every row, and writing it back.
 
 ## Validation and permissions
 
@@ -129,15 +131,34 @@ The writer overwrites incoming `__rowid__` and `__timestamp__` columns for inser
 6. Write new data and tombstone artifacts. When data is inserted, those two branches run concurrently in a two-worker executor.
 7. Reclaim fully dead files when new deletion pairs produced a combined vector. Apply tombstone and small-file compaction when their thresholds are reached.
 8. Rebuild statistics for the resulting live resources and write the next snapshot JSON, predecessor pointer, lineage, and row-ID watermark.
-9. Publish in one script: compare the lock token, set the Redis leaf payload and increment the root version (`RedisCatalog.commit_leaf_and_bump_root`). When that script is not to be had (a catalog without it, a failure of the call, a snapshot the leaf cannot hold) the three steps are taken as before: check lock ownership, publish the leaf payload (falling back to a path-only leaf if publication raises), then increment the root version.
+9. Publish in one script: compare the lock token, compare the version of the catalog entry the snapshot was built from, set the Redis leaf payload and increment the root version (`RedisCatalog.commit_leaf_and_bump_root`). A snapshot the leaf cannot hold (a number that is not finite) is published by the same script as a path-only leaf. See [what a failed commit means](#what-a-failed-commit-means).
 10. Refresh the schema/table-name cache and read the lake's mirror formats in one round trip (`RedisCatalog.store_schema_and_read_mirrors`), then invoke the mirrors that read named. Release the lock in `finally`.
 11. Enqueue monitoring, notify quality scheduling, and emit the audit event through separate best-effort calls.
 
-A write to a table that exists makes 9 round trips to Redis, 8 with monitoring off: the access check (the role and the lake's root for the read-only guard, in one script); the row-ID reservation; the lock; the root and the table's entry; the commit (lock token, leaf and root in one script); the schema, table name and mirror formats together; the lock release; and the monitoring record. A delete-only write reserves no row IDs and makes one fewer; auditing and a data-quality schedule, when switched on, add their own. A write that has to reserve its row IDs again above the table's high-water mark makes one more (two when the counter is behind the mark): this is a writer that reserved before another writer and committed after it, or a counter that was lost. The access check's script is sent as a read (`EVAL_RO`), a command of Redis 7 and later: on an older Redis the check makes its five reads one by one and a write makes 13 round trips (12). `tests/characterization/test_the_round_trips_of_a_write_to_redis.py` pins the sequence.
+A write to a table that exists makes 9 round trips to Redis, 8 with monitoring off: the access check (the role and the lake's root for the read-only guard, in one script); the row-ID reservation; the lock; the root and the table's entry; the commit (lock token, entry version, leaf and root in one script); the schema, table name and mirror formats together; the lock release; and the monitoring record. A delete-only write reserves no row IDs and makes one fewer; auditing and a data-quality schedule, when switched on, add their own. A write that has to reserve its row IDs again above the table's high-water mark makes one more (two when the counter is behind the mark): this is a writer that reserved before another writer and committed after it, or a counter that was lost. The access check's script is sent as a read (`EVAL_RO`), a command of Redis 7 and later: on an older Redis the check makes its five reads one by one and a write makes 13 round trips (12). `tests/characterization/test_the_round_trips_of_a_write_to_redis.py` pins the sequence.
 
-The leaf update and the root increment are one script, together with the comparison of the lock token. Storage writes, mirrors, and observability calls are outside it: publication as a whole is not one transaction. Errors before publication can leave unreferenced files. A failure after leaf publication can leave visible data even if the call raises. Mirror and observability failures are logged or suppressed after the native data update.
+The leaf update and the root increment are one script, together with the two comparisons. Storage writes, mirrors, and observability calls are outside it: publication as a whole is not one transaction. Errors before publication can leave unreferenced files. Mirror and observability failures are logged or suppressed after the native data update.
 
-The lock manager renews acquired leases with a background heartbeat. Ownership is verified by the script that publishes: a token that no longer holds the lock, or whose loss the heartbeat recorded, raises `LockLostError` and nothing is published. In the three-step fallback the writer's ownership check raises `LockLostError` only when it receives an explicit `False`; the normal verifier returns `False` on Redis errors; if a verifier itself raises, the writer logs the exception and publication proceeds; and ownership verification and publication are separate calls. See [locking](08_locking.md) and [catalog](05_redis_catalog.md).
+A first write creates its table (an empty snapshot and the entry naming it) before it writes data. The entry is stored only over nothing (`RedisCatalog.create_leaf_if_absent`): a table another writer created in the meantime, perhaps with rows by now, is not replaced by an empty one. When the first write fails, the entry is removed again, by one script and only while this writer's token holds the table lock and the entry still names that empty snapshot (`remove_created_leaf`), so a name that was no table before a failed write is no table after it. A writer that no longer has the lock leaves the empty table in place: another writer may be building on it.
+
+### What a failed commit means
+
+The lock manager renews acquired leases with a background heartbeat. Ownership is verified by the script that publishes, and so is the table's state: the commit names the version of the catalog entry its snapshot was built from.
+
+| Raised | What happened |
+| --- | --- |
+| `LockLostError` | The lock key does not hold this writer's token, or the heartbeat recorded its loss. Nothing was published. |
+| `SnapshotSupersededError` (a `LockLostError`) | The entry is not at the version the snapshot was built from: something was published since this writer read the table. Nothing was published. |
+| an error of Redis or of the connection | Nothing was published, and Redis was asked. |
+| `CommitOutcomeUnknownError` | The commit got no answer and Redis could not be asked afterwards. The snapshot may be the table's. `snapshot_path` names it: read the table before writing the same rows again. |
+
+A commit that got no answer (a connection or timeout error) is sent again, up to four times within a second and a half, by the same script and under the same comparisons. That is safe because of the version: had an earlier sending run, the entry is one version on and the next is refused, and the writer then reads the entry, which names the snapshot it holds. A write whose snapshot is named there returns normally.
+
+Once a sending has gone without an answer, a commit can still be on its way in a connection the writer has closed. From then on the writer concludes nothing while it holds the lock: whatever ends the attempts (the last one unanswered too, the lock reported lost, an error of Redis), it releases the lock first and reads the table after, so a commit that arrives late finds the lock gone and writes nothing. "Published" is read from the table's entry and the snapshots it leads back to: the entry names this write's snapshot, or a snapshot that was built on it (each snapshot names its predecessor), which is the case when the lock went to another writer after the commit was in. Without that, such a write raised `LockLostError` with its rows in the table.
+
+A write that turns out to be published after its lock was released returns normally, and leaves the schema record and the mirrors to the next write: those are written under the lock, and a mirror removes the files its snapshot does not name.
+
+The commit used to be followed, when it failed, by three separate calls (read the lock, set the leaf, increment the root). Between the first two another writer could take the lock and commit, and was overwritten; and a root increment that failed after the leaf was set raised from a write whose rows were already visible. The three calls remain only for a catalog object that has no commit script (a test double, or a catalog built without it) and for a call without a lock token. See [locking](08_locking.md) and [catalog](05_redis_catalog.md).
 
 ## Overwrite matching and Parquet output
 

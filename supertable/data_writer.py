@@ -12,11 +12,19 @@ import re
 
 import polars
 import pyarrow.parquet as pq
+import redis
 from polars import DataFrame
 
 from supertable.config.defaults import logger
 from supertable.config.settings import settings
-from supertable.errors import LockLostError, SuperTableNotFoundError, TableNotFoundError
+from supertable.errors import (
+    CommitOutcomeUnknownError,
+    LockLostError,
+    RowsWithoutRowIdError,
+    SnapshotSupersededError,
+    SuperTableNotFoundError,
+    TableNotFoundError,
+)
 from supertable.monitoring.partitions import MONITORING_SINK_TABLES
 from supertable.monitoring_writer import MonitoringWriter  # async monitoring
 from supertable.super_table import SuperTable
@@ -55,9 +63,14 @@ from supertable.processing import (
 )
 from supertable.rbac.access_control import check_write_access  # noqa: F401
 from supertable.odata import row_identity
-from supertable.redis_catalog import RedisCatalog
+from supertable.redis_catalog import LeafPayloadNotStorable, RedisCatalog
 from supertable.mirroring.mirror_formats import MirrorFormats
 from supertable.audit import emit as _audit_emit, EventCategory, Actions, Severity, make_detail
+
+
+class _LeftToTheNextWrite(Exception):
+    """Raised and caught inside ``DataWriter.write`` to pass over a step that
+    is made under the table lock, when the lock is not held any more."""
 
 
 def _safe_json(obj):
@@ -185,27 +198,69 @@ class DataWriter:
                 simple_name,
             )
 
+    #: How many times a commit that got no answer is sent, and how long is
+    #: waited before each sending after the first.  The table lock is held all
+    #: the while (its heartbeat renews it as long as Redis can be reached), so
+    #: the waits are short: a second and a half in all, for a connection that
+    #: is being made again.
+    _COMMIT_ATTEMPTS = 4
+    _COMMIT_PAUSES_S = (0.1, 0.4, 1.0)
+
+    #: Errors that are no answer: the commit may have reached Redis and run,
+    #: or not.  Anything else Redis said itself, and then nothing is on its way.
+    _NO_ANSWER = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError,
+                  ConnectionError, TimeoutError, OSError)
+
+    #: What ``_publish_snapshot`` returns when the snapshot is the table's and
+    #: the table lock is not this writer's any more: it was given up to learn
+    #: what became of the commit, or had been lost by the time the commit
+    #: turned out to be in.  The steps that follow a commit under the lock
+    #: (the schema record, the mirrors) are left to the next write then.
+    PUBLISHED_WITHOUT_THE_LOCK = "published, without the lock"
+
+    #: How far back the table's snapshots are followed to find the one a write
+    #: published (``_was_published``): each step past the first is a read of a
+    #: snapshot file.
+    _PUBLISHED_CHAIN_STEPS = 64
+
     def _publish_snapshot(self, simple_name: str, token, snapshot: dict,
-                          snapshot_path: str, lp, profiler=None) -> None:
+                          snapshot_path: str, lp, profiler=None, base_version=None,
+                          base_path=None):
         """Make *snapshot* the table's current one: lock check, leaf, root bump.
 
-        One round trip to Redis where there were three.  The catalog's
-        ``commit_leaf_and_bump_root`` has Redis compare the lock token, set
-        the leaf and bump the root in one script, which also closes the gap
-        ``_assert_lock_still_held`` describes: nothing can take the lock
-        between the check and the commit.  ``LockLostError`` means what it
-        meant, and nothing was published.
+        One round trip to Redis.  The catalog's ``commit_leaf_and_bump_root``
+        has Redis compare the lock token, compare the version of the entry the
+        snapshot was built from (*base_version*), set the leaf and bump the
+        root in one script, so nothing can take the lock, or publish, between
+        the checks and the commit.  ``LockLostError`` means what it meant, and
+        nothing was published.
 
-        The three calls remain, as the way to publish when the one script is
-        not to be had: a catalog that predates it or a test double (anything
-        whose answer is not the two versions the script returns), a write
-        without a lock token, and a failure of the call itself.  That last
-        case covers the snapshot the leaf cannot hold (a number that is not
-        finite), which is refused before anything is sent and then stored as
-        a path-only leaf, as before.  The script reads all it reads before it
-        writes, so after an error from Redis nothing was half done; should the
-        error have come after it finished, the three calls publish the same
-        snapshot once more.
+        A commit that fails is never followed by the three calls it replaced
+        (lock check, leaf, root, each by itself).  They were: after an error
+        the writer read the lock, and then set the leaf whatever had happened
+        to the lock since, which let a writer that had lost it overwrite the
+        commit of the one that had taken it; and a root bump that failed after
+        the leaf was set raised from a write whose rows were already there to
+        be read, to be written a second time by whoever tried again.  Now
+        (``_commit_in_one_script``) the same script is sent again when there
+        was no answer, and what became of a commit is read from the table's
+        entry and the snapshots it leads back to (``_was_published``;
+        *base_path* is the snapshot this one was built from): a write returns
+        when its snapshot was published, raises when it was not, and says so
+        (``CommitOutcomeUnknownError``) in the one case where that could not
+        be read.
+
+        A snapshot the entry cannot hold (a number that is not finite) is
+        published by the same script as an entry without payload, which
+        readers follow to the snapshot file.
+
+        The three calls remain for a catalog that has no such script: one
+        that predates it, or a test double (anything whose answer is not the
+        two versions the script returns), and for a write without a lock
+        token.
+
+        Returns ``None``, or ``PUBLISHED_WITHOUT_THE_LOCK`` when the snapshot
+        is published and this writer no longer holds the table's lock.
         """
         org, sup = self.super_table.organization, self.super_table.super_name
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -213,23 +268,18 @@ class DataWriter:
 
         in_one_script = getattr(self.catalog, "commit_leaf_and_bump_root", None) if token else None
         if callable(in_one_script):
-            versions = None
             with p.span("redis.set_leaf"):
-                try:
-                    versions = in_one_script(
-                        org, sup, simple_name, snapshot, snapshot_path,
-                        now_ms=now_ms, lock_token=token,
-                    )
-                except LockLostError:
-                    raise
-                except Exception as e:
-                    logger.debug(lp(f"one-script commit not done, publishing in three steps: {e}"))
-            if type(versions) is tuple and len(versions) == 2:
+                published = self._commit_in_one_script(
+                    in_one_script, simple_name, token, snapshot, snapshot_path,
+                    now_ms, base_version, base_path, lp,
+                )
+            if published:
                 # The root was bumped by the same script; the span is kept so
                 # that a write still reports both timings.
                 with p.span("redis.bump_root"):
                     pass
-                return
+                return (self.PUBLISHED_WITHOUT_THE_LOCK
+                        if published is self.PUBLISHED_WITHOUT_THE_LOCK else None)
 
         # --- The three steps -------------------------------------------------
         self._assert_lock_still_held(simple_name, token, lp)
@@ -247,6 +297,246 @@ class DataWriter:
 
         with p.span("redis.bump_root"):
             self.catalog.bump_root(org, sup, now_ms=now_ms)
+        return None
+
+    def _commit_in_one_script(self, commit, simple_name: str, token, snapshot: dict,
+                              snapshot_path: str, now_ms: int, base_version, base_path, lp):
+        """Publish with the catalog's one script; true once the snapshot is in.
+
+        ``True`` when it is published and the lock is still this writer's,
+        ``PUBLISHED_WITHOUT_THE_LOCK`` when it is published and the lock is
+        not.  ``False`` only for a catalog whose answer is not the script's (a
+        test double), which the caller then publishes to in three steps.
+        Every other way out is an exception, and each says what became of the
+        write:
+
+        * ``LockLostError`` and ``SnapshotSupersededError``: Redis refused,
+          nothing was published;
+        * the error of Redis or of the connection: nothing was published, and
+          Redis was asked;
+        * ``CommitOutcomeUnknownError``: the commit was sent and what became
+          of it could not be read.
+
+        A commit that got no answer is sent again, up to ``_COMMIT_ATTEMPTS``
+        times.  That is safe because of what the script compares: if the first
+        one ran, the entry is no longer at the version the snapshot was built
+        from and the second is refused, and the entry then names this
+        snapshot, which is how the refusal is told from another writer's
+        commit.  (The client library may send a command again by itself, with
+        the same result.)
+
+        Once a sending has gone without an answer, a commit can be on its
+        way in a connection this side has closed.  From then on nothing is
+        concluded while the lock is held: whatever ends the attempts (the last
+        one unanswered too, the lock reported lost, an error of Redis), the
+        lock is given up first and the table read after
+        (``_settle_unanswered_commit``).  A commit that arrives after the
+        release finds the lock gone and writes nothing, so what is read then
+        is the outcome and not a moment of it.
+        """
+        org, sup = self.super_table.organization, self.super_table.super_name
+        options = {"now_ms": now_ms, "lock_token": token}
+        if type(base_version) is int:
+            options["expected_version"] = base_version
+        unanswered = None           # the last error that was no answer
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                versions = commit(org, sup, simple_name, snapshot, snapshot_path, **options)
+            except LockLostError as refused:
+                # Redis answered (or the heartbeat had): this call published
+                # nothing.  One before it may have, its answer lost.
+                if unanswered is not None:
+                    return self._settle_unanswered_commit(
+                        simple_name, token, snapshot_path, base_path, refused, lp)
+                if not isinstance(refused, SnapshotSupersededError):
+                    raise
+                # Refused for the entry's version on the first sending: another
+                # writer's commit, or this very commit sent twice by the client.
+                published = self._was_published(simple_name, snapshot_path, base_path, lp)
+                if published is True:
+                    logger.info(lp("the commit was in: its answer had been lost"))
+                    return True
+                if published is None:
+                    raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from refused
+                raise
+            except LeafPayloadNotStorable:
+                # Refused before anything was sent: the entry cannot hold this
+                # snapshot.  Published as an entry without payload, by the same
+                # script and under the same two checks.
+                if options.get("path_only"):
+                    raise
+                options["path_only"] = True
+                attempt -= 1
+                continue
+            except Exception as error:   # noqa: BLE001 - each kind is told apart below
+                if isinstance(error, self._NO_ANSWER):
+                    unanswered = error
+                    if attempt < self._COMMIT_ATTEMPTS:
+                        logger.warning(lp(
+                            f"commit got no answer ({error!s}); sending it again "
+                            f"({attempt + 1} of {self._COMMIT_ATTEMPTS})"))
+                        time.sleep(self._COMMIT_PAUSES_S[
+                            min(attempt, len(self._COMMIT_PAUSES_S)) - 1])
+                        continue
+                    return self._settle_unanswered_commit(
+                        simple_name, token, snapshot_path, base_path, error, lp)
+                if unanswered is not None:
+                    return self._settle_unanswered_commit(
+                        simple_name, token, snapshot_path, base_path, error, lp)
+                # Redis said no in its own words, or the call failed on this
+                # side, and no sending went unanswered: nothing is on its way.
+                # The script writes the leaf and then the root, so the entry
+                # is read all the same.
+                published = self._was_published(simple_name, snapshot_path, base_path, lp)
+                if published is True:
+                    logger.warning(lp(
+                        f"the commit is in although it reported an error ({error!s}); "
+                        f"bumping the root"))
+                    try:
+                        self.catalog.bump_root(org, sup, now_ms=now_ms)
+                    except Exception as bump_error:   # noqa: BLE001 - the snapshot is published
+                        logger.error(lp(f"root not bumped after the commit: {bump_error!s}"))
+                    return True
+                raise
+            else:
+                if type(versions) is tuple and len(versions) == 2:
+                    return True
+                return False
+
+    def _settle_unanswered_commit(self, simple_name: str, token, snapshot_path: str,
+                                  base_path, error: BaseException, lp):
+        """What became of a commit of which one sending got no answer.
+
+        The lock is given up first: once Redis has released it (or has said
+        that it was not this writer's any more), a commit still on its way
+        finds the lock gone and writes nothing, and the table read after that
+        does not change again on this write's account.  Returns
+        ``PUBLISHED_WITHOUT_THE_LOCK`` when the snapshot was published after
+        all, raises *error* when it was not, and ``CommitOutcomeUnknownError``
+        when Redis could not be asked.
+        """
+        org, sup = self.super_table.organization, self.super_table.super_name
+        give_up = getattr(self.catalog, "give_up_simple_lock", None)
+        try:
+            if not callable(give_up):
+                raise TypeError("the catalog cannot say whether it released the lock")
+            give_up(org, sup, simple_name, token)
+        except Exception as release_error:   # noqa: BLE001 - whatever it is, nobody knows
+            logger.error(lp(
+                f"a sending of the commit got no answer (last: {error!s}) and the lock could "
+                f"not be given up ({release_error!s}): the outcome is not known"))
+            raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from error
+        published = self._was_published(simple_name, snapshot_path, base_path, lp)
+        if published is True:
+            logger.warning(lp(
+                f"the commit is in although a sending of it got no answer (last: {error!s})"))
+            return self.PUBLISHED_WITHOUT_THE_LOCK
+        if published is None:
+            raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from error
+        raise error
+
+    def _was_published(self, simple_name: str, snapshot_path: str, base_path, lp):
+        """Whether *snapshot_path* was published: it is the table's snapshot,
+        or the table's snapshot was built on it.
+
+        ``True`` or ``False`` as Redis and the snapshots have it; ``None``
+        when that could not be read (Redis out of reach, a snapshot file that
+        cannot be read, a catalog that has no such read).
+
+        A snapshot's file name is made for one write, so an entry that names
+        it was written by that write's commit and by nothing else.  An entry
+        that names another snapshot does not say that the commit failed: the
+        lock may have gone to another writer after the commit was in, and
+        that writer has built its snapshot on this one and published it.
+        Each snapshot names the one it was built from, so the table's
+        snapshots are followed back from the entry until this one is met (it
+        was published) or *base_path*, the one this write was built from, is
+        (it was not: the table moved on from there without it).  Without a
+        *base_path* only the entry itself is looked at.
+        """
+        org, sup = self.super_table.organization, self.super_table.super_name
+        read = getattr(self.catalog, "get_own_leaf", None)
+        try:
+            if not callable(read):
+                return None
+            entry = read(org, sup, simple_name)
+        except Exception as e:   # noqa: BLE001 - whatever it is, the entry was not read
+            logger.warning(lp(f"the table's entry could not be read after the commit: {e!s}"))
+            return None
+        if entry is None:
+            return False
+        if not isinstance(entry, dict):
+            return None
+        path = entry.get("path")
+        if path == snapshot_path:
+            return True
+        if base_path is None or path == base_path:
+            return False
+        held = entry.get("payload") if isinstance(entry.get("payload"), dict) else None
+        for _step in range(self._PUBLISHED_CHAIN_STEPS):
+            if held is None:
+                try:
+                    held = self.super_table.storage.read_json(path)
+                except Exception as e:   # noqa: BLE001 - not read, so not known
+                    logger.warning(lp(f"snapshot {path} could not be read after the commit: {e!s}"))
+                    return None
+            previous = held.get("previous_snapshot") if isinstance(held, dict) else None
+            if previous == snapshot_path:
+                return True
+            if not previous or previous == base_path:
+                return False
+            path, held = previous, None
+        return None
+
+    def _take_back_created_table(self, simple_name: str, created_snapshot_path: str,
+                                 token, lp) -> None:
+        """Remove the table a first write created, when that write has failed.
+
+        A write to a name that is no table creates the table first: an empty
+        snapshot and the catalog entry that names it.  When the write then
+        failed, the entry stayed: a table nobody had written a row to could
+        be read (as empty), where the name was unknown before the write and
+        the write had raised.
+
+        *created_snapshot_path* is the snapshot this writer created the table
+        with (``SimpleTable.created_snapshot_path``: set only by the object
+        that stored the entry).  The entry is removed by one script, only
+        while this writer's token holds the table's lock and the entry still
+        names that snapshot (``RedisCatalog.remove_created_leaf``).  So a
+        table another writer has since written to is never removed, nor one
+        this writer no longer has the lock of: there the empty table stays,
+        as it always did.  Never raises: the failure being reported is the
+        write's.
+        """
+        org, sup = self.super_table.organization, self.super_table.super_name
+        try:
+            remove = getattr(self.catalog, "remove_created_leaf", None)
+            if not callable(remove) or not token:
+                return
+            if remove(org, sup, simple_name, created_snapshot_path, token) is not True:
+                return
+            logger.info(lp("the table this write created is removed again: the write failed"))
+            try:
+                self.super_table.storage.delete(created_snapshot_path)
+            except Exception:
+                pass                  # an unreferenced file, as any failed write leaves
+        except Exception as e:   # noqa: BLE001 - the write's own failure is what is raised
+            logger.warning(lp(f"the table this write created could not be removed: {e!s}"))
+
+    @staticmethod
+    def _files_that_stay(snapshot: dict, removed) -> list:
+        """The data files of *snapshot* that a write leaves in the table, as
+        ``[(path, size in bytes)]``: what ``build_stats_file`` describes again
+        when the statistics before this write cannot be read."""
+        gone = set(removed or ())
+        stay = []
+        for resource in (snapshot.get("resources") or []):
+            path = resource.get("file") if isinstance(resource, dict) else None
+            if path and path not in gone:
+                stay.append((path, int(resource.get("file_size") or 0)))
+        return stay
 
     def _get_table_config(self, simple_name: str) -> dict:
         """Return table config from local cache, falling back to Redis once."""
@@ -517,6 +807,9 @@ class DataWriter:
         token = None
         result_tuple = None
         stats_payload = None
+        # The empty snapshot of a table this write creates: taken back should
+        # the write fail (``_take_back_created_table``).
+        created_snapshot_path = None
 
         try:
             logger.debug(lp(f"➡️ Starting write(overwrite_cols={overwrite_columns}, compression={compression_level}, newer_than={newer_than}, delete_only={delete_only})"))
@@ -621,7 +914,14 @@ class DataWriter:
                 simple_table = SimpleTable(
                     self.super_table, simple_name, create_if_missing=True,
                 )
+                # The snapshot the table was created with, when it was this
+                # object that created it (and not another writer meanwhile).
+                created = getattr(simple_table, "created_snapshot_path", None)
+                created_snapshot_path = created if isinstance(created, str) else None
             last_simple_table, last_simple_table_path = simple_table.get_simple_table_snapshot()
+            # The version of the catalog entry that snapshot was read from: the
+            # commit names it, and Redis publishes only over that very entry.
+            base_entry_version = getattr(simple_table, "snapshot_entry_version", None)
             mark("snapshot")
 
             # --- Row ids above every id the table has handed out ---------------
@@ -724,7 +1024,8 @@ class DataWriter:
                     ))
                 mark("stats_prune")
 
-            # File cache: used only by delete_only's identify_all_rowids below.
+            # File cache: kept for callers that look at it; a delete of every row
+            # opens no file any more (see "delete-all" below).
             file_cache = {}
 
             # --- Overwrite resolution: stale-row filtering + delete-pair -------
@@ -753,6 +1054,12 @@ class DataWriter:
                     )
             if overwrite_columns:
                 pre_filter_count = dataframe.height
+                # Rows that match and have no row id cannot be named in the
+                # deletion vector.  They are counted here and the write is
+                # refused: passed over, a delete reported success with the row
+                # still in the table, and an upsert left the old row beside
+                # the new one.
+                rows_without_rowid: list = []
                 dataframe, resolved_delete_pairs = resolve_overwrite_writes(
                     incoming_df=dataframe,
                     overlapping_files=overlapping_files,
@@ -760,7 +1067,13 @@ class DataWriter:
                     newer_than_col=newer_than,
                     profiler=profiler,
                     dead_rowids=stale_dv_df,
+                    without_rowid=rows_without_rowid,
                 )
+                if rows_without_rowid:
+                    raise RowsWithoutRowIdError(
+                        self.super_table.organization, self.super_table.super_name,
+                        simple_name, sum(int(n) for _file, n in rows_without_rowid),
+                    )
                 # Normalise at the boundary so everything downstream is a frame,
                 # whatever shape the resolver handed back (it returns a frame;
                 # a legacy caller or a test double may still return tuples).
@@ -860,18 +1173,20 @@ class DataWriter:
                 #    resolve_overwrite_writes probe above.  Pairs are a polars
                 #    frame (__file__, __rowid__) all the way through.
                 new_delete_pairs = empty_delete_pairs()
+                # delete-all: no overwrite_columns.  Every file leaves the
+                # table and the vector with them (below, once the vector's
+                # pointer is in hand); no file is opened.  The rows used to
+                # be tombstoned one by one, which read every file of the
+                # table for its row ids and left in the table every row that
+                # has none: the rows of files written before row ids were
+                # still read after a delete of everything that reported
+                # success.
+                delete_all = bool(delete_only and not overwrite_columns)
                 if overwrite_columns:
                     new_delete_pairs = as_delete_pairs(resolved_delete_pairs)
-                elif delete_only:
-                    # delete-all: no overwrite_columns → tombstone every row.
-                    new_delete_pairs = as_delete_pairs(identify_all_rowids(
-                        last_simple_table.get("resources", []),
-                        file_cache=file_cache,
-                        profiler=profiler,
-                    ))
 
                 # Never re-tombstone rows already in the deletion-vector.  The
-                # overlap probe (and identify_all_rowids) scan the *physical*
+                # overlap probe scans the *physical*
                 # files, which still hold logically-deleted rows until
                 # compaction; without this filter every write re-counts those
                 # already-dead rows — inflating ``deleted`` and forcing a
@@ -899,6 +1214,14 @@ class DataWriter:
                         prev_dv_df.select(ROWID_COL), on=ROWID_COL, how="anti",
                     )
                 deleted = new_delete_pairs.height
+                if delete_all:
+                    # Every row the table has: the rows of its files, less the
+                    # ones the vector already names.
+                    deleted = max(0, sum(
+                        int(r.get("rows") or 0)
+                        for r in (last_simple_table.get("resources") or [])
+                        if isinstance(r, dict)
+                    ) - int(last_simple_table.get("tombstone_rows", 0) or 0))
                 mark("identify_deletes")
                 logger.debug(lp(
                     f"step[deletes]: tombstoning {deleted} live row(s) this write "
@@ -998,6 +1321,12 @@ class DataWriter:
                     if combined_tombstone_df is not None
                     else int(last_simple_table.get("tombstone_rows", 0) or 0)
                 )
+                if delete_all:
+                    sunset_files |= {
+                        r.get("file") for r in (last_simple_table.get("resources") or [])
+                        if isinstance(r, dict) and r.get("file")
+                    }
+                    tombstone_path, combined_tombstone_df, tombstone_rows = None, None, 0
                 logger.debug(lp(
                     f"step[tombstone]: deletion-vector now {tombstone_rows} row(s) "
                     f"({'rewritten' if combined_tombstone_df is not None else 'carried forward unchanged'})"
@@ -1287,6 +1616,7 @@ class DataWriter:
                     removed_files=sunset_files,
                     compression_level=compression_level,
                     profiler=profiler,
+                    surviving=lambda: self._files_that_stay(last_simple_table, sunset_files),
                 )
                 stats_rows = (
                     combined_stats_df.height
@@ -1366,15 +1696,34 @@ class DataWriter:
                 # TTL, key evicted, operator DEL), and until this check nothing
                 # told the writer.  Everything written so far is immutable and
                 # unreferenced, so aborting here leaks only harmless garbage.
-                self._publish_snapshot(
+                without_the_lock = self._publish_snapshot(
                     simple_name, token, new_snapshot_dict, new_snapshot_path, lp,
-                    profiler=profiler,
-                )
+                    profiler=profiler, base_version=base_entry_version,
+                    base_path=last_simple_table_path,
+                ) is self.PUBLISHED_WITHOUT_THE_LOCK
                 mark("bump_root")
 
                 # --- Store schema + table name in Redis (permanent, not cache) ---
+                # The schema record and the mirrors describe the table's
+                # current snapshot, and are written under the table lock so
+                # that two writers do not write them in the wrong order (a
+                # mirror removes the files its snapshot does not name).  A
+                # write that is published and no longer has the lock leaves
+                # them to the next write, which writes them for the snapshot
+                # that is current then; only the table's name is recorded.
                 enabled_mirrors = None
+                if without_the_lock:
+                    logger.warning(lp(
+                        "published without the table lock: the schema record and the mirrors "
+                        "are left to the next write"))
+                    try:
+                        self.catalog.r.sadd(RK.meta_table_names(
+                            self.super_table.organization, self.super_table.super_name), simple_name)
+                    except Exception as e:
+                        logger.debug(f"[data-writer] table_names Redis write failed: {e}")
                 try:
+                    if without_the_lock:
+                        raise _LeftToTheNextWrite()
                     schema_raw = new_snapshot_dict.get("schema", {})
                     if isinstance(schema_raw, dict):
                         schema_json = json.dumps(schema_raw, ensure_ascii=False)
@@ -1400,6 +1749,8 @@ class DataWriter:
                     else:
                         self.catalog.r.set(RK.schema(_org, _sup, simple_name), schema_json)
                         self.catalog.r.sadd(RK.meta_table_names(_org, _sup), simple_name)
+                except _LeftToTheNextWrite:
+                    pass
                 except Exception as e:
                     logger.debug(f"[data-writer] schema/table_names Redis write failed: {e}")
 
@@ -1408,12 +1759,16 @@ class DataWriter:
                 # writes failed, or the catalog has no such read) mirroring
                 # reads them itself, as it always did.
                 try:
+                    if without_the_lock:
+                        raise _LeftToTheNextWrite()
                     MirrorFormats.mirror_if_enabled(
                         super_table=self.super_table,
                         table_name=simple_name,
                         simple_snapshot=new_snapshot_dict,
                         **({} if enabled_mirrors is None else {"mirrors": enabled_mirrors}),
                     )
+                except _LeftToTheNextWrite:
+                    pass
                 except Exception as e:
                     logger.error(lp(f"mirroring failed: {e}"))
                 mark("mirror")
@@ -1465,6 +1820,8 @@ class DataWriter:
 
         except Exception as e:
             logger.error(lp(f"write() failed: {e!s}"))
+            if created_snapshot_path:
+                self._take_back_created_table(simple_name, created_snapshot_path, token, lp)
             raise
         finally:
             # Release per-simple lock first
@@ -1717,6 +2074,8 @@ class DataWriter:
             last_simple_table, last_simple_table_path = (
                 simple_table.get_simple_table_snapshot()
             )
+            # As in ``write``: the commit publishes only over this entry.
+            base_entry_version = getattr(simple_table, "snapshot_entry_version", None)
             table_config = self._get_table_config(simple_name)
             files_before = len(last_simple_table.get("resources") or [])
             result["files_before"] = files_before
@@ -1925,6 +2284,8 @@ class DataWriter:
                     new_rows=new_stats_rows,
                     removed_files=all_sunset,
                     compression_level=compression_level,
+                    surviving=lambda: self._files_that_stay(last_simple_table, all_sunset),
+                    verify=True,
                 )
                 last_simple_table["stats_file"] = stats_path
                 last_simple_table["stats_rows"] = (
@@ -1993,18 +2354,24 @@ class DataWriter:
                 # Same hazard as write(): compaction sunsets files, so
                 # committing without the lock can drop a concurrent writer's
                 # resources from the snapshot.
-                self._publish_snapshot(
+                without_the_lock = self._publish_snapshot(
                     simple_name, token, new_snapshot_dict, new_snapshot_path, lp,
-                )
+                    base_version=base_entry_version, base_path=last_simple_table_path,
+                ) is self.PUBLISHED_WITHOUT_THE_LOCK
                 mark("bump_root")
 
                 # --- Mirroring ---------------------------------------------------
+                # Under the table lock only: see ``write``.
                 try:
-                    MirrorFormats.mirror_if_enabled(
-                        super_table=self.super_table,
-                        table_name=simple_name,
-                        simple_snapshot=new_snapshot_dict,
-                    )
+                    if without_the_lock:
+                        logger.warning(lp(
+                            "published without the table lock: the mirrors are left to the next write"))
+                    else:
+                        MirrorFormats.mirror_if_enabled(
+                            super_table=self.super_table,
+                            table_name=simple_name,
+                            simple_snapshot=new_snapshot_dict,
+                        )
                 except Exception as e:
                     logger.error(lp(f"mirroring failed: {e}"))
                 mark("mirror")

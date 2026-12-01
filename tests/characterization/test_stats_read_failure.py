@@ -2,47 +2,35 @@
 
 Mechanism under test
 --------------------
-``build_stats_file`` reads the previous external-stats parquet once to carry it forward
-(processing.py:1735):
+``build_stats_file`` reads the previous external-stats parquet once to carry it forward.
+On the LENIENT default path a failed read returns ``None``.  The new artifact was then
+built from only the current write's rows -- every carried-forward per-file stat was
+dropped, for good: the next write carried the truncated artifact forward, and nothing
+said that most of the table had no statistics any more (an audit of 3.5.9, finding F9).
 
-    prev_df = _read_parquet_safe(prev_stats_path, profiler=p) if prev_stats_path else None
-    ...
-    else:
-        combined = new_df            # prev unreadable -> rebuilt from THIS write only
+The read is still lenient (a write is not failed because its statistics could not be
+read), but what the lost artifact held is now read again from the footers of the files
+that stay in the table, as far as one write may (``_rows_for_files_not_described``).
+The first test below seals that.
 
-On the LENIENT default path a failed read returns ``None``, so the new stats artifact is
-rebuilt from only the current write's rows -- every carried-forward per-file stat is
-dropped.  The sole consumer is stats-driven candidate pruning for overwrite/delete
-(data_writer.py:392-425 -> ``prune_overlapping_files_by_stats``), whose contract is
-one-directional (processing.py:1761-1770): every uncertainty, including a *missing* per-file
-stat, resolves to RETAIN, never to DROP.  A snapshot whose ``stats_file`` is empty simply
-retains all candidates (data_writer.py:417-420).
+A file can still be without statistics: its footer could not be read either, or the
+table is larger than one write describes again.  The sole write-side consumer is
+stats-driven candidate pruning for overwrite/delete (``prune_overlapping_files_by_stats``),
+whose contract is one-directional: every uncertainty, including a *missing* per-file
+stat, resolves to RETAIN, never to DROP.  So a file without statistics can only cause
+MORE files to be scanned, never fewer -- query and delete results stay identical, only
+slower.  The second test seals that, as it always did.
 
-So a stats-read failure can only cause MORE files to be scanned, never fewer -- query and
-delete results stay identical, only slower.
-
-What this test does
--------------------
+What the second test does
+-------------------------
 Lands four keys in four separate data files (so there are carried-forward stats to lose),
-then overwrites one key while a read failure is injected *scoped to the stats object only*.
-That truncates the stats artifact down to just the newly-written file -- the other three
-files are now statless.  It then deletes a key that lives in one of those statless files
-(no injection) and asserts the delete actually took effect: ``deleted == 1`` and the key is
-gone.  Had the pruner treated "no stat entry" as prunable, that file would be dropped from
-the candidate set, the delete would tombstone nothing (``deleted == 0``), and the row would
-survive.
-
-Decision: ACCEPTED, not fixed
------------------------------
-Unlike the deletion-vector reads (Findings #1 and #2), this carry-forward read is left
-LENIENT on purpose.  Making it ``required=True`` would abort a user *data write* on a transient
-stats-read failure -- trading a mere scan slowdown for an availability hit, when the written
-data lands correctly either way and the only cost is reduced pruning.  So Finding #3 is a
-documented, accepted degradation; this test seals that behavior.
-
-Expected to PASS, documenting Finding #3 as an accepted pruning/perf degradation.  (A failure
-would instead mean missing stats can DROP live files from the delete candidate set -- a real
-correctness defect that WOULD force this read to be made required, like the DV reads.)
+then overwrites one key while a read failure is injected for the stats object AND for the
+footers of the data files.  That truncates the stats artifact down to just the newly-written
+file -- the other three files are now statless.  It then deletes a key that lives in one of
+those statless files (no injection) and asserts the delete actually took effect:
+``deleted == 1`` and the key is gone.  Had the pruner treated "no stat entry" as prunable,
+that file would be dropped from the candidate set, the delete would tombstone nothing
+(``deleted == 0``), and the row would survive.
 """
 
 from __future__ import annotations
@@ -96,6 +84,59 @@ def _make_stats_read_fail(delegate):
     return failing
 
 
+def _make_footer_read_fail(delegate):
+    """Wrap ``storage.read_bytes`` so the footer of a data file cannot be read either:
+    the statistics the lost artifact held cannot be made again."""
+    def failing(path):
+        if f"{os.sep}data{os.sep}" in path or "/data/" in path:
+            raise RuntimeError(f"injected footer read failure: {path}")
+        return delegate(path)
+    return failing
+
+
+def _covered_files() -> set:
+    st = SimpleTable(SuperTable(SUPER, ORG), SIMPLE)
+    snap, _ = st.get_simple_table_snapshot()
+    return set(pl.read_parquet(snap["stats_file"])["file_path"].to_list())
+
+
+def _live_files() -> set:
+    st = SimpleTable(SuperTable(SUPER, ORG), SIMPLE)
+    snap, _ = st.get_simple_table_snapshot()
+    return {r["file"] for r in snap["resources"]}
+
+
+def test_a_statistics_file_that_cannot_be_read_is_made_again_from_the_footers():
+    """The statistics of the files before this write were gone for good: the
+    next artifact described the one file this write wrote."""
+    SuperTable(SUPER, ORG)
+    dw = DataWriter(super_name=SUPER, organization=ORG)
+    for g, amt in [("a", 1), ("b", 2), ("c", 3), ("d", 4)]:
+        dw.write(role_name=ROLE, simple_name=SIMPLE, data=_rows([g], [amt]),
+                 overwrite_columns=[KEY])
+    stats_rows_before = _stats_rows()
+    assert _covered_files() == _live_files() and len(_live_files()) == 4
+
+    st_processing._STATS_CACHE.clear()
+    storage = st_processing._get_storage()
+    sentinel = object()
+    saved = storage.__dict__.get("read_parquet", sentinel)
+    storage.read_parquet = _make_stats_read_fail(storage.read_parquet)
+    try:
+        dw.write(role_name=ROLE, simple_name=SIMPLE, data=_rows(["e"], [5]),
+                 overwrite_columns=[])
+    finally:
+        if saved is sentinel:
+            del storage.read_parquet
+        else:
+            storage.read_parquet = saved
+
+    assert len(_live_files()) == 5
+    assert _covered_files() == _live_files(), "every file of the table is described again"
+    assert _stats_rows() > stats_rows_before
+    assert _live_map() == {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+
+
 def test_stats_read_failure_does_not_drop_live_files_from_delete():
     SuperTable(SUPER, ORG)  # bootstrap super table + default superadmin role/user
     dw = DataWriter(super_name=SUPER, organization=ORG)
@@ -117,7 +158,10 @@ def test_stats_read_failure_does_not_drop_live_files_from_delete():
     delegate = storage.read_parquet
     sentinel = object()
     saved = storage.__dict__.get("read_parquet", sentinel)
+    saved_bytes = storage.__dict__.get("read_bytes", sentinel)
     storage.read_parquet = _make_stats_read_fail(delegate)
+    # ...and neither can the footers, or the lost statistics would be made again
+    storage.read_bytes = _make_footer_read_fail(storage.read_bytes)
     try:
         # A correctness-preserving fix may ABORT this write; tolerate that.
         try:
@@ -130,14 +174,18 @@ def test_stats_read_failure_does_not_drop_live_files_from_delete():
             del storage.read_parquet
         else:
             storage.read_parquet = saved
+        if saved_bytes is sentinel:
+            del storage.read_bytes
+        else:
+            storage.read_bytes = saved_bytes
 
     # The overwrite itself must be correct regardless of the stats failure:
     # "c" updated to 30, every other key untouched.
     assert _live_map() == {"a": 1, "b": 2, "c": 30, "d": 4}
 
-    # Prove the injection actually bit: with the carry-forward read failing,
-    # build_stats_file rebuilt the artifact from only the just-written "c" file
-    # (combined = new_df), dropping a/b/d's carried stats -- so the snapshot's
+    # Prove the injection actually bit: with the carry-forward read failing and
+    # no footer to read the statistics from again, build_stats_file built the
+    # artifact from only the just-written "c" file, dropping a/b/d's stats -- so the snapshot's
     # stats_rows is now strictly smaller.  Without this, the delete assertions
     # below could pass trivially (files still had stats) instead of exercising the
     # retain-statless-files pruning path that is the whole point of the test.

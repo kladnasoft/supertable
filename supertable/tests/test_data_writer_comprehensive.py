@@ -657,21 +657,35 @@ class TestWriteDeleteOnly:
         assert deleted == 1
 
     def test_delete_only_without_overwrite_columns_deletes_all(self, writer):
-        """delete_only with no overwrite_columns is the delete-all path: it
-        tombstones every existing row via identify_all_rowids and inserts
-        nothing."""
+        """delete_only with no overwrite_columns is the delete-all path: every
+        file leaves the table, none is opened, and nothing is inserted.
+
+        The rows were tombstoned one by one (``identify_all_rowids``, which
+        read every file for its row ids), and a row without an id stayed in
+        the table that was to be emptied.  What is deleted is counted from
+        the snapshot: the rows of its files less the ones the vector names."""
         data = _simple_arrow(3)
         mock_delete_all = writer._mocks["delete_all"]
-        mock_delete_all.return_value = [("old.parquet", 1), ("old.parquet", 2)]
+        snapshot = writer._mocks["simple_inst"].get_simple_table_snapshot.return_value[0]
+        snapshot["resources"] = [
+            {"file": "old.parquet", "rows": 5, "file_size": 100},
+            {"file": "older.parquet", "rows": 2, "file_size": 100},
+        ]
+        snapshot["tombstone_rows"] = 3
 
         result = writer.write("admin", "t1", data, overwrite_columns=[], delete_only=True)
 
-        assert mock_delete_all.called
+        assert not mock_delete_all.called, "no file is read for its row ids"
         # The overwrite-resolve probe must NOT run on the delete-all path.
         assert not writer._mocks["resolve"].called
         total_cols, total_rows, inserted, deleted = result
         assert inserted == 0
-        assert deleted == 2
+        assert deleted == 4, "7 rows in the files, 3 of them deleted before"
+        update = writer._mocks["simple_inst"].update
+        new_resources, sunset = update.call_args.args[0], update.call_args.args[1]
+        assert new_resources == [] and set(sunset) == {"old.parquet", "older.parquet"}
+        assert update.call_args.kwargs["last_snapshot"]["tombstone"] is None
+        assert update.call_args.kwargs["last_snapshot"]["tombstone_rows"] == 0
 
 
 class TestWriteNewerThan:

@@ -156,6 +156,15 @@ def _lake(monkeypatch, as_it_was: bool = False, redis_7: bool = True):
     # which of the two this Redis is, is asked once for each client: here,
     # before any round trip is recorded
     RedisCatalog()._runs_read_only_scripts()
+    # The audit log reads its switch from Redis again every 30 seconds, in
+    # whichever call comes next.  That read is the clock's and not the
+    # write's: it is made here, and kept for as long as this lake is used, or
+    # a write that happens to run as the 30 seconds end has one round trip
+    # more than the sequence pinned below.
+    import importlib
+    audit_logger = importlib.import_module("supertable.audit.logger")
+    monkeypatch.setitem(audit_logger._ORG_CFG_CACHE, ORG,
+                        (audit_logger._resolve_config_for(ORG), float("inf")))
     sup = f"trips_{uuid.uuid4().hex[:12]}"
     super_table = SuperTable(sup, ORG)
     writer = DataWriter(super_name=sup, organization=ORG)
@@ -582,10 +591,16 @@ def test_a_compaction_whose_lock_was_taken_publishes_nothing(lake):
 
 
 # ---------------------------------------------------------------------------
-# When the one script is not to be had, the three steps
+# A commit that fails is sent again, and the three steps are for a catalog
+# without the one script
 # ---------------------------------------------------------------------------
 
-def test_a_commit_script_that_fails_is_followed_by_the_three_steps(lake):
+def test_a_commit_that_got_no_answer_is_sent_again_and_not_followed_by_the_three_steps(lake, monkeypatch):
+    """It was followed by them: the lock read, and then the entry set
+    whatever had become of the lock since.  What that led to, and what the
+    same script sent again leads to, is in
+    ``test_a_commit_is_in_or_it_is_not_end_to_end.py``."""
+    monkeypatch.setattr(DataWriter, "_COMMIT_PAUSES_S", (0, 0, 0))
     lake.write(_rows(0))
     before = lake.in_redis()
     failed = {"times": 0}
@@ -602,26 +617,26 @@ def test_a_commit_script_that_fails_is_followed_by_the_three_steps(lake):
 
     assert result[2] == 3
     at = trips.index(COMMIT)
-    assert trips[at:at + 4] == [COMMIT] + THREE_STEPS
+    assert trips[at:at + 3] == [COMMIT, COMMIT, AFTER_THE_COMMIT]
+    assert not _any_of_the_three_steps(trips)
     after = lake.in_redis()
     assert after["entry_version"] == before["entry_version"] + 1
     assert after["root_version"] == before["root_version"] + 1
     assert lake.read() == _expected(range(6))
 
 
-def test_a_snapshot_the_entry_cannot_hold_is_published_in_three_steps_as_before(lake):
+def test_a_snapshot_the_entry_cannot_hold_is_published_by_the_one_script_without_payload(lake):
     """A number that is not finite in the lineage: refused before the script
     is sent, and stored as an entry without payload, which readers follow to
-    the snapshot file."""
+    the snapshot file.  By the same script, in the same eight round trips: it
+    was published in three steps, the lock read apart from the entry."""
     lake.write(_rows(0))
     before = lake.in_redis()
 
     result, trips = lake.write(_rows(3), lineage={"source_type": "manual", "ratio": float("nan")})
 
     assert result[2] == 3
-    assert COMMIT not in trips
-    at = trips.index("GET lock:leaf:doc:orders")
-    assert trips[at:at + 3] == THREE_STEPS
+    assert trips == APPEND and not _any_of_the_three_steps(trips)
     entry = lake.leaf()
     assert "payload" not in entry and entry["version"] == before["entry_version"] + 1
     assert lake.read() == _expected(range(6))

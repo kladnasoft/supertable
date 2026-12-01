@@ -235,26 +235,50 @@ class SimpleTable:
         }
         self.storage.write_json(new_simple_path, snapshot_data)
 
-        # CAS set leaf to that path (version becomes 0)
+        # The entry that names it (version 0), stored only when the table has
+        # none.  It used to be stored over whatever was there: a writer that
+        # had found no entry and lost its lock put an empty table in place of
+        # the one another writer had created and committed to in between.
+        #
+        # ``created_snapshot_path`` is that snapshot when this object created
+        # the table, and ``None`` when it did not (an entry was there, or the
+        # catalog cannot say): a writer whose first write fails takes back
+        # only a table that is its own.
         now_ms = int(datetime.now().timestamp() * 1000)
+        org, sup = self.super_table.organization, self.super_table.super_name
+        self.created_snapshot_path = None
+        create = getattr(self.catalog, "create_leaf_if_absent", None)
+        try:
+            created = (
+                create(org, sup, self.simple_name, snapshot_data, new_simple_path, now_ms=now_ms)
+                if callable(create) else None
+            )
+        except AttributeError:
+            # A catalog put together without its scripts (a stand-in): it has
+            # the call and cannot make it.  Stored as before, below.
+            created = None
+        if created is True:
+            self.created_snapshot_path = new_simple_path
+            return
+        if created is False:
+            # Another writer's entry stands; the snapshot written above is
+            # named by nothing.
+            try:
+                self.storage.delete(new_simple_path)
+            except Exception:
+                pass
+            return
+
+        # A catalog without that call (a stand-in): the entry stored as before.
         try:
             # Prefer storing snapshot payload in Redis so readers can avoid storage reads.
             self.catalog.set_leaf_payload_cas(
-                self.super_table.organization,
-                self.super_table.super_name,
-                self.simple_name,
-                snapshot_data,
-                new_simple_path,
-                now_ms=now_ms,
+                org, sup, self.simple_name, snapshot_data, new_simple_path, now_ms=now_ms,
             )
         except Exception:
             # Backward compatible fallback.
             self.catalog.set_leaf_path_cas(
-                self.super_table.organization,
-                self.super_table.super_name,
-                self.simple_name,
-                new_simple_path,
-                now_ms=now_ms,
+                org, sup, self.simple_name, new_simple_path, now_ms=now_ms,
             )
 
     def delete(self, role_name: str) -> None:
@@ -314,6 +338,14 @@ class SimpleTable:
         if not ptr or not ptr.get("path"):
             raise FileNotFoundError("No path found in simple table leaf pointer.")
         path = ptr["path"]
+
+        # The version of the entry this snapshot is read from.  A writer names
+        # it when it publishes the snapshot it builds from this one, and Redis
+        # then publishes only over this very entry
+        # (``RedisCatalog.commit_leaf_and_bump_root``).  ``None`` for an entry
+        # that carries no whole number as its version: nothing is compared then.
+        version = ptr.get("version") if isinstance(ptr, dict) else None
+        self.snapshot_entry_version = version if type(version) is int else None
 
         payload = ptr.get("payload") if isinstance(ptr, dict) else None
         if isinstance(payload, dict):
