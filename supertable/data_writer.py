@@ -29,11 +29,20 @@ from supertable.monitoring.partitions import MONITORING_SINK_TABLES
 from supertable.monitoring_writer import MonitoringWriter  # async monitoring
 from supertable.super_table import SuperTable
 from supertable import redis_keys as RK
-from supertable.simple_table import SimpleTable, _in_the_places_of
+from supertable.simple_table import (
+    FilesColumns,
+    SimpleTable,
+    _columns_recorded,
+    _in_the_places_of,
+    schema_covers_the_files,
+    schema_is_of_the_files,
+)
+from supertable.utils.helper import columns_read_as_one, fold_column_name
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.processing import (
     ROWID_COL,
+    TIMESTAMP_COL,
     load_tombstone_parts,
     tombstone_parts,
     as_delete_pairs,
@@ -64,6 +73,11 @@ from supertable.processing import (
     small_file_groups,
     groups_to_merge,
     count_small_files,
+    columns_shown_by_statistics,
+    files_described,
+    files_showing,
+    columns_of_a_footer,
+    columns_of_a_file,
     _max_tombstone_rows,
     _read_parquet_safe,
 )
@@ -614,6 +628,7 @@ class DataWriter:
     def _build_compact_model_df(
         self, new_resources: list, last_snapshot: dict,
         footer_md_cache: dict | None = None,
+        told: dict | None = None,
     ) -> "DataFrame":
         """Build a zero-row Polars DataFrame whose schema mirrors the
         post-compaction file schema.
@@ -646,7 +661,15 @@ class DataWriter:
         second time after the one for its statistics, to parse a footer that
         was in memory when the file was written. A file not found there is
         read from storage as before.
+
+        ``told`` (optional) is given ``"from"``: ``"files"`` when the frame
+        is what the footers of new files say, ``"schema"`` when it is the
+        previous snapshot's schema put together again (resolution 2, which
+        keeps of a type what its name carries and no more), ``None`` when
+        there is no frame.
         """
+        if told is not None:
+            told["from"] = None
         # --- 1. Read the schemas of all new files and union them ------
         # ``concat_with_union`` semantics: column order is "a's columns
         # then b's new columns", types widened via _resolve_unified_dtype.
@@ -685,6 +708,8 @@ class DataWriter:
                     # are already resolved by concat_with_union, so they
                     # should be consistent across new files).
             if success_count > 0 and union_schema:
+                if told is not None:
+                    told["from"] = "files"
                 return polars.DataFrame(schema=union_schema)
             # If we got AT LEAST one successful read but the resulting
             # schema is empty (zero-column files), fall through to the
@@ -714,6 +739,8 @@ class DataWriter:
         if schema_dict:
             frame = self._frame_from_schema_dict(schema_dict)
             if frame is not None:
+                if told is not None:
+                    told["from"] = "schema"
                 return frame
 
         # --- 3. Unknown schema — preserve the previous one --------
@@ -767,6 +794,270 @@ class DataWriter:
                 return polars.DataFrame(schema=usable)
             except Exception:
                 return None
+
+    # ── The columns the table's files hold, for the snapshot's schema ────
+    #
+    # See "The schema lists the columns the table's files hold" in
+    # ``simple_table.py`` for what the schema is to say.  Here: what a write
+    # or a compaction knows of the files of the snapshot it is about to
+    # publish, and what it has to ask.
+    #
+    #   * Nothing left the table, and the schema before listed exactly what
+    #     its files hold: every column it listed is still held.  Nothing is
+    #     asked, and nothing is worked out: this is every append.
+    #   * Files left the table (a merge, a drain, a file whose every row was
+    #     deleted), or the schema before may list more than the files hold
+    #     (a delete took a file out and left the schema as it is).  A column
+    #     the schema listed is held when one of the files written holds it,
+    #     which their footers say, and they are in hand: the frame of the
+    #     write, the files a merge wrote.  For a table whose writes all bring
+    #     its columns that settles every column.  Only a column no written
+    #     file holds is asked of the statistics, which have a row for every
+    #     column of every file they describe: held by a file that stays, or
+    #     gone with the last file that held it.
+    #   * The schema before is not known to list what the files hold (a
+    #     snapshot written by a library from before this, whose schema is the
+    #     last frame's): the statistics are asked what the files hold.  A
+    #     column they show and no schema lists is read from the footer of the
+    #     smallest file that has it, once: the next snapshot lists it.
+    #
+    # A column is taken out of the schema only when the statistics describe
+    # every file of the table and show it in none.  Whatever cannot be told
+    # keeps the schema's columns as they are.
+
+    #: How much is read in one write to learn the name and type of columns
+    #: the files hold and the schema does not list.  A footer is read with
+    #: its file, so the files are few: the first is always read, others while
+    #: within these bounds, and what is left is learned by a later write.
+    _SCHEMA_FOOTERS_MAX_FILES = 16
+    _SCHEMA_FOOTERS_MAX_BYTES = 64 << 20
+
+    def _columns_the_files_hold(
+            self,
+            previous_schema,
+            previous_covers: bool,
+            previous_exact: bool,
+            previous_resources: list,
+            model_columns,
+            wrote_model: bool,
+            new_resources: list,
+            sunset_files,
+            stats_after=None,
+            footers: dict | None = None,
+            profiler: Profiler | None = None,
+            lp=None,
+    ) -> FilesColumns:
+        """What is known of the columns the files of the next snapshot hold.
+
+        *previous_schema* and *previous_resources* are of the snapshot
+        before, as it was read; *previous_covers* and *previous_exact* what
+        it says of its schema (``schema_covers_the_files``,
+        ``schema_is_of_the_files``).  *model_columns* are the columns of the
+        frame the schema is taken from first (``None`` without one), and
+        *wrote_model* says whether a file of the next snapshot holds them.
+        *new_resources* and *sunset_files* are what this operation wrote and
+        took out; *footers* the footers of files it wrote
+        (``footer_md_out``).  *stats_after* is the statistics frame that
+        describes the files of the next snapshot, or ``None``; or a call
+        that returns one of the two, made only if the statistics are asked.
+
+        Never raises: what cannot be found out is not known, and the
+        schema's columns are kept (``FilesColumns()``).
+        """
+        p = profiler or get_null_profiler()
+        say = lp or (lambda message: message)
+        try:
+            # Every append: nothing left, and what was listed is what the
+            # files hold.  Nothing is worked out for it, not even the names.
+            if previous_exact and wrote_model and not sunset_files:
+                return FilesColumns(None, None, True)
+
+            previous = _columns_recorded(previous_schema)
+            if previous_covers and wrote_model:
+                # The frame carries every column that was listed, letter for
+                # letter, and a file was written from it: each of them is
+                # held, whatever left the table.  Asked before any name is
+                # compared without its case, which this then needs none of.
+                carried = set(model_columns or ())
+                if all(name in carried or name == ROWID_COL or name == TIMESTAMP_COL for name in previous):
+                    return FilesColumns(None, None, True)
+
+            sunset = set(sunset_files or ())
+            model = {fold_column_name(str(name)) for name in (model_columns or ())}
+            previous_folded = {fold_column_name(str(name)) for name in previous}
+            if previous_exact and not sunset:
+                # A frame that brought no row: no file holds its columns
+                # unless the table's files already did.
+                return FilesColumns(None, None, exact=model <= previous_folded, covers=True)
+
+            system = {fold_column_name(ROWID_COL), fold_column_name(TIMESTAMP_COL)}
+            if previous_covers and wrote_model and previous_folded <= (model | system):
+                # The same where the frame spells one of them in another
+                # case.  (The batch that is deleted and written again, the
+                # upsert that empties a file.)  No footer is looked at.
+                return FilesColumns(None, None, True)
+
+            stay = [
+                resource.get("file") for resource in (previous_resources or ())
+                if isinstance(resource, dict) and resource.get("file") and resource.get("file") not in sunset]
+            new_files = [
+                resource.get("file") for resource in (new_resources or ())
+                if isinstance(resource, dict) and resource.get("file") and resource.get("file") not in sunset]
+
+            # The columns of the files this operation wrote, from their footers.
+            written: dict = {}
+            every_footer = True
+            for file in new_files:
+                md = (footers or {}).get(file)
+                columns = columns_of_a_footer(md) if md is not None else None
+                if columns is None:
+                    every_footer = False
+                    continue
+                for name, dtype in columns.items():
+                    written.setdefault(str(name), str(dtype))
+            certain = {fold_column_name(name) for name in written}
+            if wrote_model:
+                certain |= model
+            # Whether a file holds every column of the frame.
+            model_is_held = wrote_model or model <= certain
+
+            found: dict = {}
+            taken = model | previous_folded
+            for name, kind in written.items():
+                folded = fold_column_name(name)
+                if folded not in taken:
+                    taken.add(folded)
+                    found[name] = kind
+
+            if not stay and every_footer:
+                # No file of the snapshot before stays: of what it listed,
+                # only what was written is held.
+                return self._schema_said(previous, model, FilesColumns(
+                    frozenset(certain), found, exact=model_is_held, covers=True), p, say)
+
+            asked = [name for name in previous
+                     if fold_column_name(str(name)) not in certain and fold_column_name(str(name)) not in system]
+            if previous_covers and not asked:
+                # Every column that was listed is in a file that was written
+                # (or is one the writer puts into every file), and the files
+                # that stay hold no column that was not listed.
+                return FilesColumns(None, found, exact=model_is_held, covers=True)
+
+            if callable(stats_after):
+                stats_after = stats_after()
+            shown = columns_shown_by_statistics(stats_after)
+            if shown is None:
+                # Nothing is known of the files that stay but what the schema
+                # said of them.
+                return FilesColumns(None, found, exact=False, covers=previous_covers)
+            p.add("schema_statistics_asked", 1)
+            described = files_described(stats_after)
+            complete = all(file in described for file in stay) and all(
+                file in described for file in new_files)
+
+            still = None
+            if complete:
+                still = frozenset(
+                    folded for folded, name in ((fold_column_name(str(name)), name) for name in previous)
+                    if folded in certain or folded in system or shown.holds(name))
+
+            # Columns the files hold and nothing lists: their names and types
+            # are in the footers of the files that have them.
+            sizes: dict = {}
+            for resource in list(previous_resources or ()) + list(new_resources or ()):
+                if isinstance(resource, dict) and resource.get("file"):
+                    sizes[resource["file"]] = int(resource.get("file_size") or 0)
+            resolved = True
+            unlisted = shown.not_among(list(previous) + list(model_columns or ()) + list(written))
+            if unlisted:
+                resolved = self._columns_read_from_footers(
+                    unlisted, stats_after, set(stay) | set(new_files), sizes, taken, found, p)
+            if not previous_covers and not system <= taken and (stay or new_files):
+                # The two columns the writer puts into every file are not in
+                # the statistics, and a schema that was the frame of a write
+                # without rows lacks one.  The footer of one file says
+                # whether the table's files have them.
+                smallest = min(stay + new_files, key=lambda f: (sizes.get(f, 0), f))
+                for name, dtype in (columns_of_a_file(smallest, profiler=p) or {}).items():
+                    folded = fold_column_name(str(name))
+                    if folded in system and folded not in taken:
+                        taken.add(folded)
+                        found[str(name)] = str(dtype)
+            covers = resolved and (previous_covers or complete)
+            if not model_is_held:
+                # (A system column is in every file the writer wrote.)
+                model_is_held = all(
+                    name in certain or name in system or shown.holds(name) for name in model)
+            return self._schema_said(previous, model, FilesColumns(
+                still, found, exact=covers and complete and model_is_held, covers=covers), p, say)
+        except Exception as e:  # noqa: BLE001 - the schema keeps its columns, the write goes on
+            logger.warning(say(f"the columns the table's files hold could not be worked out: {e!s}"))
+            return FilesColumns()
+
+    @staticmethod
+    def _schema_said(previous: dict, model: set, held: FilesColumns, p, say) -> FilesColumns:
+        """*held*, with what it changes about the schema counted and logged."""
+        if held.still_held is not None:
+            left = [name for name in previous
+                    if fold_column_name(str(name)) not in held.still_held
+                    and fold_column_name(str(name)) not in model]
+            if left:
+                p.add("schema_columns_left", len(left))
+                logger.info(say(
+                    f"schema: column(s) {left} are in none of the table's files any more "
+                    f"and leave the schema"))
+        if held.found:
+            p.add("schema_columns_found", len(held.found))
+            logger.info(say(
+                f"schema: column(s) {list(held.found)} are in the table's files and were not "
+                f"in the schema; added"))
+        return held
+
+    def _columns_read_from_footers(self, unlisted, stats_after, files_of_the_table: set, sizes: dict,
+                                   taken: set, found: dict, p) -> bool:
+        """Learn, from the footers of files that have them, the columns the
+        statistics show as the leaves *unlisted* and no schema lists.
+
+        Each column a read footer has and *taken* (names as a read compares
+        them) lacks is put into *found* with its type, and into *taken*.
+        Returns whether every leaf of *unlisted* was accounted for; one that
+        was not (its files could not be read, or are beyond what one write
+        reads, ``_SCHEMA_FOOTERS_MAX_*``) is left for a later write.
+        """
+        holders = files_showing(stats_after, unlisted)
+        leaves_of: dict = {}
+        for leaf, files in holders.items():
+            for file in files:
+                if file in files_of_the_table:
+                    leaves_of.setdefault(file, set()).add(leaf)
+        waiting = set(unlisted)
+        read_files = 0
+        read_bytes = 0
+        failed: set = set()
+        while waiting:
+            # The smallest file that has a leaf still waiting.
+            candidates = [file for file, leaves in leaves_of.items()
+                          if file not in failed and leaves & waiting]
+            if not candidates:
+                break
+            file = min(candidates, key=lambda f: (sizes.get(f, 0), f))
+            size = sizes.get(file, 0)
+            if read_files and (read_files >= self._SCHEMA_FOOTERS_MAX_FILES
+                               or read_bytes + size > self._SCHEMA_FOOTERS_MAX_BYTES):
+                break
+            read_files += 1
+            read_bytes += size
+            columns = columns_of_a_file(file, profiler=p)
+            if columns is None:
+                failed.add(file)
+                continue
+            for name, dtype in columns.items():
+                folded = fold_column_name(str(name))
+                if folded not in taken:
+                    taken.add(folded)
+                    found[str(name)] = str(dtype)
+            waiting -= leaves_of[file]
+        return not waiting
 
     def write(self, role_name, simple_name, data, overwrite_columns, compression_level=1, newer_than=None, delete_only=False, lineage=None):
         """
@@ -1741,20 +2032,64 @@ class DataWriter:
                 # carries the delete-predicate columns — passing it as
                 # model_df would shrink schema / schemaString to that partial
                 # shape even though all parquet files still have full schema.
-                # See docs/03_data_model.md "Schema Field Semantics".
+                # See docs/03_data_model.md "Schema behavior".
                 #
-                # When auto-compaction merged files this write, derive the
-                # schema from the compacted output instead: a merged file may
-                # union in columns from older files that the incoming frame
-                # lacks (schema-evolving tables), so `dataframe` would narrow
-                # the metadata even though the Parquet is wider.
-                if compaction_ran:
-                    schema_model_df = self._build_compact_model_df(
-                        new_resources, last_simple_table,
-                        footer_md_cache=footer_md_cache,
+                # A write that brings rows records its frame's columns, as
+                # the frame types them, and beside them the columns the
+                # table's other files hold (``_columns_the_files_hold``).
+                # Its frame was all of the schema: a write whose frame
+                # lacked a column that older files have made that column
+                # unreadable by name ("Missing required column(s)"), while
+                # SELECT * still returned it.
+                #
+                # A delete-only write that merged files on its way records,
+                # as before, the columns of the files it wrote beside the
+                # ones the schema had (keep_columns).
+                if delete_only:
+                    _model_told: dict = {}
+                    schema_model_df = (
+                        self._build_compact_model_df(
+                            new_resources, last_simple_table,
+                            footer_md_cache=footer_md_cache, told=_model_told,
+                        ) if compaction_ran else None
                     )
+                    # Every column it listed stays listed.  It still lists
+                    # every column the files hold when it did (a delete
+                    # brings none, and what a drain or a merge wrote holds
+                    # what the files it was written from held), and no other
+                    # when it did and no file left the table.
+                    files_columns = FilesColumns(
+                        None, None,
+                        exact=schema_is_of_the_files(last_simple_table) and not sunset_files,
+                        covers=schema_covers_the_files(last_simple_table),
+                        model_is_rebuilt=_model_told.get("from") == "schema")
                 else:
-                    schema_model_df = None if delete_only else dataframe
+                    schema_model_df = dataframe
+                    files_columns = self._columns_the_files_hold(
+                        previous_schema=last_simple_table.get("schema"),
+                        previous_covers=schema_covers_the_files(last_simple_table),
+                        previous_exact=schema_is_of_the_files(last_simple_table),
+                        previous_resources=last_simple_table.get("resources") or [],
+                        model_columns=dataframe.columns,
+                        wrote_model=do_insert,
+                        new_resources=new_resources,
+                        sunset_files=sunset_files,
+                        # Nothing added and nothing taken out leaves the
+                        # statistics the ones the write found: in hand when
+                        # it matched keys against them, and read only if
+                        # they are asked otherwise (a frame without rows
+                        # written to a table whose schema is not known to
+                        # list what its files hold).
+                        stats_after=(
+                            combined_stats_df if combined_stats_df is not None
+                            else stored_stats_df if stored_stats_df is not None
+                            else (lambda: load_stats(
+                                last_simple_table.get("stats_file"), allow_cache=True, profiler=profiler)
+                                if last_simple_table.get("stats_file") else None)),
+                        footers=footer_md_cache,
+                        profiler=profiler,
+                        lp=lp,
+                    )
                 # Record the highest rowid ever reserved. This is what lets a
                 # reader prove __rowid__ is safe as an OData entity key without
                 # scanning anything: live rows <= ids issued means no duplicate
@@ -1764,13 +2099,10 @@ class DataWriter:
                         last_simple_table, start_rowid, incoming_rows
                         if not delete_only else 0)
                 )
-                # keep_columns, for a write that merged: the schema is then
-                # taken from the files it wrote, and the files the merge did
-                # not take are still the table's.  A column only they hold
-                # (a file of another kind is merged with its like, not with
-                # these; a kind that has not gathered enough is not merged
-                # yet) was dropped from the schema, and a query that named it
-                # was refused where it had been answered before the write.
+                # A delete that merged: the schema is then the columns of the
+                # files it wrote (schema_model_df) and, beside them, every
+                # column it listed before: the files the merge did not take
+                # are still the table's.
                 new_snapshot_dict, new_snapshot_path = simple_table.update(
                     new_resources, sunset_files, schema_model_df,
                     last_snapshot=last_simple_table,
@@ -1779,6 +2111,7 @@ class DataWriter:
                     profiler=profiler,
                     keep_columns=bool(compaction_ran),
                     placed=_placed,
+                    files_columns=files_columns,
                 )
                 mark("update_simple")
 
@@ -2175,6 +2508,9 @@ class DataWriter:
             table_config = self._get_table_config(simple_name)
             files_before = len(last_simple_table.get("resources") or [])
             result["files_before"] = files_before
+            # The table's files as the snapshot lists them, before the two
+            # phases change the list in place: what the schema is said of.
+            resources_as_read = list(last_simple_table.get("resources") or [])
             mark("snapshot")
 
             # --- Phase A: tombstone compaction -------------------------------
@@ -2437,20 +2773,46 @@ class DataWriter:
                 # Rebuilt from the snapshot's type names it lost what a name
                 # does not carry: a timestamp's zone and unit, a decimal's
                 # scale, every list and struct column.
+                model_told: dict = {}
                 model_df = (
                     self._build_compact_model_df(
                         all_new_resources, last_simple_table,
-                        footer_md_cache=footer_md_cache,
+                        footer_md_cache=footer_md_cache, told=model_told,
                     )
                     if all_new_resources else None
                 )
+                model_is_rebuilt = model_told.get("from") == "schema"
+                model_is_of_the_files = model_df is not None and model_told.get("from") == "files"
 
-                # keep_columns: the schema of the files this compaction wrote,
-                # and the columns the snapshot's schema has that those files
-                # lack.  The files it left alone are still the table's; a
-                # column only they hold was dropped from the schema, and a
-                # query that named it was then refused ("Missing required
-                # column(s)") until a write carried the column again.
+                # The schema of the files this compaction wrote, and beside
+                # it the columns the snapshot's schema has that a file of the
+                # table still holds (``_columns_the_files_hold``).  The files
+                # a compaction leaves alone are still the table's: a column
+                # only they hold stays.  A column whose last file left the
+                # table here (a file whose every row was deleted is drained
+                # to nothing) leaves the schema with it.
+                files_columns = self._columns_the_files_hold(
+                    previous_schema=last_simple_table.get("schema"),
+                    previous_covers=schema_covers_the_files(last_simple_table),
+                    previous_exact=schema_is_of_the_files(last_simple_table),
+                    previous_resources=resources_as_read,
+                    # The model is the columns of the files written when
+                    # their footers could be read: a file then holds each of
+                    # them.  When none could it is the schema before, put
+                    # together again: it says nothing of the files, and is
+                    # not taken for a model.
+                    model_columns=model_df.columns if model_is_of_the_files else None,
+                    wrote_model=model_is_of_the_files,
+                    new_resources=all_new_resources,
+                    sunset_files=all_sunset,
+                    stats_after=(
+                        combined_stats_df if combined_stats_df is not None
+                        else (lambda: load_stats(last_simple_table.get("stats_file"), allow_cache=True)
+                              if last_simple_table.get("stats_file") else None)),
+                    footers=footer_md_cache,
+                    lp=lp,
+                )
+                files_columns.model_is_rebuilt = model_is_rebuilt
                 new_snapshot_dict, new_snapshot_path = simple_table.update(
                     update_new_resources,
                     all_sunset,
@@ -2460,6 +2822,7 @@ class DataWriter:
                     lineage=eff_lineage,
                     keep_columns=True,
                     placed=placed,
+                    files_columns=files_columns,
                 )
                 mark("update_simple")
 
@@ -2567,6 +2930,52 @@ class DataWriter:
 
         return result
 
+    @staticmethod
+    def _refuse_columns_a_read_takes_for_one(columns) -> None:
+        """Raise ``ValueError`` for a frame two of whose columns are one
+        column to a read, or one of whose columns is a system column to it.
+
+        A table's files are read by column name, and the engine compares
+        names without the case of the letters A to Z
+        (``helper.fold_column_name``).  A frame with ``ID`` and ``id`` was
+        written as it is: the file holds both, a read shows them as ``ID``
+        and ``id_1``, a query that names ``id`` is given the values of
+        ``ID``, and a keyed write or a merge takes each by its own name: no
+        treatment of such a file agrees with a read's.
+
+        The same for a column that is ``__rowid__`` or ``__timestamp__`` in
+        another case, beside the two columns the writer adds under those
+        names.  A read then took the caller's column for the system one: with
+        ``__ROWID__`` in the frame, the rows a delete had named by their row
+        ids were hidden by the values of the caller's column, so the deleted
+        row was still returned and another row was not, until a compaction;
+        and the system column was shown to queries as ``__rowid___1``.  (A
+        column named exactly as a system column is not refused: its values
+        are replaced by the writer's, as before.)
+
+        The frame is refused whole, before anything is reserved or written.
+        A column the frame spells in another case than the table's files
+        have it is not refused here or later: it is that column (a key or a
+        version column as well, ``processing._columns_bound_by_name``).
+        """
+        clashing = columns_read_as_one(columns)
+        if clashing:
+            groups = "; ".join(" and ".join(f"'{name}'" for name in group) for group in clashing)
+            raise ValueError(
+                f"Columns that differ only in the case of their letters: {groups}. "
+                "A table's files are read by column name without regard to the case of the "
+                "letters A to Z, so a read would take them for one column. Rename all but one."
+            )
+        system = {fold_column_name(name): name for name in (ROWID_COL, TIMESTAMP_COL)}
+        for name in columns:
+            reserved = system.get(fold_column_name(str(name)))
+            if reserved is not None and name != reserved:
+                raise ValueError(
+                    f"Column '{name}' differs from the system column '{reserved}' only in the case "
+                    f"of its letters. The writer adds '{reserved}' to every row, and a read would "
+                    "take the two for one column. Rename it."
+                )
+
     def validation(self, dataframe: DataFrame, simple_name: str, overwrite_columns: list, newer_than: str = None, delete_only: bool = False):
         if len(simple_name) == 0 or len(simple_name) > 128:
             raise ValueError("SimpleTable name can't be empty or longer than 128")
@@ -2580,6 +2989,7 @@ class DataWriter:
             )
         if isinstance(overwrite_columns, str):
             raise ValueError("overwrite columns must be list")
+        self._refuse_columns_a_read_takes_for_one(dataframe.columns)
         if overwrite_columns and not all(col in dataframe.columns for col in overwrite_columns):
             raise ValueError("Some overwrite columns are not present in the dataset")
         # delete_only with no overwrite_columns is the delete-all path (tombstone

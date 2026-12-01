@@ -139,19 +139,24 @@ def test_a_write_that_merges_small_files_reads_back_nothing_it_wrote(lake):
 
 
 def test_a_column_only_an_older_file_has_survives_the_merge_in_the_schema(lake):
-    """Why a compacting write takes its schema from the merged files and not
-    from the incoming frame: the frame may be narrower than the table."""
+    """The frame of a compacting write may be narrower than the table: the
+    schema is not the frame's alone.
+
+    (Nor is it after a write that does not compact: the narrower second
+    write keeps ``bonus`` in the schema, which the file written first holds.
+    It used to leave it out, and this test said so; the write that merged was
+    then what brought the column back.)"""
     lake.write(_rows(1, bonus=5))                   # only this file has ``bonus``
     lake.thresholds(max_overlapping_files=3)
     lake.write(_rows(4))
 
     done = lake.write(_rows(7))
 
-    assert "bonus" not in _schema_names(done.before), (
-        "the narrower second write had left the snapshot's schema without it")
+    assert "bonus" in _schema_names(done.before), (
+        "the narrower second write keeps the column an older file holds")
     assert len(done.after["resources"]) == 1
     assert _read_back(done) == []
-    # The schema is the merged file's: taken from its footer, not read back.
+    # The schema lists what the merged file holds, and nothing was read back for it.
     assert {"id", "region", "salary", "bonus"} <= _schema_names(done.after)
     assert set(pl.read_parquet_schema(done.written[0])) == _schema_names(done.after)
     bonus = lake.rows("SELECT id, bonus FROM emp ORDER BY id")
@@ -243,8 +248,14 @@ def test_one_set_of_footers_reaches_every_step_of_a_compacting_write(lake, monke
 def test_a_compacting_write_whose_footers_were_not_kept_still_reads_them_back(
         lake, monkeypatch):
     """A writer path that keeps no footer leaves the cache without the file;
-    its statistics and the schema are then read from storage, as they always
-    were, and the table says the same."""
+    its statistics are then read from storage, as they always were, and the
+    table says the same.
+
+    (The file was read a second time, for the snapshot's schema, while a
+    compacting write took its schema from the files it wrote.  The schema of
+    a write is now its frame's columns and the ones the table's other files
+    hold: ``bonus`` is known from the schema before and from the statistics,
+    and the merged file is not read again for it.)"""
     lake.write(_rows(1, bonus=5))
     lake.thresholds(max_overlapping_files=3)
     lake.write(_rows(4))
@@ -260,7 +271,7 @@ def test_a_compacting_write_whose_footers_were_not_kept_still_reads_them_back(
     done = lake.write(_rows(7))
 
     assert len(done.written) == 1
-    assert done.reads.count(done.written[0]) == 2, "statistics, then the schema"
+    assert done.reads.count(done.written[0]) == 1, "its statistics; the schema needs no read of it"
     assert "bonus" in _schema_names(done.after)
     assert [r["id"] for r in lake.rows()] == list(range(1, 10))
     _recorded_statistics_are_what_the_files_hold(done)

@@ -3,7 +3,7 @@ import hashlib
 import secrets
 
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 
 def dict_keys_to_lowercase(dict_to_change: Dict[str, Any]) -> Dict[str, Any]:
@@ -26,6 +26,19 @@ def fold_column_name(name: str) -> str:
     way, or a row is one thing to a read and another to a write.
     """
     return name.translate(_ASCII_LOWER)
+
+
+def columns_read_as_one(names) -> List[List[str]]:
+    """The names of *names* that a read takes for one column, as groups of
+    two or more, each in the order given (``fold_column_name``); empty when
+    every name is a column of its own.
+
+    ``["ID", "v", "id", "Id"]`` gives ``[["ID", "id", "Id"]]``.
+    """
+    spelled: Dict[str, List[str]] = {}
+    for name in names:
+        spelled.setdefault(fold_column_name(str(name)), []).append(str(name))
+    return [group for group in spelled.values() if len(group) > 1]
 
 
 def collect_schema(model_df) -> Dict[str, str]:

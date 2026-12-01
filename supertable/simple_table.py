@@ -9,7 +9,7 @@ from supertable.config.defaults import logger
 from supertable.errors import TableNotFoundError
 from supertable.redis_catalog import RedisCatalog
 from supertable.super_table import SuperTable
-from supertable.utils.helper import collect_schema, generate_filename
+from supertable.utils.helper import collect_schema, fold_column_name, generate_filename
 from supertable.utils.profiler import Profiler, get_null_profiler
 import json
 from typing import Any, Dict, List, Optional
@@ -113,6 +113,166 @@ def _with_the_columns_it_had(previous: Any, new: Any) -> Any:
                 if name not in new and name not in kept:
                     kept[name] = str(field.get("type", ""))
     return {**new, **kept} if kept else new
+
+
+# ---------------------------------------------------------------------------
+# The schema lists the columns the table's files hold
+# ---------------------------------------------------------------------------
+# A query's columns are checked against the snapshot's ``schema``, and one it
+# does not list is refused ("Missing required column(s)", ``DataEstimator``),
+# whatever the files hold.  The schema was the frame of the last write: after
+# a write whose frame lacked a column that older files have, that column
+# could not be named in a query any more, while ``SELECT *`` went on
+# returning it; which columns of a table could be asked for depended on which
+# of its writers had come last.
+#
+# The schema lists a column for as long as a file of the table holds it, and
+# no longer.  Its type is the one the last write that carried it gave it
+# (files need not agree about a column's type; a read gives it one type that
+# all of them can be read as).  A write that brings no rows to stay (a
+# delete) leaves the schema as it is.
+#
+# A writer knows the columns of the files it writes.  Of the files it leaves
+# alone it knows what the schema says, when the schema is known to list every
+# column they hold: the snapshot says so under ``SCHEMA_OF_FILES_KEY``, by
+# naming its own version.  A snapshot written by a library from before this
+# carries the field on unchanged under a new version, and so says nothing:
+# the schema of such a snapshot may be the last frame's, and the writer asks
+# the table's statistics what the files hold
+# (``DataWriter._columns_the_files_hold``).
+#
+# A schema that lists every column the files hold may list more: a delete
+# leaves the schema as it is and may take the last file of a column out of
+# the table, and a frame that brings no row brings columns no file holds.
+# The snapshot says that too (``SCHEMA_LISTS_MORE_KEY``), and the next write
+# that brings rows finds out which of the listed columns no file holds, if
+# it does not carry them all itself.
+
+#: A snapshot field: the ``snapshot_version`` of the snapshot whose
+#: ``schema`` was made to list every column the table's files hold.  It says
+#: that of a snapshot only when it is that snapshot's own version.
+SCHEMA_OF_FILES_KEY = "schema_of_files_at"
+
+#: A snapshot field, beside ``SCHEMA_OF_FILES_KEY`` and read only with it:
+#: true when the schema may also list columns that no file holds any more.
+SCHEMA_LISTS_MORE_KEY = "schema_may_list_more"
+
+
+def schema_covers_the_files(snapshot: Any) -> bool:
+    """Whether *snapshot*'s ``schema`` is known to list every column its
+    files hold (see ``SCHEMA_OF_FILES_KEY``)."""
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("schema"), dict):
+        return False
+    said, version = snapshot.get(SCHEMA_OF_FILES_KEY), snapshot.get("snapshot_version")
+    return type(said) is int and type(version) is int and said == version
+
+
+def schema_is_of_the_files(snapshot: Any) -> bool:
+    """Whether *snapshot*'s ``schema`` is known to list exactly the columns
+    its files hold: every one of them, and no other."""
+    return schema_covers_the_files(snapshot) and not snapshot.get(SCHEMA_LISTS_MORE_KEY)
+
+
+class FilesColumns:
+    """What a writer knows of the columns the files of the snapshot it is
+    about to write hold, beside the columns of its own frame.
+
+    ``still_held``: the columns of the previous schema that a file still
+    holds, by the name a read compares (``fold_column_name``); ``None`` when
+    every one of them is (no file left the table) or it cannot be told (they
+    are all kept then).  ``found``: ``column -> type`` of columns the files
+    hold that neither the frame nor the previous schema lists.
+
+    What the snapshot then says of its schema: ``covers``, that it lists
+    every column the files hold; ``exact``, that it also lists no other
+    (which is not known where ``covers`` is not).
+
+    ``model_is_rebuilt``: the model that comes with this is not what a file
+    says.  It is the schema before, put together again from the names of
+    its types, because no footer of a file that was written could be read
+    (``DataWriter._build_compact_model_df``).  It says of no column that a
+    file holds it, and of no type more than the schema before does (a name
+    does not carry a timestamp's zone or a decimal's precision): it is left
+    out, and the schema before is what is kept or taken from.
+    """
+
+    __slots__ = ("still_held", "found", "covers", "exact", "model_is_rebuilt")
+
+    def __init__(self, still_held: Optional[frozenset] = None, found: Optional[Dict[str, str]] = None,
+                 exact: bool = False, covers: Optional[bool] = None, model_is_rebuilt: bool = False) -> None:
+        self.still_held = still_held
+        self.found = dict(found or {})
+        self.covers = bool(exact) if covers is None else bool(covers)
+        self.exact = bool(exact) and self.covers
+        self.model_is_rebuilt = bool(model_is_rebuilt)
+
+    def __repr__(self) -> str:      # pragma: no cover - for failed assertions
+        return (f"FilesColumns(still_held={self.still_held!r}, found={self.found!r}, "
+                f"exact={self.exact!r}, covers={self.covers!r}, model_is_rebuilt={self.model_is_rebuilt!r})")
+
+
+def _columns_recorded(schema: Any) -> Dict[str, Any]:
+    """A snapshot's ``schema`` as ``column -> type``, in its order: the dict
+    ``collect_schema`` writes, or the list of field dicts older snapshots
+    hold (of which a column's ``type`` is kept, and the first of two fields
+    of one name)."""
+    if isinstance(schema, dict):
+        return schema
+    out: Dict[str, Any] = {}
+    if isinstance(schema, list):
+        for field in schema:
+            if isinstance(field, dict) and field.get("name") is not None:
+                out.setdefault(str(field["name"]), str(field.get("type", "")))
+    return out
+
+
+def _schema_of_the_files(previous: Any, model: Any, held: FilesColumns) -> Any:
+    """The schema of a snapshot: the columns of *model*, then the columns
+    *previous* has that a file still holds, then the ones the files were
+    found to hold beside those.
+
+    *model* is ``column -> type`` of the frame a write brings (or of the
+    files a compaction wrote), or ``None``.  *previous* is the schema of the
+    snapshot before.  A column is the one a read takes it for
+    (``fold_column_name``): one that *model* spells in another case than
+    *previous* is that column, under *model*'s spelling and with *model*'s
+    type, which is the type the last write gave it.  A column only
+    *previous* has is kept as it was written there, type and all.
+
+    With ``held.model_is_rebuilt`` there is no *model*: what was given as
+    one is *previous* over again (see ``FilesColumns``).
+
+    Returns *previous* itself, untouched, when there is no *model* and
+    nothing to take out or add; and *model* itself when it is not a dict of
+    columns (a schema in another shape is not put together with anything).
+    """
+    if held.model_is_rebuilt:
+        model = None
+    if model is None and held.still_held is None and not held.found:
+        return previous
+    if model is not None and not isinstance(model, dict):
+        return model
+    if model and not held.found and isinstance(previous, dict) and all(name in model for name in previous):
+        # Every column the schema had is the model's own, letter for letter:
+        # the frame a writer brings write after write.  Nothing to compare.
+        return model
+    listed: Dict[str, Any] = dict(model or {})
+    of_the_model = {fold_column_name(str(name)) for name in listed}
+    taken = set(of_the_model)
+    for name, kind in _columns_recorded(previous).items():
+        folded = fold_column_name(str(name))
+        if folded in of_the_model:
+            continue
+        if held.still_held is not None and folded not in held.still_held:
+            continue
+        taken.add(folded)
+        listed[name] = kind
+    for name, kind in held.found.items():
+        folded = fold_column_name(str(name))
+        if folded not in taken:
+            taken.add(folded)
+            listed[name] = kind
+    return listed
 
 
 def _in_the_places_of(current: List[Dict[str, Any]], sunset: set, new_resources: List[Dict[str, Any]],
@@ -501,7 +661,8 @@ class SimpleTable:
         }
 
     def update(self, new_resources, sunset_files, model_df, last_snapshot=None, last_snapshot_path=None, lineage=None, profiler: Optional[Profiler] = None,
-               keep_columns: bool = False, placed: Optional[Dict[str, Any]] = None):
+               keep_columns: bool = False, placed: Optional[Dict[str, Any]] = None,
+               files_columns: Optional[FilesColumns] = None):
         """
         Build and write a new heavy snapshot on storage.
         Returns: (snapshot_dict, snapshot_path)
@@ -511,11 +672,14 @@ class SimpleTable:
 
         Args:
             model_df: Polars DataFrame whose schema becomes the new snapshot's
-                ``schema`` / ``schemaString`` ("last write wins" — see
-                docs/03_data_model.md "Schema Field Semantics").  Pass ``None``
-                to PRESERVE the previous snapshot's schema unchanged — used by
-                delete-only writes which must not alter the table shape.  Only
-                update paths are allowed to change schema; deletes never are.
+                ``schema`` / ``schemaString`` (see docs/03_data_model.md
+                "Schema behavior").  By itself it is all of the schema; with
+                *files_columns*, which the writer gives, it is the part a
+                write's own frame decides, and the columns the table's other
+                files hold stay beside it.  Pass ``None`` to PRESERVE the
+                previous snapshot's schema unchanged — used by delete-only
+                writes which must not alter the table shape.  Only update
+                paths are allowed to change schema; deletes never are.
             lineage: Optional dict of data provenance metadata.  Stored in the
                 snapshot JSON so historical versions carry their origin.
             keep_columns: the columns the previous snapshot's schema has and
@@ -525,14 +689,30 @@ class SimpleTable:
                 still the table's, and a query is refused a column the
                 schema does not list (``DataEstimator``: "Missing required
                 column(s)"), so a compaction that rewrote only files without
-                a column made that column unreadable by name.  A write
-                leaves it False: what a write records is its own frame's
-                schema.
+                a column made that column unreadable by name.  Asked only
+                of a caller that does not give *files_columns*, which says
+                the same and more; the writer gives it.
             placed: for a new file that was written from files of the table
                 (a merge, a drain of the deletion vector), those files:
                 ``new file -> [source files]`` (``_in_the_places_of``).  The
                 new file then stands in the list where the first of them
                 stood, instead of at its end.
+            files_columns: what the writer knows of the columns the files of
+                this snapshot hold beside those of *model_df*
+                (``FilesColumns``).  With it the schema is *model_df*'s
+                columns, then the columns of the previous schema that a file
+                still holds, then the ones the files were found to hold and
+                no schema listed (``_schema_of_the_files``); *keep_columns*
+                is not asked.  A column the last write did not carry stays
+                in the schema for as long as a file holds it, and leaves it
+                with the last such file.  With ``model_df=None`` and nothing
+                to take out or add, the schema is left untouched, as
+                without it.  The snapshot records whether its schema is
+                known to list every column the files hold
+                (``SCHEMA_OF_FILES_KEY``) and whether it may list more
+                (``SCHEMA_LISTS_MORE_KEY``): a caller that does not give
+                *files_columns* leaves the fields as they were, under a new
+                version, which says that nothing is known.
         """
         p = profiler or get_null_profiler()
         if last_snapshot is not None and last_snapshot_path is not None:
@@ -560,22 +740,43 @@ class SimpleTable:
         # forward verbatim — a delete must never shrink the metadata view of
         # the table even though the delete-predicate dataframe only carries
         # the key columns.
-        if model_df is not None:
+        if model_df is not None or files_columns is not None:
             with p.span("simple_update.collect_schema"):
-                schema_list = collect_schema(model_df)
-                if not schema_list:
-                    # Fallback: derive schema from Polars dtypes if helper returns empty.
-                    schema_list = _schema_list_from_polars_df(model_df)
-                if keep_columns:
-                    schema_list = _with_the_columns_it_had(
-                        last_simple_table.get("schema"), schema_list)
-                last_simple_table["schema"] = schema_list
-                # Also store a Spark StructType JSON for downstream Delta mirrors.
-                try:
-                    last_simple_table["schemaString"] = json.dumps({"type": "struct", "fields": schema_list}, separators=(",", ":"))
-                except Exception:
-                    pass
+                schema_list = None
+                if model_df is not None:
+                    schema_list = collect_schema(model_df)
+                    if not schema_list:
+                        # Fallback: derive schema from Polars dtypes if helper returns empty.
+                        schema_list = _schema_list_from_polars_df(model_df)
+                was = last_simple_table.get("schema")
+                if files_columns is not None:
+                    # The columns the table's files hold beside the model's:
+                    # see "The schema lists the columns the table's files hold".
+                    schema_list = _schema_of_the_files(was, schema_list, files_columns)
+                elif keep_columns:
+                    schema_list = _with_the_columns_it_had(was, schema_list)
+                if schema_list is not was:
+                    last_simple_table["schema"] = schema_list
+                    # Also store a Spark StructType JSON for downstream Delta mirrors.
+                    try:
+                        last_simple_table["schemaString"] = json.dumps({"type": "struct", "fields": schema_list}, separators=(",", ":"))
+                    except Exception:
+                        pass
+                # else: nothing to take out or add, and no model: untouched.
         # else: leave last_simple_table["schema"] and ["schemaString"] untouched.
+
+        # Whether this snapshot's schema is known to list every column its
+        # files hold: said by naming this snapshot's own version, and unsaid
+        # by any other value (the one a caller that does not know leaves).
+        # And whether it may list more than they hold.
+        if files_columns is not None:
+            last_simple_table.pop(SCHEMA_LISTS_MORE_KEY, None)
+            if files_columns.covers and isinstance(last_simple_table.get("schema"), dict):
+                last_simple_table[SCHEMA_OF_FILES_KEY] = last_simple_table["snapshot_version"]
+                if not files_columns.exact:
+                    last_simple_table[SCHEMA_LISTS_MORE_KEY] = True
+            else:
+                last_simple_table.pop(SCHEMA_OF_FILES_KEY, None)
 
         # Data lineage — record provenance of this write
         if lineage and isinstance(lineage, dict):

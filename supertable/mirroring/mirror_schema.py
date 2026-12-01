@@ -5,9 +5,10 @@ What a mirror says the table's columns are.
 A Delta or an Iceberg table states its columns and their types once, for all
 of its files.  A table here does not: every file has the columns of the write
 that made it, and a read gives a column one type that all of its files can be
-read as.  The snapshot's ``schema`` is the frame of the last write in the
-type names of polars (``Float64``, ``Int16``, ``Decimal(precision=12,
-scale=2)``, ``List(Int64)``), which are the type names of neither format: a
+read as.  The snapshot's ``schema`` lists the columns in the type names of
+polars (``Float64``, ``Int16``, ``Decimal(precision=12, scale=2)``,
+``List(Int64)``), which are the type names of neither format, and with the
+type the last write gave a column where the files differ: a
 table with such a column had a Delta mirror delta-rs could not open, and the
 Iceberg mirror's schema had no fields at all.
 

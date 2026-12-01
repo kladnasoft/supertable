@@ -276,10 +276,15 @@ def _with_a_list_of_a_fixed_size() -> pl.DataFrame:
 def test_a_file_arrow_refuses_is_read_by_the_engine_that_wrote_it(lake):
     """A list of a fixed size holding a NULL is written by the engine and
     refused by the reader that goes through Arrow.  The mirror was then not
-    made, for that write and for every one after it."""
+    made, for that write and for every one after it.
+
+    (What is refused is asked of the storage's reader, which is Arrow's: the
+    library's own reader of a whole file, which this used to ask, now reads
+    such a file itself, by the engine's reader; see
+    ``test_a_file_arrow_refuses_is_read_by_the_engine.py``.)"""
     a = lake.file("a.parquet", _with_a_list_of_a_fixed_size())
     with pytest.raises(Exception):                                  # what makes this needed
-        processing._read_parquet_safe(a, must_exist=True)
+        lake.storage.read_parquet(a)
     lake.delete((a, 1))
 
     live = lake.live()

@@ -27,6 +27,7 @@ from supertable.utils.helper import fold_column_name, generate_filename, hourly_
 from supertable.config.defaults import default
 from supertable.config.settings import settings
 from supertable.storage.storage_factory import get_storage
+from supertable.storage.storage_interface import StorageInterface
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.data_classes import PredInterval
 
@@ -330,6 +331,75 @@ class SnapshotFileMissing(FileNotFoundError):
     """
 
 
+#: Arrow's own word that it cannot make a table of a file's contents.  Not
+#: that it ran out of memory, and not that it was stopped: neither says
+#: anything about the file.  (What Arrow fails to *fetch* is an ``OSError``,
+#: which is none of these.)
+_ARROW_REFUSALS: tuple = (pa.ArrowException,)
+_NOT_ARROW_REFUSALS: tuple = (MemoryError,) + tuple(
+    e for e in (getattr(pa.lib, "ArrowCancelled", None),) if e is not None
+)
+
+
+def _refused_by_arrow(error: Optional[BaseException]) -> bool:
+    """Whether *error* is Arrow refusing a file's contents: raised as it is,
+    or as what a storage raised in its place (``LocalStorage.read_parquet``
+    raises a ``RuntimeError`` that carries the text; the error it was raised
+    for is still the one being handled then, and is found behind it).
+
+    A storage that could not hand the file over (a refused request, a failed
+    download, a fault put there by a test) is not this: what it raises has no
+    error of Arrow's behind it.
+    """
+    for _step in range(8):                 # an error behind an error, not a chain without end
+        if error is None:
+            return False
+        if isinstance(error, _ARROW_REFUSALS) and not isinstance(error, _NOT_ARROW_REFUSALS):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def _read_by_the_engine_that_wrote_it(
+        path: str,
+        columns: Optional[List[str]],
+) -> Optional[polars.DataFrame]:
+    """The file *path* as polars' own reader reads it, or ``None`` when that
+    cannot read it either.
+
+    For a file Arrow refuses (``_refused_by_arrow``).  The data files are
+    written by polars, and its reader reads what its writer wrote; Arrow's
+    does not in every case: a fixed-size list (``pl.Array``) that holds a
+    NULL is written as a list of no elements, and Arrow, which expects every
+    list of such a column to be of the size, refuses the whole file.  So does
+    it a column of 128-bit whole numbers.
+
+    For a file both read, the two give the same frame: the same columns in
+    the same order, of the same types, holding the same values (sealed for
+    every column type by ``test_a_file_arrow_refuses_is_read_by_the_engine``).
+    *columns* is taken as a storage takes it (``_project_columns``): the
+    columns of it the file has, in the order asked for, one it spells in
+    another case under the file's spelling, and the whole file when it has
+    none of them.
+
+    Nothing is raised here: the caller raises what Arrow raised.
+    """
+    try:
+        data = _get_storage().read_bytes(path)
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return None                    # what stands in for a storage, and hands over no file
+        wanted = None
+        if columns:
+            wanted = StorageInterface._project_columns(
+                list(polars.read_parquet_schema(io.BytesIO(data))), columns)
+        if not wanted:
+            return polars.read_parquet(io.BytesIO(data))
+        return polars.read_parquet(io.BytesIO(data), columns=wanted).select(wanted)
+    except _KEY_VALUES_FAILURES as e:
+        logging.info(f"[read] {path} could not be read by the engine's own reader either: {e}")
+        return None
+
+
 def _read_parquet_safe(
         path: str,
         profiler: Optional[Profiler] = None,
@@ -353,6 +423,16 @@ def _read_parquet_safe(
     became wrong data that the caller reported as success (an upsert that
     kept the row it replaced, a delete that deleted nothing, a deletion
     vector carried forward without one of its parts).
+
+    The file is read through Arrow, as it always was.  One whose contents
+    Arrow refuses (``_refused_by_arrow``; not one the storage could not hand
+    over) is read by the engine that wrote it
+    (``_read_by_the_engine_that_wrote_it``), and counted as a file read
+    (``files_read_by_the_engine`` says how many were).  A table with such a
+    file could not be compacted, drained of its deleted rows or exported: the
+    read raised each time, and nothing rewrites the file but those.  What
+    neither reader can read is what it was: raised when *required*, ``None``
+    otherwise, with Arrow's error.
     """
     p = profiler or get_null_profiler()
     required = required or must_exist
@@ -384,6 +464,16 @@ def _read_parquet_safe(
         logging.info(f"[race] file vanished before read: {path}")
         return None
     except Exception as e:
+        if _refused_by_arrow(e):
+            with p.span("io.read_parquet_by_the_engine"):
+                df = _read_by_the_engine_that_wrote_it(path, columns)
+            if df is not None:
+                logging.info(f"[read] {path} was read by the engine's own reader; Arrow refused it: {e}")
+                p.add("files_read", 1)
+                p.add("files_read_by_the_engine", 1)
+                p.add("bytes_read", int(file_size))
+                p.add("rows_read", int(df.height))
+                return df
         logging.warning(f"[read] failed to read parquet at {path}: {e}")
         if required:
             raise
@@ -5337,6 +5427,202 @@ def build_stats_file(
     _write_df_parquet(combined, new_path, compression_level, profiler=p, label="stats")
     p.add("stats_rows_total", int(combined.height))
     return new_path, combined
+
+
+# ---------------------------------------------------------------------------
+# The columns a table's files hold, as the statistics show them
+# ---------------------------------------------------------------------------
+# A snapshot's ``schema`` lists the columns a query may name, and it is to
+# list a column for as long as a file of the table holds it.  Which columns
+# the files hold is not in the snapshot (a file is listed with the number of
+# its columns), and reading footers to find out is a read of every file.  The
+# statistics have it: a row for every column of every file they describe, in
+# every row group, whether or not the column has bounds (the two system
+# columns aside, which are not described).
+#
+# A row names a leaf: a column, or a field somewhere inside a nested column,
+# by its dotted path.  The column it belongs to is said by ``exact_type``
+# (``... in ["s","a"]`` is the field ``a`` of the column ``s``; no ``in``:
+# the row is a column of that very name, dots and all).  A row written before
+# ``exact_type`` does not say: ``s.a`` is then the column ``s.a`` or a field
+# of ``s``, and it is taken for either, so that neither is said to be gone.
+#
+# What is shown is true of the files that are described.  Whether that is
+# every file of the table is for the caller to ask (``files_described``)
+# before it concludes that a column is in none of them.
+
+class ColumnsShown:
+    """The columns of the files a statistics frame describes.
+
+    ``columns``: every column a row names for certain, by the name a read
+    compares (``fold_column_name``), with the leaves its rows are recorded
+    as.  ``dotted``: the same for the rows that do not say which column they
+    belong to (a dot in the name, and no ``exact_type``).
+
+    A leaf is ``(column_name, exact_type)`` as the rows have them (no exact
+    type: ``None``).  The name alone does not say which rows are meant:
+    ``s.f`` is the name of the rows of a column ``s.f`` and of the rows of
+    the field ``f`` of a struct ``s``, and only the exact type tells them
+    apart.
+    """
+
+    __slots__ = ("columns", "dotted")
+
+    def __init__(self, columns: Dict[str, Set[tuple]], dotted: Dict[str, Set[tuple]]) -> None:
+        self.columns = columns
+        self.dotted = dotted
+
+    def holds(self, name: str) -> bool:
+        """Whether a described file may hold the column *name*: a row names
+        it, or a row that does not say where it sits is *name* or lies
+        inside it."""
+        folded = fold_column_name(str(name))
+        if folded in self.columns:
+            return True
+        inside = folded + "."
+        return any(leaf == folded or leaf.startswith(inside) for leaf in self.dotted)
+
+    def not_among(self, listed) -> Set[tuple]:
+        """The leaves of the rows that name no column of *listed* (names,
+        compared as a read compares them): columns the files hold and
+        *listed* lacks.  A row that does not say where it sits is among them
+        unless it is a column of *listed* or lies inside one.  (Such a row
+        that lies inside a listed column is taken to belong to it.  Where a
+        table has both a nested column and, in another file described the
+        same old way, a column named like one of its dotted paths, that
+        second column is not found here; the footer of a file that is
+        written, or read for another column, lists it.)
+        """
+        have = {fold_column_name(str(name)) for name in listed}
+        out: Set[tuple] = set()
+        for folded, recorded in self.columns.items():
+            if folded not in have:
+                out |= recorded
+        for leaf, recorded in self.dotted.items():
+            if leaf in have:
+                continue
+            if any(leaf.startswith(name + ".") for name in have):
+                continue
+            out |= recorded
+        return out
+
+
+def _columns_shown(stats_df: polars.DataFrame) -> ColumnsShown:
+    """``columns_shown_by_statistics``, worked out of the frame."""
+    with_exact = "exact_type" in stats_df.columns
+    told = stats_df.select(["column_name"] + (["exact_type"] if with_exact else [])).unique()
+    names = told.get_column("column_name").to_list()
+    exact = told.get_column("exact_type").to_list() if with_exact else [None] * len(names)
+    columns: Dict[str, Set[tuple]] = {}
+    dotted: Dict[str, Set[tuple]] = {}
+    for name, text in zip(names, exact):
+        if name is None:
+            continue
+        name = str(name)
+        leaf = (name, str(text) if text else None)
+        column: Optional[str] = None
+        if text:
+            _leaf, said, where = str(text).partition(_EXACT_TYPE_IN)
+            if not said:
+                column = name                            # a column of this very name
+            else:
+                try:
+                    steps = json.loads(where)
+                    if isinstance(steps, list) and steps and isinstance(steps[0], str):
+                        column = steps[0]
+                except ValueError:
+                    column = None
+        elif "." not in name:
+            column = name
+        if column is not None:
+            columns.setdefault(fold_column_name(column), set()).add(leaf)
+        else:
+            dotted.setdefault(fold_column_name(name), set()).add(leaf)
+    return ColumnsShown(columns, dotted)
+
+
+def columns_shown_by_statistics(stats_df: Optional[polars.DataFrame]) -> Optional[ColumnsShown]:
+    """What *stats_df*, a table's statistics, shows of the columns of the
+    files it describes; ``None`` without a frame of statistics.
+
+    One pass over the frame's column names, made once per frame
+    (``stats_derived``)."""
+    if stats_df is None or not isinstance(stats_df, polars.DataFrame):
+        return None
+    if stats_df.height == 0 or "column_name" not in stats_df.columns:
+        return None
+    return stats_derived(stats_df, ("columns shown",), lambda: _columns_shown(stats_df))
+
+
+def files_described(stats_df: Optional[polars.DataFrame]) -> frozenset:
+    """The files *stats_df* has a row for."""
+    if stats_df is None or not isinstance(stats_df, polars.DataFrame):
+        return frozenset()
+    if stats_df.height == 0 or STATS_FILE_PATH_COL not in stats_df.columns:
+        return frozenset()
+    return stats_derived(
+        stats_df, ("described files",),
+        lambda: frozenset(stats_df.get_column(STATS_FILE_PATH_COL).unique().to_list()))
+
+
+def files_showing(stats_df: polars.DataFrame, leaves) -> Dict[tuple, List[str]]:
+    """``leaf -> the files that have a row of it``, for the leaves *leaves*:
+    ``(column_name, exact_type)`` pairs as ``ColumnsShown.not_among`` gives
+    them.  A file is among those of a leaf only when it has a row of that
+    name and of that exact type (or, for ``None``, of none)."""
+    wanted = set(leaves)
+    if not wanted:
+        return {}
+    with_exact = "exact_type" in stats_df.columns
+    rows = stats_df.filter(
+        polars.col("column_name").is_in(sorted({name for name, _exact in wanted}))
+    ).select(["column_name"] + (["exact_type"] if with_exact else []) + [STATS_FILE_PATH_COL]).unique()
+    names = rows.get_column("column_name").to_list()
+    exact = rows.get_column("exact_type").to_list() if with_exact else [None] * len(names)
+    out: Dict[tuple, List[str]] = {}
+    for name, text, file in zip(names, exact, rows.get_column(STATS_FILE_PATH_COL).to_list()):
+        leaf = (name, str(text) if text else None)
+        if leaf in wanted:
+            out.setdefault(leaf, []).append(file)
+    return out
+
+
+def columns_of_a_footer(md) -> Optional[Dict[str, polars.DataType]]:
+    """``column -> type`` of a data file, from its footer *md*: the columns
+    a read of the file gives, not their leaves.  ``None`` when Arrow cannot
+    make a schema of the footer."""
+    try:
+        return dict(polars.from_arrow(md.schema.to_arrow_schema().empty_table()).schema)
+    except Exception:
+        return None
+
+
+def columns_of_a_file(path: str, profiler: Optional[Profiler] = None) -> Optional[Dict[str, polars.DataType]]:
+    """``column -> type`` of the data file *path*, read from its footer; by
+    the engine that wrote the file where Arrow refuses its schema (see
+    ``_read_by_the_engine_that_wrote_it``).  ``None`` when the file cannot be
+    read or is not there: nothing is raised.
+
+    A footer is read with its file (a storage hands over whole objects), so
+    this is for the few files a caller cannot do without.
+    """
+    p = profiler or get_null_profiler()
+    try:
+        with p.span("schema.read_footer"):
+            data = _get_storage().read_bytes(path)
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return None
+        p.add("schema_footers_read", 1)
+        try:
+            columns = columns_of_a_footer(pq.read_metadata(io.BytesIO(data)))
+        except Exception:
+            columns = None
+        if columns is None:
+            columns = dict(polars.read_parquet_schema(io.BytesIO(data)))
+        return columns
+    except _KEY_VALUES_FAILURES as e:
+        logging.info(f"[schema] the columns of {path} could not be read from its footer: {e}")
+        return None
 
 
 # ===========================================================================

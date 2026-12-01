@@ -199,6 +199,8 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
         # NULL).  A mirror that is not made for that stays as the last one
         # left it, for every later write as well.  The engine the file was
         # written with reads it; what that cannot read either is raised.
+        # (That reader now reads such a file by the engine's reader itself,
+        # ``_read_parquet_safe``: this is reached by what failed otherwise.)
         try:
             frame = polars.read_parquet(io.BytesIO(storage.read_bytes(path)))
         except Exception:

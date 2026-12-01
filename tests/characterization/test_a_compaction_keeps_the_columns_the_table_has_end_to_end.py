@@ -143,11 +143,16 @@ def test_compacted_again_and_again(lake):
 
 def test_a_merge_of_every_small_file_records_all_their_columns():
     """As it did: the merged file has the columns of all of them, and so has the schema, also
-    the ones the last write did not carry."""
+    the ones the last write did not carry.
+
+    (The schema lists those before the compaction as well: a write keeps the columns the
+    table's other files hold.  It used to record its own frame and nothing else, and this
+    test said so before it compacted; see
+    ``test_a_column_stays_in_the_schema_while_a_file_holds_it_end_to_end.py``.)"""
     lake = Lake(max_memory_chunk_size=16 * 1024 * 1024, max_overlapping_files=100)
     lake.write(newer([1, 2]), keys=())
     lake.write(older([3]), keys=())
-    assert "extra" not in lake.schema()                      # a write records its own frame's schema
+    assert "extra" in lake.schema()                          # the file written first holds it
     lake.compact()
     assert len(lake.files()) == 1
     assert {"k", "val", "extra", "seen_at", "amount"} <= set(lake.schema())
