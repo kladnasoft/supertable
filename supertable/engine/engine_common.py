@@ -664,9 +664,18 @@ def _names_as_compared(names: Optional[Any], but_not: Optional[Any] = None) -> L
 
 def _is_one_of(names: List[str]) -> str:
     """What a ``COLUMNS(c -> ...)`` asks of a column's name for it to be one
-    of *names* (as ``_names_as_compared`` gives them)."""
-    listed = ", ".join("'" + n.replace("'", "''") + "'" for n in names)
-    return f"{_NAME_AS_COMPARED_SQL} IN ({listed})"
+    of *names* (as ``_names_as_compared`` gives them).
+
+    The two are compared as the bytes they are (``encode``).  Compared as
+    text they were compared under the connection's collation, and the
+    library's connections compare text without regard to case
+    (``default_collation='nocase'``): of every letter, where a column's name
+    is one with another only by the case of A to Z.  A role allowed ``é`` of
+    a table that also has a column ``É`` was shown both, and a query that
+    named ``"É"`` without its table read the column the role may not see.
+    """
+    listed = ", ".join("encode('" + n.replace("'", "''") + "')" for n in names)
+    return f"encode({_NAME_AS_COMPARED_SQL}) IN ({listed})"
 
 
 def _reflection_select_cols(

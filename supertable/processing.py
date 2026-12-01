@@ -2498,6 +2498,14 @@ def filter_stale_incoming_rows(
         groups.setdefault(tuple(part.schema.items()), []).append(part)
 
     position = _unused_column_name(incoming_df.columns)
+    # The greatest version of a key is held beside the incoming rows under a
+    # name none of their columns has.  It was held as ``__existing_max__``
+    # whatever they were called: with a version column of that very name the
+    # join kept the incoming column under it, the comparison compared the
+    # column with itself, and every row whose key the table holds was dropped
+    # as stale (a newer row was not written, and the write said so only in
+    # its counts).
+    greatest = _unused_column_name(list(incoming_df.columns) + [position], "__existing_max__")
     numbered = incoming_df.select(
         [polars.col(c) for c in dict.fromkeys(overwrite_columns + [newer_than_col])]
     ).with_row_index(position)
@@ -2515,7 +2523,7 @@ def filter_stale_incoming_rows(
         with p.span("newer_than.group_agg"):
             existing_max = existing.group_by(overwrite_columns).agg(
                 _greatest_version(newer_than_col, existing.schema[newer_than_col])
-                .alias("__existing_max__")
+                .alias(greatest)
             )
         # Inner join: only the incoming rows this group holds the key of are
         # compared with it.  nulls_equal=True so a NULL key compares against
@@ -2535,10 +2543,10 @@ def filter_stale_incoming_rows(
             # An incoming row is kept where the group has no version for its
             # key (every one of them NULL), or an older one.
             newer = _is_newer(
-                polars.col(newer_than_col), polars.col("__existing_max__"),
-                joined.schema[newer_than_col], joined.schema["__existing_max__"],
+                polars.col(newer_than_col), polars.col(greatest),
+                joined.schema[newer_than_col], joined.schema[greatest],
                 column=newer_than_col)
-            kept = (polars.col("__existing_max__").is_null() | newer).fill_null(False)
+            kept = (polars.col(greatest).is_null() | newer).fill_null(False)
             stale.append(joined.filter(~kept).get_column(position))
 
     if not stale:
@@ -3917,10 +3925,15 @@ def _derive_stale_and_deletes(
         # de-duplicated by the writer anyway.
         with p.span("newer_than.drop_tombstoned"):
             live = _drop_tombstoned(matched, dead_rowids)
+        # Under a name no incoming column has: see ``filter_stale_incoming_rows``.
+        # With a version column called ``__existing_max__`` the join kept the
+        # incoming column under that name, nothing was newer than itself, and
+        # every incoming row was dropped, a new key's row among them.
+        greatest = _unused_column_name(incoming_df.columns, "__existing_max__")
         with p.span("newer_than.group_agg"):
             existing_max = live.group_by(overwrite_columns).agg(
                 _greatest_version(newer_than_col, live.schema[newer_than_col])
-                .alias("__existing_max__")
+                .alias(greatest)
             )
         with p.span("newer_than.join_filter"):
             # nulls_equal=True keeps this consistent with the null-safe delete
@@ -3929,9 +3942,9 @@ def _derive_stale_and_deletes(
                 existing_max, on=overwrite_columns, how="left", nulls_equal=True
             )
             filtered = joined.filter(
-                polars.col("__existing_max__").is_null()
-                | (polars.col(newer_than_col) > polars.col("__existing_max__"))
-            ).drop("__existing_max__")
+                polars.col(greatest).is_null()
+                | (polars.col(newer_than_col) > polars.col(greatest))
+            ).drop(greatest)
     else:
         filtered = incoming_df
 

@@ -17,6 +17,7 @@ from supertable.rbac.role_manager import RoleManager
 from supertable.rbac.permissions import has_permission, Permission, RoleType
 from supertable.rbac.filter_builder import FilterBuilder
 from supertable.rbac.row_column_security import normalize_allowed_columns
+from supertable.utils.helper import fold_column_name
 from supertable.utils.sql_parser import SQLParser
 
 
@@ -79,8 +80,35 @@ def _resolve_table_entry(role_tables: dict, table_name: str) -> dict:
 
     Returns the table-specific entry if it exists, otherwise the ``"*"``
     default entry.  Returns ``None`` if neither exists.
+
+    A table's name is in lower case (the catalog takes no other), and a role
+    is a document someone wrote: an entry ``"Orders"`` can only be meant for
+    ``orders``.  It was looked for by its exact spelling, never found, and
+    beside a ``"*"`` entry the table was given the wildcard's access: a role
+    written ``{"Orders": <two columns, one region>, "*": <everything>}``
+    read every column and row of ``orders``.  An entry whose name, in lower
+    case, is the table's is the table's entry.  Two such entries for one
+    table say two things about it, and neither is taken: the table is then
+    not covered by the role (not by its ``"*"`` either).
+
+    The name asked for is taken as it is.  A table asked for as ``ORDERS``
+    is no table, and is not looked up under the entry ``orders``: it is
+    refused here as it always was.
     """
-    return role_tables.get(table_name) or role_tables.get("*")
+    entry = role_tables.get(table_name)
+    if entry:
+        return entry
+    if table_name != "*" and isinstance(table_name, str):
+        spelled_otherwise = [
+            name for name in role_tables
+            if isinstance(name, str) and name not in ("*", table_name)
+            and fold_column_name(name) == table_name
+        ]
+        if len(spelled_otherwise) > 1:
+            return None
+        if spelled_otherwise and role_tables[spelled_otherwise[0]]:
+            return role_tables[spelled_otherwise[0]]
+    return role_tables.get("*")
 
 
 def _check_table_access(role_tables: dict, table_name: str, permission_label: str) -> None:
@@ -634,8 +662,12 @@ def restrict_read_access(
         # In that case we cannot enumerate the requested columns at parse
         # time — the RBAC view will enforce column projection at execution.
         if pt.columns:
-            requested_lower = {c.lower() for c in pt.columns}
-            allowed_lower = {c.lower() for c in allowed_columns}
+            # Names are one column where the engine takes them for one: by
+            # the case of A to Z and nothing else (``fold_column_name``).
+            # ``lower()`` makes ``É`` the ``é`` a role is allowed, and the
+            # two are two columns of a table.
+            requested_lower = {fold_column_name(c) for c in pt.columns}
+            allowed_lower = {fold_column_name(c) for c in allowed_columns}
             denied = requested_lower - allowed_lower
             if denied:
                 raise PermissionError(

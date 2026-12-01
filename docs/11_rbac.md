@@ -54,6 +54,8 @@ Each table entry supports:
 
 The key `"*"` grants a default table definition. A table-specific entry is chosen before that wildcard entry; the two definitions are not merged. Access-control lookup uses the simple table name, not a `super.table` key.
 
+A table's entry is found whatever case the role writes its name in. A table's name is always in lower case, so an entry `"Orders"` can only be meant for `orders`; it used to be looked for by its exact spelling, was never found, and beside a `"*"` entry the table was given the wildcard's access: a role written `{"Orders": <two columns, one region>, "*": <everything>}` read every column and row of `orders`. The entry under the table's own name comes first. Two entries for one table that differ only in case (`"Orders"` and `"ORDERS"`) say two things about it, and neither is taken: the role then does not cover that table, not by its `"*"` either. The name asked for is taken as it is: a table asked for as `ORDERS` is no table, and is refused as before. This is one lookup for reads, writes and metadata (`_resolve_table_entry`), so a role whose only entry for a table is misspelt, which used to be refused for that table, is now held to that entry.
+
 ```python
 role_data = {
     "role_name": "report_reader",
@@ -68,7 +70,7 @@ role_data = {
 }
 ```
 
-For a non-admin reader, an absent matching table entry denies access. `columns=[]` denies all columns. Mixing `"*"` with named columns is rejected when preparing a new or updated role. Existing mixed wildcard definitions are normalized toward their explicit names during read checks. Column comparisons in authorization are case-insensitive.
+For a non-admin reader, an absent matching table entry denies access. `columns=[]` denies all columns. Mixing `"*"` with named columns is rejected when preparing a new or updated role. Existing mixed wildcard definitions are normalized toward their explicit names during read checks. Column comparisons in authorization are without regard to the case of A to Z, which is how the engine compares column names; `É` and `é` are two columns of a table, and a role allowed one is not allowed the other. The check of a query's columns used to fold both with `lower()`, and the role's view asked for its names under the connection's collation, which compares text without regard to the case of any letter: a role allowed `["k", "é"]` of a table that also has `É` read `É` with a query that named it without its table beside the allowed one. The names are compared as the bytes they are (`engine_common._is_one_of`), and folded as the engine folds them (`fold_column_name`).
 
 A stored legacy list of table names is accepted by access checks as unrestricted row/column entries, but new role creation should use the dictionary form shown above.
 

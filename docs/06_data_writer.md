@@ -83,7 +83,7 @@ result = writer.write(
 
 For each matching key, the implementation computes the maximum existing value of `newer_than`. An incoming row survives when that maximum is null or the incoming value is strictly greater. Equal values are stale. With a non-null existing maximum, a null incoming value does not pass. The comparison uses the referenced physical candidate files before already-deleted matches are excluded from the new deletion pairs, so a still-present tombstoned row can affect the maximum.
 
-`newer_than` must name an input column and requires overwrite columns. Incoming rows are compared with existing data, not with each other.
+`newer_than` must name an input column and requires overwrite columns. Incoming rows are compared with existing data, not with each other. The column may have any name. The greatest version of a key is held beside the incoming rows under a name none of their columns has; it used to be held as `__existing_max__` whatever they were called, and with a version column of that very name the rows were compared with themselves: a newer row was dropped as stale (`(3, 1, 1, 0)` where `(3, 2, 2, 1)` was due), and with the write probe on the row of a new key was dropped too. A frame with a column of that name that was not the version had its rows compared with that column on the probe's route, and the column was dropped from what was written.
 
 ### Delete matching rows
 
