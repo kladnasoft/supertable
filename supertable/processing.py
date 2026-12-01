@@ -2514,7 +2514,8 @@ def filter_stale_incoming_rows(
         # Get max(newer_than_col) per key group from existing data
         with p.span("newer_than.group_agg"):
             existing_max = existing.group_by(overwrite_columns).agg(
-                polars.col(newer_than_col).max().alias("__existing_max__")
+                _greatest_version(newer_than_col, existing.schema[newer_than_col])
+                .alias("__existing_max__")
             )
         # Inner join: only the incoming rows this group holds the key of are
         # compared with it.  nulls_equal=True so a NULL key compares against
@@ -2550,6 +2551,25 @@ def filter_stale_incoming_rows(
         .filter(~polars.col(position).is_in(stale_rows.implode()))
         .drop(position)
     )
+
+
+def _greatest_version(column: str, dtype) -> "polars.Expr":
+    """The greatest value of the version column *column* in a group of rows,
+    in the order versions are compared in (``_is_newer``).
+
+    That order has NaN above every number, as the engine's has.  The
+    aggregate's own ``max`` does not: within one chunk of rows it leaves NaN
+    out, and over two chunks put end to end it returns NaN.  So for a key
+    whose live versions are NaN and 1.0, an incoming 2.0 was stale when the
+    two rows lay in two files and got in when they lay in one, and always
+    got in with the write probe on, whose rows arrive as one chunk.  A group
+    that holds a NaN has NaN for its greatest, wherever its rows lie.
+    """
+    greatest = polars.col(column).max()
+    if dtype in _FRACTIONS:
+        return (polars.when(polars.col(column).is_nan().any())
+                .then(polars.lit(float("nan"), dtype=dtype)).otherwise(greatest))
+    return greatest
 
 
 _TIME_UNIT_ORDER = {"ms": 0, "us": 1, "ns": 2}
@@ -3739,10 +3759,20 @@ def _duckdb_probe_overlap_matches(
     # Proactive: honours SUPERTABLE_DUCKDB_PRESIGNED exactly like the read path.
     duck_paths, duck_to_key = _resolve(force_presign=False)
 
-    select_cols = ["filename", quote_if_needed(ROWID_COL)]
-    select_cols += [quote_if_needed(c) for c in overwrite_columns]
-    if newer_than_col:
-        select_cols.append(quote_if_needed(newer_than_col))
+    # Each column is given back under the name it is asked by.  DuckDB finds
+    # a column without regard to the case of A to Z and names what it returns
+    # as the first file it is handed spells it: asked for "v" of files that
+    # spell it "V", it returned a column "V", which was no version column to
+    # what follows, and a stale row replaced a newer one.  The files come in
+    # the order of a set, so with both spellings among them the name was one
+    # or the other from run to run.
+    def as_asked(column: str) -> str:
+        return f"src.{quote_if_needed(column)} AS {quote_if_needed(column)}"
+
+    select_cols = ["filename", as_asked(ROWID_COL)]
+    select_cols += [as_asked(c) for c in overwrite_columns]
+    if newer_than_col and newer_than_col not in overwrite_columns:
+        select_cols.append(as_asked(newer_than_col))
     join_cond = " AND ".join(
         f"src.{quote_if_needed(c)} IS NOT DISTINCT FROM k.{quote_if_needed(c)}"
         for c in overwrite_columns
@@ -3873,7 +3903,14 @@ def _derive_stale_and_deletes(
     p = profiler or get_null_profiler()
     matched = _align_keys_to_incoming(matched, incoming_df, overwrite_columns, newer_than_col)
 
-    if newer_than_col and newer_than_col in matched.columns:
+    if newer_than_col and newer_than_col not in matched.columns:
+        # The scan was asked for the version column and names every column
+        # as it is asked: without it here nothing would be filtered, and
+        # every incoming row would be taken for newer.  The caller leaves
+        # the write to the join.
+        raise KeyError(
+            f"the scan returned no column {newer_than_col!r} to compare versions by")
+    if newer_than_col:
         # Dead rows carry no watermark (AUDIT_BUGS M1).  Applied to the
         # aggregation only: the delete pairs below are derived from the
         # unfiltered set, where an already-tombstoned rowid is harmless and is
@@ -3882,7 +3919,8 @@ def _derive_stale_and_deletes(
             live = _drop_tombstoned(matched, dead_rowids)
         with p.span("newer_than.group_agg"):
             existing_max = live.group_by(overwrite_columns).agg(
-                polars.col(newer_than_col).max().alias("__existing_max__")
+                _greatest_version(newer_than_col, live.schema[newer_than_col])
+                .alias("__existing_max__")
             )
         with p.span("newer_than.join_filter"):
             # nulls_equal=True keeps this consistent with the null-safe delete
@@ -4354,6 +4392,15 @@ def _the_scan_compares_as_the_join(
         incoming = _incoming_kinds(incoming_df, columns)
         if set(incoming) != set(columns):
             return False                     # a nested column among them
+        # A candidate that spells one of these columns in another case of A
+        # to Z.  To the scan, as to a read, it is the same column; the rows
+        # below are found by the name as the frame spells it, so nothing here
+        # would be asked about what that file holds under the other spelling
+        # (text where the frame has whole numbers, another scale).  The join
+        # binds the name file by file and is the reference: it is left the
+        # write.
+        if _spelled_another_way(stored_stats_df, columns, candidates):
+            return False
         kind_columns = [c for c in _KIND_COLUMNS if c in stored_stats_df.columns]
 
         def _recorded() -> polars.DataFrame:
@@ -4426,6 +4473,34 @@ def _the_scan_compares_as_the_join(
     except _KEY_VALUES_FAILURES as e:
         logging.debug(f"[write-probe] the files' key types could not be compared, using the polars path: {e}")
         return False
+
+
+def _spelled_another_way(
+        stored_stats_df: polars.DataFrame,
+        columns: List[str],
+        candidates: List[str],
+) -> bool:
+    """Whether one of the files *candidates* holds a column that is one of
+    *columns* to a read (``fold_column_name``) and is spelled another way.
+
+    The names the statistics hold are taken once for a statistics frame;
+    nearly every table spells a column one way, and is answered from them
+    without a look at its rows.
+    """
+    names = stats_derived(
+        stored_stats_df, ("column names",),
+        lambda: frozenset(
+            name for name in stored_stats_df.get_column("column_name").unique().to_list()
+            if name is not None))
+    asked = set(columns)
+    folded = {fold_column_name(c) for c in columns}
+    others = [name for name in names if name not in asked and fold_column_name(name) in folded]
+    if not others:
+        return False
+    return stored_stats_df.filter(
+        polars.col("column_name").is_in(others)
+        & polars.col(STATS_FILE_PATH_COL).is_in(candidates)
+    ).height > 0
 
 
 #: ``resolve_overwrite_writes`` was not told about the table's statistics.
