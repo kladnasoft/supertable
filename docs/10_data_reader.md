@@ -44,6 +44,7 @@ reader.execute(
     with_scan: bool = False,
     engine: Engine = Engine.AUTO,
     fullscan: bool = False,
+    row_cap: int | None = None,
 ) -> tuple[polars.DataFrame, Status, str | None]
 ```
 
@@ -52,6 +53,7 @@ reader.execute(
 | `role_name` | Name of the role to resolve in this organization and SuperTable |
 | `engine` | An `Engine` enum member. It chooses where the query runs; the query is read as DuckDB SQL whichever is chosen |
 | `fullscan` | Bypasses SuperTable's statistics-based file pruning |
+| `row_cap` | Holds the result to that many rows: the statement the engine runs is given that `LIMIT` when it has none or a larger one, and keeps its own when it asks for fewer. The query's text is not rewritten for it. A row bound that is not a plain number (`LIMIT 50%`, `LIMIT (SELECT 2)`, `LIMIT 1 + 1`) cannot be held and is refused on DuckDB. `EXPLAIN` and `SHOW STATS` take no bound |
 | `with_scan` | Accepted by the current signature but not used in the execution body |
 
 `Status.OK.value` is `"ok"`; `Status.ERROR.value` is `"error"`. A successful ordinary query normally returns `message=None`. Execution failures caught inside the main execution block return an empty DataFrame with `Status.ERROR` and the exception text.
@@ -59,6 +61,10 @@ reader.execute(
 Authorization and parser construction occur before that broad execution handler. Callers must also handle exceptions such as `PermissionError`, invalid parser inputs, and catalog failures during preflight; an error is not always represented by the status tuple.
 
 `execute()` does not add a row limit. Materialization consumes the complete result into memory. Choose SQL `LIMIT` or `stream()` when the expected result is large.
+
+An `INTERVAL` in the result (`ts - ts`, `MAX(ts) - MIN(ts)`, `INTERVAL 1 HOUR`) is returned as `Duration('us')`, a day being 24 hours. An interval that holds months has no length and is refused with an error that names the column: write `CAST(... AS VARCHAR)` for its text, or take its parts with `date_part()` or `date_diff()`. A column of a type polars cannot hold at all is an error status, not an exception.
+
+A table with no file left is read as an empty relation typed from its recorded schema, with the types DuckDB gives the table's files: a list is a list of what it holds, a struct has its fields, a polars `Duration` is its count (`BIGINT`), a column of nothing but nulls a 32-bit integer.
 
 AUTO can select Spark when a registered cluster meets the estimated size threshold. A Spark result is materialized the same way, from the stream handle described in [Query engine](09_query_engine.md#5-spark-execution).
 
@@ -74,7 +80,7 @@ The read gate permits one read statement and rejects writes, multiple statements
 
 The SQL role is supplied directly by the caller. `DataReader` does not authenticate a username, select a user's role, or verify a bearer token. An application exposing it must resolve the caller's permitted role before invoking this API.
 
-After the table preflight the role is read from Redis in one round trip (`restrict_read_access`, through `RedisCatalog.rbac_access_read`) on Redis 7 and later, and in the four it always took on an older Redis; see [RBAC](11_rbac.md#6-enforcement-during-reads-and-writes). A query makes 5 round trips to Redis, 4 with monitoring off, whatever the number of its tables in one lake: whether the lake and the tables are there, with the root for the replica the lake may be, in one transaction (`RedisCatalog.root_and_leaves_exist`); the role; the root and the tables' entries in one transaction (`RedisCatalog.get_root_and_leaf_items`), after which the lake objects do not ask for the root again; the engine's configuration; and the monitoring record. Each further lake adds two, and so does a replica, whose tables are its source's. `SHOW STATS` makes 4, the table's entry being fetched by itself. The commands are the ones that were sent one at a time (three round trips for each table before the role; two, and one for each table, after it), and they are sent at the same two points of a query, so nothing is read on the other side of the role check from where it was read. The separate calls are made, from the first of them, whenever one of the two reads is not to be had: the catalog or the lake object is not the library's own (a subclass, a test double, a call replaced on it, `exists` or `get` replaced on the Redis client), a table name no key can be built from, or a failure of the read; and a lake that has to be listed (a table named like its SuperTable, a table without a snapshot under its name) is asked for its root after the listing, as before. `tests/characterization/test_the_round_trips_of_a_query_to_redis.py` pins the sequence.
+After the table preflight the role is read from Redis in one round trip (`restrict_read_access`, through `RedisCatalog.rbac_access_read`) on Redis 7 and later, and in the four it always took on an older Redis; see [RBAC](11_rbac.md#6-enforcement-during-reads-and-writes). A query makes 5 round trips to Redis, 4 with monitoring off, whatever the number of its tables in one lake: whether the lake and the tables are there, with the root for the replica the lake may be, in one transaction (`RedisCatalog.root_and_leaves_exist`); the role; the root and the tables' entries in one transaction (`RedisCatalog.get_root_and_leaf_items`), after which the lake objects do not ask for the root again; the engine's configuration; and the monitoring record. Each further lake adds three (the third is its own role: a table is read under the role of its own SuperTable, see [RBAC](11_rbac.md)), and a replica adds two, its tables being its source's. `SHOW STATS` makes 4, the table's entry being fetched by itself. The commands are the ones that were sent one at a time (three round trips for each table before the role; two, and one for each table, after it), and they are sent at the same two points of a query, so nothing is read on the other side of the role check from where it was read. The separate calls are made, from the first of them, whenever one of the two reads is not to be had: the catalog or the lake object is not the library's own (a subclass, a test double, a call replaced on it, `exists` or `get` replaced on the Redis client), a table name no key can be built from, or a failure of the read; and a lake that has to be listed (a table named like its SuperTable, a table without a snapshot under its name) is asked for its root after the listing, as before. `tests/characterization/test_the_round_trips_of_a_query_to_redis.py` pins the sequence.
 
 ## 3. EXPLAIN and SHOW STATS
 
@@ -185,7 +191,7 @@ query_sql(
 ) -> tuple[list[str], list[list], list[dict]]
 ```
 
-For ordinary SELECT queries the helper appends a default LIMIT unless a trailing numeric `LIMIT` with an optional numeric `OFFSET` is already recognized. It does not cap an existing limit. Its detection is textual, not a complete rewrite of arbitrary SQL; omit a trailing semicolon when relying on the appended limit because the current helper appends to the original SQL text.
+The result of a SELECT is held to `limit` rows: the helper hands the bound to the reader (`execute(row_cap=limit)`), which puts it on the statement the engine runs. A query without a row bound gets one, a larger `LIMIT` is brought down to it, a smaller one stands. The query's text reaches the reader as it was given: the bound used to be written into it, by writing the whole query out again with SQLGlot, which changed what some queries mean (see [Query engine](09_query_engine.md), section 1).
 
 The helper converts NaN values to nulls where Polars permits it and returns rows as lists. Each column metadata entry contains `name`, the string form of its Polars `type`, and `nullable=True`; nullability is not inferred. The optional `out` dictionary receives `query_id` and `query_hash` if planning occurred. `Status.ERROR` becomes `RuntimeError("Query execution failed: ...")`.
 

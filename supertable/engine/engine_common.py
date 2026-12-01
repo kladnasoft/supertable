@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import threading
@@ -21,7 +22,16 @@ from supertable.config.defaults import logger
 from supertable.config.settings import settings
 from supertable.config.homedir import get_app_home
 from supertable.engine.engine_config import normalize_memory_size
-from supertable.utils.sql_compat import is_cte_reference
+from supertable.utils.engine_reading import (
+    EngineReadingError,
+    engine_reading,
+    name_as_compared,
+)
+from supertable.utils.sql_compat import (
+    is_cte_reference,
+    table_reading_keys,
+    written_table,
+)
 
 
 # =========================================================
@@ -85,10 +95,31 @@ def hashed_table_name(
         simple_name: str,
         simple_version: int,
         columns: Optional[List[str]] = None,
+        possible: Optional[List[str]] = None,
 ) -> str:
-    """Generate a deterministic table name from (super, simple, version, columns)."""
-    cols_part = ",".join(sorted(columns)) if columns else "*"
-    key = f"{super_name}_{simple_name}_{simple_version}_{cols_part}"
+    """Generate a deterministic table name from (super, simple, version, columns).
+
+    The four are hashed as a list, each one whole.  They were joined with
+    ``_``, which SuperTable and table names hold themselves: ``sales`` +
+    ``eu_orders`` and ``sales_eu`` + ``orders`` were one text and one name,
+    and so were a table ``t_1`` at version 2 and a table ``t`` at version
+    ``1_2``-shaped columns.  Two tables of one query under one name is two
+    aliases reading one view (``DuckDBEngine._build_view_chain`` no longer
+    relies on the names differing, either).
+
+    *possible* are the names a narrowed reflection shows where the files hold
+    them (``_reflection_select_cols``): two reflections that differ in them
+    are two SELECTs, and have two names.  Without any the name is what it was.
+    """
+    cols_part: Any = sorted(str(c) for c in columns) if columns else "*"
+    parts: List[Any] = [str(super_name), str(simple_name), simple_version, cols_part]
+    shown_where_held = _names_as_compared(possible) if columns else []
+    if shown_where_held:
+        parts.append(shown_where_held)
+    key = json.dumps(
+        parts,
+        ensure_ascii=False, separators=(",", ":"), default=str,
+    )
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
     return f"st_{digest}"
 
@@ -612,7 +643,36 @@ def wants_presign_retry(error: BaseException) -> bool:
 # Reflection table creation
 # =========================================================
 
-def _reflection_select_cols(columns: Optional[List[str]]) -> str:
+#: The name of a column as DuckDB compares names, for the ``c`` of a
+#: ``COLUMNS(c -> ...)``: what ``engine_reading.name_as_compared`` is in
+#: Python.  ``lower(c)`` is not it: that makes ``É`` and ``é`` one name, which
+#: they are not to DuckDB.
+_NAME_AS_COMPARED_SQL = (
+    "translate(c, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+)
+
+
+def _names_as_compared(names: Optional[Any], but_not: Optional[Any] = None) -> List[str]:
+    """*names* as DuckDB compares them, each once and in order, without the
+    ones DuckDB takes for one of *but_not*."""
+    taken = {name_as_compared(n) for n in (but_not or []) if n}
+    return sorted({
+        name_as_compared(n) for n in (names or [])
+        if n and str(n).strip() and name_as_compared(n) not in taken
+    })
+
+
+def _is_one_of(names: List[str]) -> str:
+    """What a ``COLUMNS(c -> ...)`` asks of a column's name for it to be one
+    of *names* (as ``_names_as_compared`` gives them)."""
+    listed = ", ".join("'" + n.replace("'", "''") + "'" for n in names)
+    return f"{_NAME_AS_COMPARED_SQL} IN ({listed})"
+
+
+def _reflection_select_cols(
+        columns: Optional[List[str]],
+        possible: Optional[List[str]] = None,
+) -> str:
     """Build the SELECT projection for a reflection table/view.
 
     With no explicit ``columns`` this is a bare ``*``. With an explicit
@@ -621,6 +681,30 @@ def _reflection_select_cols(columns: Optional[List[str]]) -> str:
     ``COLUMNS(c -> c IN (...))`` tail rather than by name — so pre-migration
     parquet that predates ``__rowid__`` does not raise "Referenced column
     not found"; the absent system column is simply omitted from the scan.
+
+    *possible* are names the query reads in the place of a column without
+    saying of which table (``TableDefinition.possible_columns``).  Each is
+    shown where the files hold a column of that name, and is not an error
+    where they do not: the same tail asks for them.  DuckDB decides, when it
+    binds the SELECT, from the files themselves.  The snapshot's schema is
+    not asked.  It lists what the files hold only where the snapshot says so
+    (``simple_table.schema_covers_the_files``): the schema of a table last
+    written by a library from before that is the frame of that write, and a
+    column only an older file holds is not in it.  Such a name left out of
+    the view was bound to the column of that name in the next table of the
+    query:
+
+        SELECT o.k FROM outer_t o
+         WHERE o.k IN (SELECT i.k FROM inner_t i WHERE extra = 'x')
+
+    answered with ``outer_t.extra`` where ``inner_t.extra`` was in a file
+    written before the table's last write left the column out.  And a
+    schema that does list what the files hold may list a column that no
+    file holds any more, which is an error only to a query that asks that
+    table for it by name.
+
+    A ``COLUMNS(...)`` that finds no column is an error to DuckDB, so the
+    names are asked for with the system columns, of which a file has one.
     """
     if not columns:
         return "*"
@@ -628,8 +712,14 @@ def _reflection_select_cols(columns: Optional[List[str]]) -> str:
     public = [c for c in columns if c and c.strip() and c not in system]
     wants_system = any(c in system for c in columns)
     parts = [quote_if_needed(c) for c in public]
+    asked = []
     if wants_system:
-        parts.append(f"COLUMNS(c -> c IN ('{ROWID_COL}', '{TIMESTAMP_COL}'))")
+        asked.append(f"c IN ('{ROWID_COL}', '{TIMESTAMP_COL}')")
+    where_held = _names_as_compared(possible, but_not=columns)
+    if where_held:
+        asked.append(_is_one_of(where_held))
+    if asked:
+        parts.append(f"COLUMNS(c -> {' OR '.join(asked)})")
     return ", ".join(parts) if parts else "*"
 
 
@@ -639,22 +729,26 @@ def create_reflection_table(
         files: List[str],
         columns: Optional[List[str]] = None,
         column_types: Optional[Dict[str, str]] = None,
+        possible: Optional[List[str]] = None,
 ) -> None:
     """CREATE TABLE ... AS SELECT ... FROM parquet_scan(...).
 
     With no *files* but a declared *column_types*, materialises a typed empty
     table — the eager counterpart of create_reflection_view's empty relation, so
     SUPERTABLE_DUCKDB_MATERIALIZE=table reads an empty table the same way.
+
+    *possible* is ``_reflection_select_cols``'s: names shown where the table
+    holds a column of that name.
     """
     if not files:
-        empty_select = _empty_relation_select(columns, column_types)
+        empty_select = _empty_relation_select(columns, column_types, possible)
         if empty_select is None:
             raise ValueError(f"No files provided for reflection table '{table_name}'")
         con.execute(f"CREATE TABLE {table_name} AS SELECT {empty_select} WHERE 1=0;")
         return
 
     parquet_files_str = ", ".join(f"'{escape_parquet_path(f)}'" for f in files)
-    select_cols = _reflection_select_cols(columns)
+    select_cols = _reflection_select_cols(columns, possible)
 
     sql = (
         f"CREATE TABLE {table_name} AS "
@@ -673,6 +767,7 @@ def create_reflection_table_with_presign_retry(
         columns: Optional[List[str]] = None,
         log_prefix: str = "",
         column_types: Optional[Dict[str, str]] = None,
+        possible: Optional[List[str]] = None,
 ) -> bool:
     """
     Create a reflection table with automatic presign fallback on HTTP errors.
@@ -680,9 +775,13 @@ def create_reflection_table_with_presign_retry(
     """
     configure_httpfs_and_s3(con, files)
     tried_presign = False
+    # Handed on only when there is something to hand on, as ``over`` is in
+    # the view's twin below: what stands in for the function it calls is
+    # called as it always was.
+    more = {"possible": possible} if possible else {}
 
     try:
-        create_reflection_table(con, table_name, files, columns, column_types)
+        create_reflection_table(con, table_name, files, columns, column_types, **more)
     except Exception as e:
         msg = str(e)
         if wants_presign_retry(e):
@@ -690,7 +789,8 @@ def create_reflection_table_with_presign_retry(
             tried_presign = True
             presigned_files = make_presigned_list(storage, files)
             configure_httpfs_and_s3(con, presigned_files)
-            create_reflection_table(con, table_name, presigned_files, columns, column_types)
+            create_reflection_table(
+                con, table_name, presigned_files, columns, column_types, **more)
         else:
             raise
 
@@ -711,14 +811,21 @@ def create_reflection_table_with_presign_retry(
 #: rejected outright. A table of exact base names also avoids the substring
 #: traps a looser match would hit — "uint8" contains "int8", and "datetime"
 #: contains both "date" and "time".
+#:
+#: Each is the type DuckDB gives the column when it reads the table's FILES,
+#: which is not always the type polars wrote: a ``Duration`` is stored as its
+#: count (a BIGINT to DuckDB; it was mapped to INTERVAL here, and an emptied
+#: table then had a column of another type than the day before, one the
+#: result could not even be returned in), and a column of nothing but nulls
+#: (``Null``) as a 32-bit integer.
 _DUCKDB_TYPE_BY_POLARS_BASE: Dict[str, str] = {
     "int8": "TINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64": "BIGINT",
     "uint8": "UTINYINT", "uint16": "USMALLINT", "uint32": "UINTEGER", "uint64": "UBIGINT",
     "float32": "FLOAT", "float64": "DOUBLE",
     "boolean": "BOOLEAN", "bool": "BOOLEAN",
-    "date": "DATE", "time": "TIME", "duration": "INTERVAL",
+    "date": "DATE", "time": "TIME", "duration": "BIGINT",
     "utf8": "VARCHAR", "string": "VARCHAR", "categorical": "VARCHAR", "enum": "VARCHAR",
-    "binary": "BLOB",
+    "binary": "BLOB", "null": "INTEGER",
 }
 
 #: Fallback for a type this mapping does not know. VARCHAR is the conservative
@@ -727,18 +834,100 @@ _DUCKDB_TYPE_BY_POLARS_BASE: Dict[str, str] = {
 _DUCKDB_TYPE_FALLBACK = "VARCHAR"
 
 
+def _top_level_parts(text: str) -> List[str]:
+    """*text* cut at the commas that are inside no bracket and no quote."""
+    parts: List[str] = []
+    depth, quote, start = 0, "", 0
+    position = 0
+    while position < len(text):
+        char = text[position]
+        if quote:
+            if char == "\\":
+                position += 1                 # the next character is escaped
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:position])
+            start = position + 1
+        position += 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _struct_type_for_polars(inside: str) -> Optional[str]:
+    """``STRUCT(a BIGINT, ...)`` for the fields polars writes as
+    ``{'a': Int64, ...}``; ``None`` when they cannot be read."""
+    import ast
+
+    text = inside.strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    fields = []
+    for entry in _top_level_parts(text[1:-1]):
+        # 'name': Type   — the name is a Python string, quotes and all.
+        quote = entry[:1]
+        if quote not in ("'", '"'):
+            return None
+        end, position = -1, 1
+        while position < len(entry):
+            if entry[position] == "\\":
+                position += 2
+                continue
+            if entry[position] == quote:
+                end = position
+                break
+            position += 1
+        rest = entry[end + 1:].lstrip() if end > 0 else ""
+        if end < 0 or not rest.startswith(":"):
+            return None
+        try:
+            name = ast.literal_eval(entry[:end + 1])
+        except Exception:
+            return None
+        if not isinstance(name, str) or not name:
+            return None
+        fields.append(f"{quote_if_needed(name)} {duckdb_type_for_polars(rest[1:])}")
+    if not fields:
+        return None                           # DuckDB has no struct of nothing
+    return "STRUCT(" + ", ".join(fields) + ")"
+
+
 def duckdb_type_for_polars(polars_type: Optional[str]) -> str:
     """Translate a declared polars type name into a DuckDB type.
 
     Only the type *class* has to survive: this types a zero-row relation, so no
     value is ever stored or read back. What matters is that aggregates and
     comparisons bind the way they would over the real table.
+
+    That holds for a nested column too: a list is a list of what it holds, and
+    a struct has its fields.  Both used to fall back to VARCHAR, so an emptied
+    table answered ``len(lst)`` with the length of a text and refused
+    ``st.a``, where the same queries the day before read a list and a field.
+    A fixed-size ``Array`` is read from a file as a list, and is one here.
     """
     text = (polars_type or "").strip()
     if not text:
         return _DUCKDB_TYPE_FALLBACK
 
     base = text.split("(", 1)[0].strip().lower()
+    inside = text.split("(", 1)[1] if "(" in text else ""
+    if inside.rstrip().endswith(")"):
+        inside = inside.rstrip()[:-1]
+
+    if base in ("list", "array"):
+        parts = _top_level_parts(inside)
+        if not parts:
+            return _DUCKDB_TYPE_FALLBACK
+        return f"{duckdb_type_for_polars(parts[0])}[]"
+
+    if base == "struct":
+        return _struct_type_for_polars(inside) or _DUCKDB_TYPE_FALLBACK
 
     if base == "decimal":
         # ``Decimal(precision=18, scale=2)`` is how the type is recorded, and
@@ -771,18 +960,28 @@ def duckdb_type_for_polars(polars_type: Optional[str]) -> str:
 def _empty_relation_select(
         columns: Optional[List[str]],
         column_types: Optional[Dict[str, str]],
+        possible: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Build the SELECT list for a typed zero-row relation, or ``None``.
 
     ``None`` means there is no declared schema to build one from, which is a
     genuine failure — an empty *file list* with an empty *schema* says nothing
     about what the table looks like.
+
+    *possible* is ``_reflection_select_cols``'s.  A table without files holds
+    the columns its schema declares, so a name among them is shown when it
+    is declared.
     """
     declared = {str(k): v for k, v in (column_types or {}).items() if k}
     if not declared:
         return None
 
-    wanted = [c for c in (columns or []) if c and str(c).strip()] or list(declared)
+    wanted = [c for c in (columns or []) if c and str(c).strip()]
+    if wanted:
+        where_held = set(_names_as_compared(possible, but_not=wanted))
+        wanted += [c for c in declared if name_as_compared(c) in where_held]
+    else:
+        wanted = list(declared)
     # Keep only columns the snapshot actually declares: a projection may name a
     # system column (__rowid__) that an empty table never wrote, and inventing
     # one here would put a column in the relation that the real table lacks.
@@ -798,22 +997,24 @@ def reflection_view_select(
         files: List[str],
         columns: Optional[List[str]] = None,
         column_types: Optional[Dict[str, str]] = None,
+        possible: Optional[List[str]] = None,
 ) -> str:
-    """The SELECT a reflection view stands for: *columns* of *files*.
+    """The SELECT a reflection view stands for: *columns* of *files*, and
+    each of *possible* that the files hold (``_reflection_select_cols``).
 
     With no *files* but a declared *column_types*, a typed zero-row relation
     (see ``create_reflection_view``).  *view_name* is only named in the error
     for a table that has neither files nor a schema.
     """
     if not files:
-        empty_select = _empty_relation_select(columns, column_types)
+        empty_select = _empty_relation_select(columns, column_types, possible)
         if empty_select is None:
             raise ValueError(f"No files provided for reflection view '{view_name}'")
         # WHERE 1=0 keeps the declared column types while guaranteeing no row.
         return f"SELECT {empty_select} WHERE 1=0"
 
     parquet_files_str = ", ".join(f"'{escape_parquet_path(f)}'" for f in files)
-    select_cols = _reflection_select_cols(columns)
+    select_cols = _reflection_select_cols(columns, possible)
     return (
         f"SELECT {select_cols} "
         f"FROM parquet_scan([{parquet_files_str}], "
@@ -828,6 +1029,7 @@ def create_reflection_view(
         columns: Optional[List[str]] = None,
         column_types: Optional[Dict[str, str]] = None,
         over: Optional[Callable[[str], str]] = None,
+        possible: Optional[List[str]] = None,
 ) -> None:
     """CREATE OR REPLACE VIEW ... AS SELECT ... FROM parquet_scan(...).
 
@@ -856,8 +1058,11 @@ def create_reflection_view(
     every file each time; a layer that is a view of its own over this one
     costs a read one more pass over all its files than the same layer written
     into this view.
+
+    *possible* is ``_reflection_select_cols``'s: names shown where the files
+    hold a column of that name.
     """
-    select = reflection_view_select(view_name, files, columns, column_types)
+    select = reflection_view_select(view_name, files, columns, column_types, possible)
     body = select if over is None else over(select)
     con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {body};")
 
@@ -880,6 +1085,7 @@ def create_reflection_view_with_presign_retry(
         log_prefix: str = "",
         column_types: Optional[Dict[str, str]] = None,
         over: Optional[Callable[[str], str]] = None,
+        possible: Optional[List[str]] = None,
 ) -> bool:
     """
     Create a lazy reflection VIEW with automatic presign fallback on HTTP errors.
@@ -895,22 +1101,27 @@ def create_reflection_view_with_presign_retry(
     are the reflection's own files.  A materialised reflection is a table and
     holds nothing but its rows.
 
+    *possible* is ``_reflection_select_cols``'s: names shown where the files
+    hold a column of that name.
+
     Returns True if the presign fallback was used.
     """
+    # Each handed on only when there is something to hand on: what stands in
+    # for the function called here is called as it always was.
+    more: Dict[str, Any] = {"possible": possible} if possible else {}
     if reflections_are_materialised():
         if over is not None:
             raise ValueError(
                 "a materialised reflection is a table: no layer is folded into it")
         return create_reflection_table_with_presign_retry(
             con, storage, view_name, files, columns, log_prefix,
-            column_types=column_types,
+            column_types=column_types, **more,
         )
+    if over is not None:
+        more["over"] = over
 
     def create(paths: List[str]) -> None:
-        if over is None:
-            create_reflection_view(con, view_name, paths, columns, column_types)
-        else:
-            create_reflection_view(con, view_name, paths, columns, column_types, over=over)
+        create_reflection_view(con, view_name, paths, columns, column_types, **more)
 
     configure_httpfs_and_s3(con, files)
     tried_presign = False
@@ -938,32 +1149,108 @@ def create_reflection_view_with_presign_retry(
 def rewrite_query_with_hashed_tables(
         original_sql: str,
         alias_to_table: Dict[str, str],
+        *,
+        readings: Optional[Dict[Tuple[str, str, str], Tuple[str, int]]] = None,
+        row_cap: Optional[int] = None,
 ) -> str:
-    """Write *original_sql* out for the engine, its tables replaced with their
+    """Write *original_sql* out for DuckDB, its tables replaced with their
     hashed physical names.
 
-    What this returns is the only form of a query an engine receives, so it is
-    always SQLGlot's writing of the DuckDB reading — the reading admission
-    judged (``system_query.assert_read_only``) — and never the caller's text:
+    What this returns is the only form of a query DuckDB receives, and never
+    the caller's text.  It is DuckDB's own reading of that text, written back
+    by DuckDB with other table names (``utils.engine_reading`` says how, and
+    why it is no longer SQLGlot's writing of SQLGlot's reading: that writing
+    changed what some queries mean, and every one of them was answered).
 
-      * A query that cannot be parsed here RAISES. It used to be handed to the
-        engine as written, on the theory that the engine would report the
-        problem; that made "the rewrite could not read it" mean "nothing
-        between the caller and the engine has read it".
-      * It is written without comments. A comment is not part of the parse, so
-        nothing judges its text, and SQLGlot writes a line comment back out as
-        ``/* text */`` without escaping a ``*/`` inside it:
-        ``SELECT a -- */ , (SELECT content FROM read_text('/x')) /*`` was one
-        column to admission and two at the engine.
-      * With no tables to map it is still written out again, for the same
-        reason.
-      * Every table in it is one of the views the executor built — a name in
-        *alias_to_table* — or a CTE of the query (``is_cte_reference``).
-        Anything else RAISES. A table left as it was written is resolved by
-        the engine in its own catalog, where the views of every query on the
-        connection live, the unfiltered ones under each role's view included,
-        beside ``information_schema`` and ``duckdb_views``.
+      * The reading that runs is judged where it is taken, by the read
+        gate's rules: one SELECT, no table function but a row generator, no
+        function that reads the engine's state, a file or a URL.
+      * It has to be the query that was planned and authorized.  *readings*
+        says which tables that is (``SQLParser.table_readings``); without it
+        the text is parsed here, with SQLGlot, as it always was, and a query
+        that cannot be parsed RAISES.  Every table DuckDB reads is one of
+        those and a key of *alias_to_table*, or a CTE of the query where
+        DuckDB itself finds one; anything else RAISES.  A table left as it
+        was written would be resolved by the engine in its own catalog, where
+        the views of every query on the connection live, the unfiltered ones
+        under each role's view included, beside ``information_schema`` and
+        ``duckdb_views``.  And each of those tables has to be read as many
+        times as the plan names it: a table only one of the two readings sees
+        refuses the query.
+      * It is written without comments: DuckDB's parser keeps none.
+      * With no tables to map it is still written out again.
+      * A query that cannot be written back as what it is, is refused
+        (``EngineReadingError``), not answered.
+
+    *row_cap* holds the statement to that many rows
+    (``engine_reading._bound_rows``).
     """
+    planned = readings if readings is not None else _planned_readings(original_sql)
+    for written, (key, _count) in planned.items():
+        if key not in alias_to_table:
+            raise ValueError(
+                f"table '{written[1]}' is not one this query was authorized to read"
+            )
+
+    reading = engine_reading(original_sql, row_cap)
+
+    names: List[Optional[str]] = []
+    met: Dict[Tuple[str, str, str], int] = {}
+    for table in reading.tables:
+        if table.is_cte:
+            names.append(None)
+            continue
+        known = planned.get(table.written)
+        if known is None:
+            raise ValueError(
+                f"table '{table.name}' is not one this query was authorized to read"
+            )
+        met[table.written] = met.get(table.written, 0) + 1
+        names.append(alias_to_table[known[0]])
+    if met != {written: count for written, (_key, count) in planned.items()}:
+        raise EngineReadingError(
+            "the engine reads other tables in this query than the ones it "
+            "was planned with; it is refused rather than answered wrongly"
+        )
+    return reading.write(names)
+
+
+def planned_readings_of(parser: Any) -> Optional[Dict[Tuple[str, str, str], Tuple[str, int]]]:
+    """``parser.table_readings()`` when *parser* gives one, else ``None`` (the
+    query's text is then parsed where it is rewritten, as it always was)."""
+    try:
+        readings = parser.table_readings()
+    except Exception:
+        return None
+    return readings if type(readings) is dict else None
+
+
+def row_cap_of(parser: Any) -> Optional[int]:
+    """The row bound a caller put on *parser*'s query, if it put one."""
+    cap = getattr(parser, "row_cap", None)
+    return cap if type(cap) is int and cap >= 0 else None
+
+
+def _planned_readings(original_sql: str) -> Dict[Tuple[str, str, str], Tuple[str, int]]:
+    """The tables SQLGlot reads in *original_sql*, as
+    ``SQLParser.table_readings`` gives them: for a caller that has only the
+    text."""
+    parsed = _parse_to_rewrite(original_sql)
+    planned: Dict[Tuple[str, str, str], Tuple[str, int]] = {}
+    for table in parsed.find_all(exp.Table):
+        if not table.name and not is_cte_reference(table):
+            raise ValueError(
+                "table '?' is not one this query was authorized to read"
+            )
+    for table, key in table_reading_keys(parsed):
+        if key is None:
+            continue
+        written = written_table(table)
+        planned[written] = (key, planned.get(written, (key, 0))[1] + 1)
+    return planned
+
+
+def _parse_to_rewrite(original_sql: str) -> exp.Expression:
     try:
         # read="duckdb" is not optional. Without it sqlglot parses with its
         # neutral dialect and then *renders* as duckdb, which silently changes
@@ -971,13 +1258,60 @@ def rewrite_query_with_hashed_tables(
         # out as DATE_DIFF('2024-03-15', d, CAST('day' AS DATE)) — argument order
         # and types both wrong — and DuckDB then failed on an invalid date
         # conversion. A reparse must name the dialect the text was written in.
-        # Both call sites feed duckdb-dialect SQL: the spark path rewrites first
-        # and only then transpiles duckdb -> spark (see _spark_rewrite_query).
-        parsed = sqlglot.parse_one(original_sql, read="duckdb")
+        return sqlglot.parse_one(original_sql, read="duckdb")
     except Exception as e:
         raise ValueError(
             f"could not parse the query to rewrite it for execution: {e}"
         ) from e
+
+
+def write_query_for_transpiling(
+        original_sql: str,
+        alias_to_table: Dict[str, str],
+        *,
+        readings: Optional[Dict[Tuple[str, str, str], Tuple[str, int]]] = None,
+        row_cap: Optional[int] = None,
+) -> str:
+    """SQLGlot's writing of the DuckDB reading of *original_sql*, its tables
+    replaced: what is written out again in another engine's dialect.
+
+    This was ``rewrite_query_with_hashed_tables`` until 3.5.9, and what
+    DuckDB was sent.  DuckDB is sent its own reading now; this stays for
+    Spark, which has to be handed SQLGlot's writing either way, because that
+    is the only thing that writes Spark's dialect.  What it changes of a
+    query's meaning (see ``utils.engine_reading``) it still changes there.
+
+      * A query that cannot be parsed here RAISES.
+      * It is written without comments. A comment is not part of the parse, so
+        nothing judges its text, and SQLGlot writes a line comment back out as
+        ``/* text */`` without escaping a ``*/`` inside it:
+        ``SELECT a -- */ , (SELECT content FROM read_text('/x')) /*`` was one
+        column to admission and two at the engine.
+      * With no tables to map it is still written out again, for the same
+        reason.
+      * Every table in it is one of the views the executor built — a key of
+        *alias_to_table* — or a CTE of the query (``is_cte_reference``).
+        Anything else RAISES.
+      * A table is replaced under the key its reading goes by (*readings*,
+        from ``SQLParser.table_readings``; worked out from the text without
+        it), so one alias used for two tables is two views.
+
+    *row_cap* holds the statement to that many rows: no top-level row bound,
+    or one that is not a plain number at most that, is replaced with it.
+    """
+    parsed = _parse_to_rewrite(original_sql)
+
+    keys: Dict[int, Optional[str]] = {}
+    for table, key in table_reading_keys(parsed):
+        if key is not None and readings is not None:
+            known = readings.get(written_table(table))
+            key = known[0] if known is not None else None
+            if key is None:
+                raise ValueError(
+                    f"table '{table.name}' is not one this query "
+                    f"was authorized to read"
+                )
+        keys[id(table)] = key
 
     for table in parsed.find_all(exp.Table):
         alias_expr = table.args.get("alias")
@@ -991,8 +1325,9 @@ def rewrite_query_with_hashed_tables(
         if not alias_name:
             alias_name = table.name
 
-        if alias_name in alias_to_table:
-            new_physical = alias_to_table[alias_name]
+        key = keys.get(id(table))
+        if key is not None and key in alias_to_table:
+            new_physical = alias_to_table[key]
             table.set("this", exp.to_identifier(new_physical))
             table.set("db", None)
             # Ensure the alias is always present so qualified column references
@@ -1011,7 +1346,33 @@ def rewrite_query_with_hashed_tables(
                 f"was authorized to read"
             )
 
+    if row_cap is not None:
+        bound = _plain_row_bound(parsed)
+        if bound is None or bound > int(row_cap):
+            # Replacing the whole ``limit`` argument also discards a FETCH
+            # node, so the result carries exactly one row bound however the
+            # original was spelled.  ``offset`` is its own argument.
+            parsed.set("limit", exp.Limit(expression=exp.Literal.number(int(row_cap))))
+
     return parsed.sql(dialect="duckdb", comments=False)
+
+
+def _plain_row_bound(parsed: exp.Expression) -> Optional[int]:
+    """The outermost row bound of *parsed* when it is a plain number
+    (``LIMIT n``, ``LIMIT (n)``, ``FETCH FIRST n ROWS ONLY``), else ``None``."""
+    node = parsed.args.get("limit")
+    if node is None:
+        return None
+    value = node.args.get("count") if isinstance(node, exp.Fetch) \
+        else node.args.get("expression")
+    while isinstance(value, exp.Paren):
+        value = value.this
+    if isinstance(value, exp.Literal) and not value.args.get("is_string"):
+        try:
+            return int(value.name)
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 # =========================================================
@@ -2133,6 +2494,7 @@ def rbac_view_select(
         rbac_view_def,
         projected_columns: Optional[List[str]] = None,
         filter_only_columns: Optional[List[str]] = None,
+        possible_columns: Optional[List[str]] = None,
 ) -> str:
     """The SELECT a role's view stands for: the columns the role may see of
     *base_table_name*, and the rows its filter lets through.
@@ -2164,6 +2526,7 @@ def rbac_view_select(
             select_cols = "*"
     else:
         allowed = list(rbac_view_def.allowed_columns)
+        keep: List[str] = []
         if public:
             available = {c.lower() for c in reflected}
             keep = [c for c in allowed if c.lower() in available]
@@ -2171,7 +2534,22 @@ def rbac_view_select(
             # role may see.  Keep the old shape so it fails closed at bind
             # time rather than emitting an empty projection.
             allowed = keep or allowed
-        select_cols = ", ".join(quote_if_needed(c) for c in allowed)
+        # The names the reflection shows only where the files hold them
+        # (``_reflection_select_cols``), of those the role may see.  Which of
+        # them are there is not known here either, and a name that is not
+        # there cannot be listed: they are asked for as the reflection asks,
+        # together with the columns listed until now, which are there (the
+        # reflection names each, or it would not have been made), so that
+        # the ``COLUMNS(...)`` finds a column.
+        may_see = {name_as_compared(c) for c in rbac_view_def.allowed_columns}
+        where_held = [
+            n for n in _names_as_compared(possible_columns, but_not=keep + sorted(hidden))
+            if n in may_see]
+        if keep and where_held:
+            shown = _names_as_compared(keep) + where_held
+            select_cols = f"COLUMNS(c -> {_is_one_of(shown)})"
+        else:
+            select_cols = ", ".join(quote_if_needed(c) for c in allowed)
 
     # Row filter
     where_sql = ""
@@ -2188,6 +2566,7 @@ def create_rbac_view(
         rbac_view_def,
         projected_columns: Optional[List[str]] = None,
         filter_only_columns: Optional[List[str]] = None,
+        possible_columns: Optional[List[str]] = None,
 ) -> None:
     """
     Create a filtered view on top of a reflection table for RBAC enforcement.
@@ -2212,11 +2591,16 @@ def create_rbac_view(
         filter_only_columns: columns present in the reflection ONLY so the
             ``WHERE`` clause can bind.  They are removed from this view's
             output, so a widened projection never reaches the caller.
+        possible_columns: the names the reflection shows where the files
+            hold a column of that name (``_reflection_select_cols``).  Those
+            the role may see are passed on in the same way; a role that sees
+            every column passes on whatever the reflection shows.
     """
     select = rbac_view_select(
         base_table_name, rbac_view_def,
         projected_columns=projected_columns,
         filter_only_columns=filter_only_columns,
+        possible_columns=possible_columns,
     )
     con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
 

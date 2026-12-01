@@ -24,7 +24,12 @@ from supertable.redis_catalog import RedisCatalog
 
 from supertable.engine.engine_common import (
     quote_if_needed,
-    rewrite_query_with_hashed_tables,
+    # Kept under this name for whoever imports it from here; Spark's own
+    # statement is written by write_query_for_transpiling.
+    rewrite_query_with_hashed_tables,  # noqa: F401
+    write_query_for_transpiling,
+    planned_readings_of,
+    row_cap_of,
     escape_parquet_path,
 )
 
@@ -157,8 +162,14 @@ def _resolve_spark_file(storage, file_path: str) -> str:
 # =========================================================
 
 def _spark_table_name(super_name: str, simple_name: str, version: int) -> str:
-    """Generate a deterministic Spark temp table name."""
-    key = f"{super_name}_{simple_name}"
+    """Generate a deterministic Spark temp table name.
+
+    The two names are hashed as a list, each one whole: joined with ``_``,
+    ``sales`` + ``eu_orders`` and ``sales_eu`` + ``orders`` were one text, and
+    a query of both read one of the two tables under both names.
+    """
+    key = json.dumps([str(super_name), str(simple_name)],
+                     ensure_ascii=False, separators=(",", ":"))
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
     return f"spark_{digest}_v{version}"
 
@@ -535,12 +546,17 @@ def _build_tscast_select(desc_rows, ts_units: Optional[Dict[str, str]]):
 def _spark_rewrite_query(
         original_sql: str,
         alias_to_table: Dict[str, str],
+        readings=None,
+        row_cap: Optional[int] = None,
 ) -> str:
     """Rewrite table references and write the query out in Spark's dialect.
 
     Two-step process:
-    1. Delegate to ``rewrite_query_with_hashed_tables`` to replace table
-       references with physical hashed names (shared with DuckDB path).
+    1. Delegate to ``write_query_for_transpiling`` to replace table
+       references with physical hashed names, in SQLGlot's writing of the
+       DuckDB reading.  (DuckDB itself is sent its own reading of a query,
+       see ``rewrite_query_with_hashed_tables``; nothing but SQLGlot writes
+       Spark's dialect, so Spark is still sent SQLGlot's.)
     2. Write the result — DuckDB-dialect SQL — out as Spark SQL via sqlglot.
        This converts identifier quoting from double-quotes (``"col"``) to
        backticks (`` `col` ``), escapes a backslash in a string the way Spark
@@ -554,9 +570,13 @@ def _spark_rewrite_query(
     handed Spark a query that neither grammar's reading of it had judged. A
     query that cannot be written for Spark now RAISES.
 
-    No comments are written: see ``rewrite_query_with_hashed_tables``.
+    No comments are written: see ``write_query_for_transpiling``.
+
+    *readings* is ``SQLParser.table_readings()``: the key each table of the
+    query is replaced under.  *row_cap* holds the statement to that many rows.
     """
-    rewritten = rewrite_query_with_hashed_tables(original_sql, alias_to_table)
+    rewritten = write_query_for_transpiling(
+        original_sql, alias_to_table, readings=readings, row_cap=row_cap)
 
     try:
         # Parse as DuckDB (which uses double-quote identifiers),
@@ -1059,6 +1079,8 @@ class SparkThriftExecutor:
             # 6. Rewrite and execute
             executing_query = _spark_rewrite_query(
                 parser.original_query, query_alias_to_name,
+                readings=planned_readings_of(parser),
+                row_cap=row_cap_of(parser),
             )
             parser.executing_query = executing_query
 

@@ -31,6 +31,17 @@ DECIMALS WITH A SCALE
 Both of those problems were pandas problems. polars holds a null inside an
 Int64 and has a real date type, so the coercions this module was originally
 written to work around simply do not arise.
+
+INTERVALS
+    DuckDB's INTERVAL (``ts - ts``, ``MAX(ts) - MIN(ts)``, ``INTERVAL 1
+    HOUR``) reaches Arrow as months, days and nanoseconds.  polars has no
+    such type and does not take it: a result with an INTERVAL column was an
+    error, and one with no rows a panic out of ``execute`` that is not even
+    an ``Exception``.  An interval of days and time is a length of time, and
+    is returned as one: ``Duration('us')``, a day being 24 hours.  An
+    interval that holds months has no length (a month is 28 to 31 days), so
+    it is REFUSED, with an error that names the column and says what to
+    write instead.  It is not turned into 30-day months.
 """
 
 from __future__ import annotations
@@ -40,6 +51,89 @@ from typing import List, Optional
 import pyarrow as pa
 
 from supertable.config.defaults import logger
+
+
+#: What an INTERVAL of days and time is returned as.
+_INTERVAL_AS = pa.duration("us")
+_MICROS_A_DAY = 86_400_000_000
+
+
+class IntervalHasMonths(ValueError):
+    """An INTERVAL result holds months, which have no fixed length."""
+
+
+def _is_interval(kind: pa.DataType) -> bool:
+    return kind == pa.month_day_nano_interval()
+
+
+def _months_refused(name: str) -> IntervalHasMonths:
+    return IntervalHasMonths(
+        f"column '{name}' of the result is an INTERVAL that holds months, "
+        f"which have no fixed length; write CAST(... AS VARCHAR) for its "
+        f"text, or take its parts with date_part() or date_diff()"
+    )
+
+
+def _interval_chunk_as_duration(chunk, name: str):
+    """One Arrow array of intervals as durations, read from its buffer:
+    sixteen bytes a value (months and days as 32 bits each, nanoseconds as
+    64).  ``None`` when the buffer cannot be read that way."""
+    try:
+        import numpy as np
+
+        layout = np.dtype([("months", "<i4"), ("days", "<i4"), ("nanos", "<i8")])
+        data = np.frombuffer(chunk.buffers()[1], dtype=layout,
+                             count=len(chunk), offset=chunk.offset * layout.itemsize)
+        valid = (None if chunk.null_count == 0
+                 else chunk.is_valid().to_numpy(zero_copy_only=False))
+    except Exception:
+        return None
+    months = data["months"] if valid is None else data["months"][valid]
+    if months.any():
+        raise _months_refused(name)
+    micros = data["days"].astype("int64") * _MICROS_A_DAY + data["nanos"] // 1000
+    return pa.array(micros, type=pa.int64(),
+                    mask=None if valid is None else ~valid).cast(_INTERVAL_AS)
+
+
+def _interval_as_duration(column, name: str = ""):
+    """An Arrow month/day/nanosecond interval column as ``Duration('us')``.
+
+    Raises ``IntervalHasMonths`` when a value holds months.
+    """
+    chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
+    converted = []
+    for chunk in chunks:
+        if len(chunk) == 0:
+            converted.append(pa.array([], type=_INTERVAL_AS))
+            continue
+        quick = _interval_chunk_as_duration(chunk, name)
+        if quick is not None:
+            converted.append(quick)
+            continue
+        micros = []
+        for value in chunk.to_pylist():
+            if value is None:
+                micros.append(None)
+                continue
+            months, days, nanos = value
+            if months:
+                raise _months_refused(name)
+            micros.append(days * _MICROS_A_DAY + nanos // 1000)
+        converted.append(pa.array(micros, type=pa.int64()).cast(_INTERVAL_AS))
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array(converted, type=_INTERVAL_AS)
+    return converted[0]
+
+
+def conform_column(column, target: pa.DataType, name: str = ""):
+    """*column* as *target*: a cast, or the one conversion Arrow has no cast
+    for.  Raises as ``cast`` does, and ``IntervalHasMonths``."""
+    if _is_interval(column.type) and target == _INTERVAL_AS:
+        return _interval_as_duration(column, name)
+    if column.type == target:
+        return column
+    return column.cast(target)
 
 
 def normalize_arrow_schema(schema: pa.Schema, *, for_pandas: bool = False):
@@ -60,6 +154,9 @@ def normalize_arrow_schema(schema: pa.Schema, *, for_pandas: bool = False):
             elif for_pandas:
                 target = pa.float64()
                 changed = True
+        elif _is_interval(field.type):
+            target = _INTERVAL_AS
+            changed = True
         if target is not field.type:
             fields.append(pa.field(field.name, target, field.nullable))
         else:
@@ -88,6 +185,21 @@ def normalize_arrow_types(table: pa.Table, *, for_pandas: bool = False) -> pa.Ta
     fields = list(target_schema)
     if not changed:
         return table
+
+    if any(_is_interval(field.type) for field in table.schema):
+        # No cast in Arrow for this one; the others are cast as they were.
+        columns = []
+        for position, target in enumerate(fields):
+            column = table.column(position)
+            if _is_interval(column.type):
+                column = _interval_as_duration(column, target.name)
+            elif target.type != column.type:
+                try:
+                    column = column.cast(target.type)
+                except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                    pass          # left as Decimal rather than lose a digit
+            columns.append(column)
+        return pa.Table.from_arrays(columns, names=table.schema.names)
 
     try:
         return table.cast(pa.schema(fields))
@@ -159,11 +271,34 @@ def batches_to_polars(batches: List[pa.RecordBatch],
     if not batches:
         if schema is None:
             return pl.DataFrame()
-        return pl.from_arrow(deduplicate_column_names(
+        return _as_frame(deduplicate_column_names(
             normalize_arrow_types(schema.empty_table(), for_pandas=False)))
     table = normalize_arrow_types(pa.Table.from_batches(batches, schema=schema),
                                   for_pandas=False)
-    return pl.from_arrow(deduplicate_column_names(table))
+    return _as_frame(deduplicate_column_names(table))
+
+
+def _as_frame(table: pa.Table):
+    """``polars.from_arrow``, with a refusal where polars panics.
+
+    polars turns an Arrow type it does not know into a Rust panic, which
+    reaches Python as a ``BaseException``: it went past every ``except
+    Exception`` of the read path, and ``DataReader.execute`` raised where it
+    returns an error status for everything else.  It is an error like any
+    other here.
+    """
+    import polars as pl
+
+    try:
+        return pl.from_arrow(table)
+    except BaseException as e:
+        if type(e).__name__ != "PanicException":
+            raise
+        kinds = ", ".join(f"{field.name}: {field.type}" for field in table.schema)
+        raise ValueError(
+            f"the result has a column of a type that cannot be returned as a "
+            f"frame ({kinds}); cast it in the query, to VARCHAR for instance"
+        ) from None
 
 
 def materialize(handle):

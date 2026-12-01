@@ -432,6 +432,7 @@ class DataReader:
         with_scan: bool = False,
         engine: engine = engine.AUTO,
         fullscan: bool = False,
+        row_cap: Optional[int] = None,
     ) -> Tuple[pl.DataFrame, Status, Optional[str]]:
         """Run the query.
 
@@ -441,6 +442,12 @@ class DataReader:
         result must be identical — this switch exists so a test can assert
         that equality rather than assume it. It is a correctness escape
         hatch, not a performance knob.
+
+        *row_cap* holds the result to that many rows: the statement the
+        engine runs is given that LIMIT when it has none or a larger one, and
+        keeps its own when it asks for fewer.  The bound is put on the
+        statement the engine is sent, not on the query's text (see
+        ``query_sql``).  ``EXPLAIN`` and ``SHOW STATS`` take none.
         """
         status = Status.ERROR
         message: Optional[str] = None
@@ -485,6 +492,8 @@ class DataReader:
             dialect="duckdb",
             parsed=command.parsed,
         )
+        if row_cap is not None and not command.explain:
+            parser.row_cap = int(row_cap)
         tables = parser.get_table_tuples()
         physical_tables = parser.get_physical_tables()
 
@@ -886,6 +895,12 @@ def _ensure_sql_limit(sql: str, default_limit: int) -> str:
     A query that will not parse is returned unchanged, so admission control
     stays the single place that decides whether a query is admissible and
     reports why.
+
+    ``query_sql`` no longer calls this: what it returns for a query it has to
+    bound is SQLGlot's writing of the WHOLE query, and that writing changes
+    what some queries mean (``utils.engine_reading``).  The bound is handed
+    to the reader instead (``DataReader.execute``, *row_cap*).  Kept for
+    callers outside the library, with that caveat.
     """
     cap = int(default_limit)
     parsed = parse_read_one(sql)
@@ -965,29 +980,20 @@ def query_sql(
     dict is supplied it is populated with ``query_id``/``query_hash`` so
     the caller can correlate its own audit log to this read record.
     """
-    # Safety guard: ensure a LIMIT is present so unbounded queries don't
-    # overwhelm the MCP response payload. Only plain SELECTs take an appended
-    # LIMIT — EXPLAIN output is tiny and SHOW STATS does not accept a LIMIT.
-    try:
-        is_select = classify_query(sql, super_name).kind is CommandKind.SELECT
-    except ValueError:
-        # Admission has already refused this query, so there is no result to
-        # bound and nothing to gain by rewriting it.
-        #
-        # This used to assume SELECT and add a limit anyway, which mangled the
-        # diagnostics of statements that were about to be rejected: INSERT,
-        # DROP and DESCRIBE came back as a parse error about the injected
-        # LIMIT, and CREATE degraded to "COMMAND is not permitted" because
-        # `CREATE TABLE t (a INT)\nLIMIT 100000` no longer parses as a CREATE.
-        # The operations stayed rejected — this was never a write or an
-        # authorization bypass — but the caller was told the wrong reason.
-        #
-        # Leaving the text alone lets the reader classify it and report the
-        # specific refusal, which query_sql surfaces as the RuntimeError below.
-        is_select = False
-    if is_select:
-        sql = _ensure_sql_limit(sql, default_limit=limit)
-
+    # Safety guard: the result is held to *limit* rows so an unbounded query
+    # does not overwhelm the MCP response payload.
+    #
+    # The bound is handed to the reader, which puts it on the statement the
+    # engine runs (``DataReader.execute``, *row_cap*).  It used to be written
+    # into the query here, with ``_ensure_sql_limit``, and the reader was
+    # handed SQLGlot's writing of the whole query with a LIMIT on it: every
+    # query without a small enough LIMIT of its own reached the reader
+    # rewritten, and what SQLGlot's writing changes of a query's meaning
+    # (``utils.engine_reading`` lists it) was changed before the reader saw
+    # the text.  The text is now the caller's.
+    #
+    # Only a SELECT is bounded: the reader gives EXPLAIN and SHOW STATS no
+    # bound, and a statement it refuses is refused for what it is.
     reader = DataReader(
         organization=organization, super_name=super_name, query=sql, source=source,
     )
@@ -997,6 +1003,7 @@ def query_sql(
         role_name=role_name,
         engine=engine,
         with_scan=False,
+        row_cap=None if limit is None else int(limit),
     )
 
     # Expose the query identity so the caller (e.g. the MCP audit log) can

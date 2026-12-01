@@ -441,7 +441,13 @@ class TestRewriteQuery:
         result = rewrite_query_with_hashed_tables(
             "WITH w AS (SELECT * FROM orders) SELECT * FROM w", {"orders": "st_xyz"}
         )
-        assert result == "WITH w AS (SELECT * FROM st_xyz AS orders) SELECT * FROM w"
+        # What is pinned is that the table is replaced and the CTE is not.
+        # The text between is DuckDB's writing of its own reading since
+        # 3.5.9 (it was SQLGlot's, letter for letter, and that is what this
+        # compared with); how DuckDB spaces a statement is not the contract.
+        assert result.startswith("WITH w AS (SELECT * FROM st_xyz AS orders)")
+        assert result.endswith("SELECT * FROM w")
+        assert result.count("st_xyz") == 1
 
 
 # ═══════════════════════════════════════════════════════════

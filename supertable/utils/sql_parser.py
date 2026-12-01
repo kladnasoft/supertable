@@ -1,6 +1,7 @@
 # route: supertable.utils.sql_parser
 import decimal
 import math
+import threading
 from datetime import date, datetime
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -9,7 +10,8 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 from sqlglot.optimizer.scope import traverse_scope
 from supertable.data_classes import PredInterval, TableDefinition
-from supertable.utils.sql_compat import is_cte_reference
+from supertable.utils import engine_reading as _engine_reading
+from supertable.utils.sql_compat import table_reading_keys, written_table
 
 
 # ---------------------------------------------------------------------------
@@ -38,6 +40,15 @@ TABLE_FREE_QUERY_ERROR = (
     "tables only, so table-free SELECTs (literal projections, literal UNIONs, "
     "and CTEs built only from literals) are not supported"
 )
+
+
+#: What ``SQLParser.get_predicate_constraints`` gave for a query's text, its
+#: default SuperTable and dialect: the newest ``_CONSTRAINTS_KEPT`` of them,
+#: for texts no longer than ``_CONSTRAINTS_CHARS``.
+_CONSTRAINTS: Dict[Tuple[str, str, str], Dict] = {}
+_CONSTRAINTS_LOCK = threading.Lock()
+_CONSTRAINTS_KEPT = 512
+_CONSTRAINTS_CHARS = 20_000
 
 
 _COMPARISON_OPS: Dict[type, str] = {
@@ -467,6 +478,11 @@ class SQLParser:
 
         self.default_super_name: str = super_name
         self.original_query: str = query
+        self._dialect: str = dialect
+        #: A bound on the rows the query may return, put on it by the caller
+        #: (``data_reader.query_sql``).  The engine holds the statement it
+        #: runs to it; the query's own text is not rewritten for it.
+        self.row_cap: Optional[int] = None
 
         # Internal parsed expression.
         #
@@ -495,6 +511,14 @@ class SQLParser:
         # (GROUP BY identifiers shadowed by a projected alias)
         self._alias_to_optional_columns: Dict[str, List[str]] = {}
 
+        # alias -> names the engine reads in the place of a column that are
+        # not among the two lists above (see _apply_engine_reading)
+        self._alias_to_possible_columns: Dict[str, List[str]] = {}
+
+        # (schema, name, alias) as written -> (the key that reading goes by,
+        # how many times the query names it so).  See table_readings().
+        self._readings: Dict[Tuple[str, str, str], Tuple[str, int]] = {}
+
         self._extract_tables()
 
         # A CTE name parses as a Table, so a query whose only "tables" are
@@ -507,6 +531,7 @@ class SQLParser:
             raise ValueError(TABLE_FREE_QUERY_ERROR)
 
         self._extract_columns()
+        self._apply_engine_reading()
 
     # ---------------- Parsing helpers ----------------
 
@@ -601,17 +626,25 @@ class SQLParser:
         # the catalog: looked up, authorized, and replaced with a view.
         cte_aliases: Set[str] = set()
         table_aliases: Set[str] = set()
+        readings: Dict[Tuple[str, str, str], Tuple[str, int]] = {}
 
-        for table in self._parsed.find_all(exp.Table):
+        # Each table is carried under a key of its own.  It is the alias (or
+        # the table's name) wherever that stands for one table; where a query
+        # uses one alias for two tables, each has its own key (see
+        # table_reading_keys), and neither takes the other's place.
+        for table, key in table_reading_keys(self._parsed, self.default_super_name):
             table_name = table.name
-            if not table_name:
-                continue
-
             db_name = self._get_db_name(table) or self.default_super_name
             alias = self._get_alias(table) or table_name
 
-            alias_to_table[alias] = (db_name, table_name)
-            (cte_aliases if is_cte_reference(table) else table_aliases).add(alias)
+            if key is None:
+                alias_to_table[alias] = (db_name, table_name)
+                cte_aliases.add(alias)
+                continue
+            alias_to_table[key] = (db_name, table_name)
+            table_aliases.add(alias)
+            written = written_table(table)
+            readings[written] = (key, readings.get(written, (key, 0))[1] + 1)
 
         if not alias_to_table:
             raise ValueError(TABLE_FREE_QUERY_ERROR)
@@ -629,6 +662,143 @@ class SQLParser:
 
         self._alias_to_table = alias_to_table
         self._cte_aliases: Set[str] = cte_aliases
+        self._readings = readings
+
+    # ---------------- The engine's own reading ---------------- #
+
+    def table_readings(self) -> Dict[Tuple[str, str, str], Tuple[str, int]]:
+        """What this query was planned with, for the statement the engine is
+        sent to be held against: for each table as the query writes it,
+        ``(schema, name, alias)`` with ``""`` for a part that is not there,
+        the key its reading goes by (``TableDefinition.alias``) and the
+        number of times the query names it so.
+
+        ``engine_common.rewrite_query_with_hashed_tables`` replaces each table
+        DuckDB reads with the view of that key, and refuses the query when
+        DuckDB reads a table that is not here, or one of these another number
+        of times.
+        """
+        return dict(self._readings)
+
+    def _apply_engine_reading(self) -> None:
+        """Take from DuckDB's reading of the query what the column lists
+        cannot be trusted for (``utils.engine_reading`` says why).
+
+        The lists above are what SQLGlot's reading names for each table, and
+        a table's view shows those columns only.  A column left out of a view
+        is not an error at the engine: the name is looked for in the next
+        table and bound to that one's column of the same name.  That is how
+
+            SELECT o.id FROM orders o
+             WHERE o.customer_id IN (SELECT c.id FROM customers c
+                                      WHERE status = 'active')
+
+        answered with ``orders.status`` in place of ``customers.status``: an
+        unqualified name in a query of two tables was attributed to neither.
+        And a star the lists did not see (in a CTE, in a branch of a UNION,
+        ``COLUMNS(*)``) expanded to the columns named elsewhere in the query.
+
+        From DuckDB's reading:
+
+          * a table the query depends on every column of is read in full
+            (``[]``), whatever was collected for it;
+          * every name DuckDB reads in the place of a column is carried for
+            each narrowed table as a *possible* column: the executor shows it
+            in the view where the table's files hold it.  Each name is then
+            bound where it would be bound with every column there;
+          * a column the query asks of a table by that table's name, in the
+            SELECT that names the table (``EngineTable.asks``), is listed
+            for it by name like the columns collected above: DuckDB looks
+            for it there before anywhere else, so a table without it refuses
+            the read.
+
+        Without that reading (DuckDB cannot parse the text, or the two
+        readings name other tables) nothing is narrowed: the statement is
+        refused when it is written for the engine, with the reason.
+        """
+        self._alias_to_possible_columns = {alias: [] for alias in self._alias_to_table}
+        # DuckDB's reading of the query, when there is one this parser agrees
+        # with about the tables: what rules a file out is held against it
+        # (_engine_reads).
+        self._reading = None
+        if self._dialect != "duckdb":
+            return
+
+        def read_in_full() -> None:
+            self._alias_to_columns = {alias: [] for alias in self._alias_to_table}
+            self._alias_to_optional_columns = {alias: [] for alias in self._alias_to_table}
+
+        try:
+            reading = _engine_reading.engine_reading(self.original_query)
+        except Exception:
+            read_in_full()
+            return
+
+        # key -> what the query knows that table as (an alias, or its name)
+        known_as: Dict[str, Set[str]] = {}
+        # key -> the columns the query asks of that very table by its name
+        asked: Dict[str, Set[str]] = {}
+        for table in reading.tables:
+            if table.is_cte:
+                continue
+            known = self._readings.get(table.written)
+            if known is None:
+                read_in_full()
+                return
+            known_as.setdefault(known[0], set()).add(table.alias or table.name)
+            asked.setdefault(known[0], set()).update(table.asks)
+            if table.all_columns:
+                self._alias_to_columns[known[0]] = []
+                self._alias_to_optional_columns[known[0]] = []
+        self._reading = reading
+
+        same = _engine_reading.name_as_compared
+        for alias, names in asked.items():
+            columns = self._alias_to_columns.get(alias)
+            if not columns or alias in self._cte_aliases:
+                continue                              # read in full, or no table
+            listed = {same(c) for c in columns}
+            more = sorted(name for name in names if name not in listed)
+            if more:
+                self._alias_to_columns[alias] = sorted(list(columns) + more)
+
+        for alias, columns in self._alias_to_columns.items():
+            if not columns or alias in self._cte_aliases:
+                continue
+            carried = {same(c) for c in columns}
+            carried.update(same(c) for c in self._alias_to_optional_columns.get(alias, []))
+            possible: Set[str] = set()
+            for name in known_as.get(alias, {alias}):
+                possible |= reading.names_for(name)
+            self._alias_to_possible_columns[alias] = sorted(possible - carried)
+
+    def _engine_reads(self, conditions: List[exp.Expression]) -> List[bool]:
+        """For each of *conditions*, whether DuckDB reads it in the query as
+        it is read here.
+
+        A file is ruled out by a condition of a WHERE, and the statement that
+        runs is DuckDB's reading of the query, not SQLGlot's (see
+        ``utils.engine_reading``).  The two do not read every condition
+        alike: ``s = E'a\\tb'`` compares with a tab in one and with a
+        backslash and a ``t`` in the other.  Ruled out by the reading that
+        does not run, a file with a row the statement would return is not
+        read.  So a condition counts only when DuckDB reads SQLGlot's writing
+        of it as it reads a condition of the query itself; any other rules
+        nothing out, and the file is read.
+        """
+        if self._dialect != "duckdb":
+            return [True] * len(conditions)
+        reading = self._reading
+        if reading is None or not conditions:
+            return [False] * len(conditions)
+        written: List[str] = []
+        for condition in conditions:
+            try:
+                written.append(condition.sql(dialect="duckdb", comments=False))
+            except Exception:
+                written.append("")
+        return [read is not None and read in reading.conditions
+                for read in _engine_reading.conditions_as_read(written)]
 
     # ---------------- CTE detection ────────────────────────────────── #
 
@@ -1130,24 +1300,47 @@ class SQLParser:
                 self._alias_to_optional_columns.get(alias, [])
             )
 
+        # And of the names that may be a column of it (see
+        # ``_apply_engine_reading``): a name asked of one alias is a column
+        # of the table the other alias reads too, and two aliases that are
+        # read alike are read through one view.
+        possible_union: Dict[Tuple[str, str], Set[str]] = {}
+        for alias, (supertable, table_name) in self._alias_to_table.items():
+            possible_union.setdefault((supertable, table_name), set()).update(
+                self._alias_to_possible_columns.get(alias, [])
+            )
+
         result: List[TableDefinition] = []
         for alias, (supertable, table_name) in self._alias_to_table.items():
             key = (supertable, table_name)
             own = self._alias_to_columns.get(alias, [])
             # An alias that requested everything keeps [] — see the docstring.
             columns = [] if not own else sorted(union[key])
+            optional = [] if not columns else sorted(optional_union.get(key, set()))
             definition = TableDefinition(
                 super_name=supertable,
                 simple_name=table_name,
                 alias=alias,
                 columns=columns,
                 # A star request already covers everything conditional.
-                optional_columns=([] if not columns
-                                  else sorted(optional_union.get(key, set()))),
+                optional_columns=optional,
+                possible_columns=self._possible_of(
+                    possible_union.get(key, set()), columns, optional),
             )
             result.append(definition)
 
         return result
+
+    @staticmethod
+    def _possible_of(names: Set[str], columns: List[str], optional: List[str]) -> List[str]:
+        """Those of *names* (what the engine reads in the place of a column)
+        that *columns* and *optional* do not hold already; none for a table
+        read in full."""
+        if not columns:
+            return []
+        same = _engine_reading.name_as_compared
+        carried = {same(c) for c in columns} | {same(c) for c in optional}
+        return sorted(name for name in names if name not in carried)
 
     def get_physical_tables(self) -> List[TableDefinition]:
         """
@@ -1186,6 +1379,7 @@ class SQLParser:
         # Group by (super_name, simple_name), merge columns across aliases.
         merged: Dict[Tuple[str, str], List[str]] = {}
         merged_optional: Dict[Tuple[str, str], Set[str]] = {}
+        merged_possible: Dict[Tuple[str, str], Set[str]] = {}
 
         for alias, (super_name, table_name) in self._alias_to_table.items():
             # Skip CTE aliases — they are not physical tables.
@@ -1209,18 +1403,24 @@ class SQLParser:
             merged_optional.setdefault(key, set()).update(
                 self._alias_to_optional_columns.get(alias, [])
             )
+            merged_possible.setdefault(key, set()).update(
+                self._alias_to_possible_columns.get(alias, [])
+            )
 
         result: List[TableDefinition] = []
         for (super_name, table_name), columns in merged.items():
             # A star request ([]) already covers every column, so nothing is
             # left conditional for this table.
             optional = [] if not columns else sorted(merged_optional.get((super_name, table_name), set()))
+            possible = self._possible_of(
+                merged_possible.get((super_name, table_name), set()), columns, optional)
             result.append(TableDefinition(
                 super_name=super_name,
                 simple_name=table_name,
                 alias=table_name,
                 columns=columns,
                 optional_columns=optional,
+                possible_columns=possible,
             ))
 
         return result
@@ -1334,12 +1534,40 @@ class SQLParser:
 
         Always returns safely — any parse/scope error yields ``{}`` (no
         pruning), so this never breaks a query.
+
+        What a query's text gives here does not change, so it is worked out
+        once for a text and kept (``_CONSTRAINTS``): the next read of the
+        same query takes a copy.
         """
+        key = (self.original_query, self.default_super_name, self._dialect)
+        kept = (len(self.original_query) <= _CONSTRAINTS_CHARS
+                and (self._dialect != "duckdb" or self._reading is not None))
+        if kept:
+            with _CONSTRAINTS_LOCK:
+                found = _CONSTRAINTS.get(key)
+            if found is not None:
+                return {table: [dict(scan) for scan in scans]
+                        for table, scans in found.items()}
+        result = self._predicate_constraints()
+        if kept:
+            with _CONSTRAINTS_LOCK:
+                _CONSTRAINTS[key] = {table: [dict(scan) for scan in scans]
+                                     for table, scans in result.items()}
+                while len(_CONSTRAINTS) > _CONSTRAINTS_KEPT:
+                    _CONSTRAINTS.pop(next(iter(_CONSTRAINTS)))
+        return result
+
+    def _predicate_constraints(self) -> Dict[Tuple[str, str], List[Dict[str, PredInterval]]]:
         result: Dict[Tuple[str, str], List[Dict[str, PredInterval]]] = {}
         try:
             scopes = traverse_scope(self._parsed)
         except Exception:
             return result
+
+        # (the scan it constrains, the column, the bound, the condition it
+        # was read from), in the order the query gives them: held against
+        # DuckDB's reading together, below.
+        found: List[Tuple[Dict[str, PredInterval], str, PredInterval, exp.Expression]] = []
 
         for scope in scopes:
             select = scope.expression
@@ -1383,19 +1611,24 @@ class SQLParser:
                     alias, col, interval = parsed
                     if alias in renamed:
                         continue
-                    d = per_alias[alias]
-                    if col in d:
-                        merged = _intersect_intervals(d[col], interval)
-                        if merged is None:
-                            del d[col]
-                        else:
-                            d[col] = merged
-                    else:
-                        d[col] = interval
+                    found.append((per_alias[alias], col, interval, conj))
 
             for alias, (db, tbl) in alias_to_phys.items():
                 key = (db.lower(), tbl.lower())
                 result.setdefault(key, []).append(per_alias[alias])
+
+        read_alike = self._engine_reads([conj for _d, _col, _interval, conj in found])
+        for (d, col, interval, _conj), alike in zip(found, read_alike):
+            if not alike:
+                continue
+            if col in d:
+                merged = _intersect_intervals(d[col], interval)
+                if merged is None:
+                    del d[col]
+                else:
+                    d[col] = merged
+            else:
+                d[col] = interval
 
         return result
 

@@ -39,6 +39,17 @@ class TableDefinition:
     #:
     #: Empty for every query that does not group by a projected alias.
     optional_columns: List[str] = field(default_factory=list)
+    #: Every other name the engine reads in the place of a column anywhere in
+    #: the query, as the engine compares names
+    #: (``engine_reading.name_as_compared``), for a table that is not read in
+    #: full.  Nothing says here which table each belongs to: the name of a
+    #: column of another table, of an alias, of a field of a struct.  The
+    #: executor shows one in this table's view where the table's files hold a
+    #: column of that name and the role may read it, and leaves it out
+    #: otherwise, without an error either way.  A name the engine would find
+    #: in this table is then found in it, and not in the next table that has
+    #: a column of that name (``SQLParser._apply_engine_reading``).
+    possible_columns: List[str] = field(default_factory=list)
 
 @dataclass
 class SuperSnapshot:

@@ -470,6 +470,71 @@ def check_meta_access(
     )
 
 
+def _read_scope(
+        super_name: str,
+        organization: str,
+        role_name: str,
+        named_from: str = "",
+):
+    """What *role_name* may read in *super_name*: ``None`` when nothing there
+    restricts it (an admin or superadmin, or one wildcard entry and no other),
+    else the role's table entries.
+
+    Raises ``PermissionError`` when there is no such role in that SuperTable,
+    when it is disabled, or when it cannot read at all.  *named_from* is the
+    reader's SuperTable when *super_name* is another one a query names: the
+    refusal then says which SuperTable the role is missing in.
+    """
+    try:
+        # The role, on one read of Redis where there were four; when that
+        # read is not to be had, from a constructed RoleManager, as before.
+        # Either way it is the same document, put to the same test of
+        # existence and of being enabled.
+        role_info = _role_in_one_read(super_name, organization, role_name)
+        if role_info is None:
+            role_manager = RoleManager(super_name=super_name, organization=organization)
+            role_info = _resolve_role(role_manager, role_name)
+        else:
+            role_info = _usable_role(role_info, role_name)
+
+        role_type_str = role_info.get("role")
+        if not role_type_str:
+            raise PermissionError("You don't have permission to read the table.")
+
+        try:
+            role_type = RoleType(role_type_str)
+        except ValueError:
+            raise PermissionError("You don't have permission to read the table.")
+
+        if not has_permission(role_type, Permission.READ):
+            raise PermissionError("You don't have permission to read the table.")
+    except PermissionError as refused:
+        if named_from and named_from != super_name:
+            raise PermissionError(
+                f"{str(refused).rstrip('.')}. A table of SuperTable "
+                f"'{super_name}' is read under the role '{role_name}' of that "
+                f"SuperTable, not under the role of '{named_from}'."
+            ) from None
+        raise
+
+    # Superadmin/admin: no filtering needed
+    if role_type in (RoleType.SUPERADMIN, RoleType.ADMIN):
+        return None
+
+    role_tables = _normalize_tables(role_info.get("tables", {}))
+    default_entry = role_tables.get("*")
+
+    # Fast path: if the only entry is "*" with all-wildcards, no views needed
+    if (
+        default_entry
+        and len(role_tables) == 1
+        and default_entry.get("columns", ["*"]) == ["*"]
+        and default_entry.get("filters", ["*"]) == ["*"]
+    ):
+        return None
+    return role_tables
+
+
 def restrict_read_access(
         super_name: str,
         organization: str,
@@ -496,6 +561,10 @@ def restrict_read_access(
     if a requested table is not in the role's allowed table set, or if
     a requested column is not in the role's per-table allowed columns.
 
+    A table of another SuperTable (``other.orders`` in a query read through
+    this one) is held to the role named *role_name* in THAT SuperTable, and
+    refused when it has none: see the comment at the top of the body.
+
     Role table definition format::
 
         role_info["tables"] = {
@@ -506,43 +575,30 @@ def restrict_read_access(
     """
     from supertable.data_classes import RbacViewDef
 
-    # The role, on one read of Redis where there were four; when that read is
-    # not to be had, from a constructed RoleManager, as before.  Either way it
-    # is the same document, put to the same test of existence and of being
-    # enabled.
-    role_info = _role_in_one_read(super_name, organization, role_name)
-    if role_info is None:
-        role_manager = RoleManager(super_name=super_name, organization=organization)
-        role_info = _resolve_role(role_manager, role_name)
-    else:
-        role_info = _usable_role(role_info, role_name)
+    # A table is read under the role of this name in ITS OWN SuperTable.
+    #
+    # The role used to be looked up once, in the reader's SuperTable, and
+    # every table of the query was held to it by its simple name, whichever
+    # SuperTable it was in.  Roles are kept for each SuperTable: a role of
+    # lake A says nothing of lake B.  So a reader of ``lake_a`` whose role
+    # there grants ``*`` read ``lake_b.salaries``, a table of a lake in
+    # which that role does not exist; and a row filter the role had for
+    # ``lake_a.orders`` was what filtered ``lake_b.orders``.
+    #
+    # The reader's own SuperTable is asked first, always, and refuses what
+    # it always refused (no such role, a disabled one, one that cannot
+    # read), whether the query names a table of it or not.  Each other
+    # SuperTable the query names is then asked for the role of the same
+    # name: the answer is the one a reader of that SuperTable would get.
+    scopes: Dict[str, Any] = {super_name: _read_scope(super_name, organization, role_name)}
+    for pt in physical_tables:
+        lake = pt.super_name or super_name
+        if lake not in scopes:
+            scopes[lake] = _read_scope(
+                lake, organization, role_name, named_from=super_name)
 
-    role_type_str = role_info.get("role")
-    if not role_type_str:
-        raise PermissionError("You don't have permission to read the table.")
-
-    try:
-        role_type = RoleType(role_type_str)
-    except ValueError:
-        raise PermissionError("You don't have permission to read the table.")
-
-    if not has_permission(role_type, Permission.READ):
-        raise PermissionError("You don't have permission to read the table.")
-
-    # Superadmin/admin: no filtering needed
-    if role_type in (RoleType.SUPERADMIN, RoleType.ADMIN):
-        return {}
-
-    role_tables = _normalize_tables(role_info.get("tables", {}))
-    default_entry = role_tables.get("*")
-
-    # Fast path: if the only entry is "*" with all-wildcards, no views needed
-    if (
-        default_entry
-        and len(role_tables) == 1
-        and default_entry.get("columns", ["*"]) == ["*"]
-        and default_entry.get("filters", ["*"]) == ["*"]
-    ):
+    # No SuperTable of the query restricts the role: no views needed.
+    if all(scope is None for scope in scopes.values()):
         return {}
 
     # ── Phase 1: Validate physical tables (merged, CTE-free) ──────── #
@@ -553,6 +609,11 @@ def restrict_read_access(
     # by get_physical_tables().
 
     for pt in physical_tables:
+        role_tables = scopes[pt.super_name or super_name]
+        if role_tables is None:
+            # Unrestricted in that table's SuperTable.
+            continue
+
         table_entry = _resolve_table_entry(role_tables, pt.simple_name)
         if table_entry is None:
             raise PermissionError(
@@ -592,6 +653,12 @@ def restrict_read_access(
     rbac_views: Dict[str, RbacViewDef] = {}
 
     for td in tables:
+        # The table's own SuperTable's role (a CTE's name is carried under
+        # the reader's SuperTable, and has no entry there or is skipped by
+        # the engine, which has no snapshot for it).
+        role_tables = scopes.get(td.super_name or super_name)
+        if role_tables is None:
+            continue
         table_entry = _resolve_table_entry(role_tables, td.simple_name)
         if table_entry is None:
             # Not a physical table in the role (CTE alias) — the engine

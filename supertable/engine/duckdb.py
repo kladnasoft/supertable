@@ -17,6 +17,7 @@ from supertable.config.defaults import logger
 from supertable.config.settings import settings
 from supertable.query_plan_manager import QueryPlanManager
 from supertable.utils.sql_parser import SQLParser
+from supertable.utils.engine_reading import name_as_compared
 from supertable.data_classes import Reflection
 from supertable.processing import ROWID_COL as ROWID_SYSTEM_COL, TIMESTAMP_COL as TIMESTAMP_SYSTEM_COL
 
@@ -27,6 +28,8 @@ from supertable.engine.engine_common import (
     create_reflection_view_with_presign_retry,
     reflections_are_materialised,
     rewrite_query_with_hashed_tables,
+    planned_readings_of,
+    row_cap_of,
     init_connection,
     apply_runtime_pragmas,
     create_rbac_view,
@@ -873,6 +876,7 @@ class DuckDBEngine:
             created_tables: Optional[List[str]] = None,
             kept_views: Optional[List[str]] = None,
             alias_to_version: Optional[dict] = None,
+            alias_to_possible: Optional[dict] = None,
     ):
         """Build reflection -> tombstone -> RBAC views and rewrite the query.
 
@@ -921,6 +925,12 @@ class DuckDBEngine:
         reads; a kept view of an older version of the same table is dropped
         when one of a newer version is kept.
 
+        ``alias_to_possible`` names, per alias of a narrowed read, what the
+        reflection shows where the files hold a column of that name
+        (``engine_common._reflection_select_cols``), and the role's view
+        passes on.  It is part of what a view is made of: two reads of one
+        table that differ in it have two views.
+
         Returns ``(executing_query, tried_presign)``.
         """
         # Per-query suffix so concurrent requests on the same table do not
@@ -936,8 +946,18 @@ class DuckDBEngine:
         # "Table ... already exists", and a table shared by name could be
         # dropped by one query while another still read through it.
         materialised = reflections_are_materialised()
-        materialised_names: set = set()
         tombstone_views = getattr(reflection, "tombstone_views", None) or {}
+
+        # Every name this query has given a view or a table.  A name is
+        # given once: two tables of one query can have one hashed name (it
+        # is a hash, and until 3.5.9 it was one of names joined with ``_``,
+        # so ``sales`` + ``eu_orders`` and ``sales_eu`` + ``orders`` met),
+        # and under one name the second took the first one's place, or was
+        # read as the first.
+        taken: set = set()
+        # wanted name -> [(what it was made of, the name it got)] for the
+        # reflections that are a view or a table of their own.
+        layered_from: dict = {}
 
         # alias -> the view that already holds its tombstone layer, and what
         # each such view was made of (a table named twice in a query, with
@@ -950,24 +970,35 @@ class DuckDBEngine:
         if keeper is not None and not keeper.enabled:
             keeper = None
         versions = alias_to_version or {}
+        possible_of = alias_to_possible or {}
+
+        def shown_where_held(alias) -> dict:
+            """The names of *alias* for the functions that write a SELECT:
+            handed on only when there are any, so that what stands in for
+            one of them is called as it always was."""
+            names = possible_of.get(alias)
+            return {"possible": list(names)} if names else {}
 
         def free_name(wanted: str, named) -> str:
             """*wanted*, or the same name with another suffix when a view the
             connection keeps is called that.  A view is never created under
             the name of a kept one: ``CREATE OR REPLACE`` would put another
             SELECT where a later query, or one reading now, expects the
-            first.  (The suffix is random; two views of one table meet on it
-            once in four billion, and a table named twice in a query whose
-            two readings differ meets its own first view.)"""
+            first.  Nor under a name this query has given already
+            (``taken``).  (The suffix is random; two views of one table meet
+            on it once in four billion, and a table named twice in a query
+            whose two readings differ meets its own first view.)"""
             name = wanted
-            while keeper is not None and keeper.has_name(name):
+            while name in taken or (keeper is not None and keeper.has_name(name)):
                 name = named(_uuid.uuid4().hex[:8])
+            taken.add(name)
             return name
 
         tried_presign = False
         for alias, table_name in alias_to_table_name.items():
             files = alias_to_files[alias]
             cols = alias_to_columns[alias]
+            possible = tuple(possible_of.get(alias) or ())
             tomb_def = tombstone_views.get(alias)
 
             if not materialised and not self._reads_vector_from_a_store(tomb_def):
@@ -976,7 +1007,7 @@ class DuckDBEngine:
                 view = f"{table_name}_{query_suffix}"
                 cache_key = getattr(tomb_def, "cache_key", None) if tomb_def else None
                 tomb_path = getattr(tomb_def, "tombstone_path", None) if tomb_def else None
-                made_of = (files, cols, cache_key, tomb_path)
+                made_of = (files, cols, cache_key, tomb_path, possible)
                 if view in folded_from and folded_from[view][0] == made_of:
                     folded[alias] = folded_from[view][1]
                     continue
@@ -1013,7 +1044,8 @@ class DuckDBEngine:
                         and not (dv_table and getattr(
                             self._tombstone_cache, "ttl_seconds", 0) <= 0)):
                     body = over(reflection_view_select(
-                        view, files, cols, alias_to_column_types.get(alias)))
+                        view, files, cols, alias_to_column_types.get(alias),
+                        **shown_where_held(alias)))
                     held = keeper.acquire(con, body)
                     if held:
                         kept_views.append(held)
@@ -1026,6 +1058,7 @@ class DuckDBEngine:
                     used_presign = create_reflection_view_with_presign_retry(
                         con, self.storage, name, files, cols, log_prefix,
                         column_types=alias_to_column_types.get(alias), over=over,
+                        **shown_where_held(alias),
                     )
                 except duckdb.BinderException as e:
                     if not (dv_table or parts) or not source_has_no_rowid(e, table_name):
@@ -1042,6 +1075,7 @@ class DuckDBEngine:
                     used_presign = create_reflection_view_with_presign_retry(
                         con, self.storage, name, files, cols, log_prefix,
                         column_types=alias_to_column_types.get(alias), over=over,
+                        **shown_where_held(alias),
                     )
                     body = None
                 if (body is not None and not used_presign and keeper.keep(
@@ -1060,25 +1094,37 @@ class DuckDBEngine:
                     tried_presign = True
                 continue
 
-            # Use VIEW (lazy, default). Set SUPERTABLE_DUCKDB_MATERIALIZE=table to revert.
-            if materialised:
-                table_name = f"{table_name}_{query_suffix}"
-                query_alias_to_name[alias] = table_name
-                if table_name in materialised_names:
-                    # The same table under a second alias (a self-join) with
-                    # the same columns: one copy serves both.
-                    continue
-                materialised_names.add(table_name)
-                if created_tables is not None:
-                    # Recorded before the CREATE, so a statement that fails
-                    # half-way still has its name on the teardown list.
-                    created_tables.append(table_name)
+            # A reflection of its own: a view (lazy, default), or a table
+            # with SUPERTABLE_DUCKDB_MATERIALIZE=table.  It is this query's
+            # and is named for it.  The view used to go by the reflection's
+            # bare hashed name, which a second read of the same table,
+            # version and columns has too: on one database the later read
+            # replaced it (CREATE OR REPLACE) with a view of its own files,
+            # and the earlier read answered from those.
+            wanted = f"{table_name}_{query_suffix}"
+            made_of = (files, cols, possible)
+            same = next((name for parts, name in layered_from.get(wanted, [])
+                         if parts == made_of), None)
+            if same is not None:
+                # The same table under a second alias (a self-join) with
+                # the same files and columns: one serves both.  Only then:
+                # what shares the name alone is another table.
+                query_alias_to_name[alias] = same
+                continue
+            name = free_name(wanted, lambda suffix, _t=table_name: f"{_t}_{suffix}")
+            layered_from.setdefault(wanted, []).append((made_of, name))
+            query_alias_to_name[alias] = name
+            if materialised and created_tables is not None:
+                # Recorded before the CREATE, so a statement that fails
+                # half-way still has its name on the teardown list.
+                created_tables.append(name)
             used_presign = create_reflection_view_with_presign_retry(
-                con, self.storage, table_name, files, cols, log_prefix,
+                con, self.storage, name, files, cols, log_prefix,
                 column_types=alias_to_column_types.get(alias),
+                **shown_where_held(alias),
             )
             if not materialised:
-                created_views.append(table_name)
+                created_views.append(name)
             if used_presign:
                 tried_presign = True
 
@@ -1089,6 +1135,7 @@ class DuckDBEngine:
         # the deletion-vector (when present) is anti-joined out.  Sits on
         # the reflection directly, before RBAC: inside the alias's one view
         # where the loop above made one, a view of its own otherwise.
+        tomb_of: set = set()
         for alias in list(query_alias_to_name.keys()):
             if alias in folded:
                 # Its one view already does both.
@@ -1097,6 +1144,13 @@ class DuckDBEngine:
             source = query_alias_to_name[alias]
             tomb_def = tombstone_views.get(alias)
             view = f"tomb_{source}_{query_suffix}"
+            if view in tomb_of:
+                # Two aliases of one reflection (see ``same`` above): it has
+                # one vector, and one view over it.
+                query_alias_to_name[alias] = view
+                continue
+            tomb_of.add(view)
+            taken.add(view)
             # Reuse a materialised deletion-vector table when the cache is
             # enabled and the alias has a stable key; otherwise the call
             # falls back to the inline read_parquet path (dv_table=None).
@@ -1124,6 +1178,13 @@ class DuckDBEngine:
         # RBAC views (column + row filtering) on top of stripped data.
         rbac_views = getattr(reflection, "rbac_views", None) or {}
         filter_only = alias_to_filter_only or {}
+
+        def seen_where_held(alias) -> dict:
+            """``shown_where_held`` for the role's view, which calls the
+            same names ``possible_columns``."""
+            names = possible_of.get(alias)
+            return {"possible_columns": list(names)} if names else {}
+
         if rbac_views:
             for alias in list(query_alias_to_name.keys()):
                 view_def = rbac_views.get(alias)
@@ -1139,6 +1200,7 @@ class DuckDBEngine:
                             source, view_def,
                             projected_columns=alias_to_columns.get(alias),
                             filter_only_columns=filter_only.get(alias),
+                            **seen_where_held(alias),
                         )
                         held = keeper.acquire(con, body)
                         if held:
@@ -1150,6 +1212,7 @@ class DuckDBEngine:
                         con, source, view, view_def,
                         projected_columns=alias_to_columns.get(alias),
                         filter_only_columns=filter_only.get(alias),
+                        **seen_where_held(alias),
                     )
                     if body is not None and keeper.keep(
                             con, view, body, source=source):
@@ -1160,6 +1223,8 @@ class DuckDBEngine:
 
         executing_query = rewrite_query_with_hashed_tables(
             parser.original_query, query_alias_to_name,
+            readings=planned_readings_of(parser),
+            row_cap=row_cap_of(parser),
         )
         # EXPLAIN [ANALYZE] wrapper: ask DuckDB for the plan of the rewritten
         # query (over the reflection/tombstone/RBAC view chain) instead of
@@ -1289,7 +1354,7 @@ class DuckDBEngine:
 
                 (alias_to_table_name, alias_to_files, alias_to_columns,
                  alias_to_column_types, alias_to_filter_only,
-                 alias_to_version, paths) = self._query_tables(
+                 alias_to_version, paths, alias_to_possible) = self._query_tables(
                     reflection, parser, log_prefix)
                 con = self._ready_connection(con, query_manager.temp_dir, paths)
                 st_file_access = database.state["file_access"]
@@ -1304,6 +1369,7 @@ class DuckDBEngine:
                     expose_rowid, alias_to_filter_only,
                     created_tables=created_tables,
                     kept_views=kept_views, alias_to_version=alias_to_version,
+                    alias_to_possible=alias_to_possible,
                 )
                 apply_runtime_pragmas(con, engine_config)
 
@@ -1366,8 +1432,9 @@ class DuckDBEngine:
                       log_prefix: str = ""):
         """What each table of the query is read as: per alias the hashed
         name, the files, the columns, the column types, the columns read for
-        a row filter only and the snapshot version; and every path the query
-        hands DuckDB.  Nothing here touches a connection."""
+        a row filter only, the snapshot version and the names shown where
+        the files hold them; and every path the query hands DuckDB.  Nothing
+        here touches a connection."""
         snapshots_by_key = {
             (sup.super_name, sup.simple_name): sup for sup in reflection.supers
         }
@@ -1376,11 +1443,15 @@ class DuckDBEngine:
         alias_to_column_types: dict = {}
         alias_to_filter_only: dict = {}
         alias_to_version: dict = {}
+        alias_to_possible: dict = {}
         for td in parser.get_table_tuples():
             sup = snapshots_by_key.get((td.super_name, td.simple_name))
             if not sup:
                 continue
             cols = list(td.columns or [])
+            # Names shown in this table's view where its files hold a column
+            # of that name; see below.
+            possible: List[str] = []
             if cols:
                 # Conditional references — a GROUP BY identifier shadowed by a
                 # projected alias — are columns only if this table declares
@@ -1395,6 +1466,7 @@ class DuckDBEngine:
                 _rbac = rbac_views.get(td.alias)
                 _allowed = [str(c) for c in (getattr(_rbac, "allowed_columns", None) or ["*"])]
                 _allowed_lower = None if "*" in _allowed else {c.lower() for c in _allowed}
+                _system = (ROWID_SYSTEM_COL, TIMESTAMP_SYSTEM_COL)
                 for candidate in (td.optional_columns or []):
                     low = candidate.lower()
                     if low not in have and low in known:
@@ -1410,6 +1482,45 @@ class DuckDBEngine:
                             )
                         cols.append(candidate)
                         have.add(low)
+                    elif low not in have:
+                        # Not in the schema.  That may be the frame of the
+                        # table's last write (a table no library has written
+                        # since the schema lists what the files hold): a
+                        # file written before may hold the column all the
+                        # same.  The files say (below).
+                        possible.append(candidate)
+
+                # Every other name the engine reads in the place of a column
+                # is shown in this view where the table holds a column of
+                # that name: DuckDB then binds the name where it would bind
+                # it with every column there.  Left out, a name written
+                # without its table in a subquery was bound to the outer
+                # table's column of the same name, and the query answered
+                # with that one.
+                #
+                # Whether the table holds it is not asked of the snapshot's
+                # schema.  The schema of a table last written by a library
+                # from before ``schema_of_files_at`` is the frame of that
+                # write, and a column only an older file holds is not in
+                # it: such a name was left out of this view, shown in the
+                # outer table's, and bound there.  And a schema may list a
+                # column that no file holds any more.  The view asks its
+                # own files, when DuckDB binds it
+                # (``engine_common._reflection_select_cols``), and a name
+                # that is in none of them is no error.
+                #
+                # A column the role may not read is not shown to the query;
+                # nothing is refused for it, as nothing was when the name
+                # was not carried at all.  That is the role's view's doing
+                # (``engine_common.rbac_view_select``), not this one's: what
+                # is read of the files is the same under every role, and so
+                # is the one view kept of them.
+                possible.extend(getattr(td, "possible_columns", None) or [])
+                shown = {name_as_compared(c) for c in cols}
+                possible = sorted({
+                    name for name in (name_as_compared(c) for c in possible)
+                    if name not in shown and name not in _system
+                })
 
                 lower = {x.lower() for x in cols}
                 for c in (ROWID_SYSTEM_COL, TIMESTAMP_SYSTEM_COL):
@@ -1423,14 +1534,31 @@ class DuckDBEngine:
                 cols, extra = widen_projection_for_row_filter(
                     cols, rbac_views.get(td.alias), sup.columns, td.alias,
                 )
+                if extra and possible:
+                    # A column the filter reads that the query may name too
+                    # is read for both, and is not one to take out again for
+                    # the filter's sake: the role's view shows it if the
+                    # role may see it, like any other column.
+                    named = set(possible)
+                    extra = [c for c in extra if name_as_compared(c) not in named]
+                if possible:
+                    # What the filter added is listed by name now.
+                    listed = {name_as_compared(c) for c in cols}
+                    possible = [name for name in possible if name not in listed]
                 if extra:
                     alias_to_filter_only[td.alias] = extra
                     logger.debug(
                         f"{log_prefix}[rbac] projection widened for "
                         f"'{td.alias}' with row-filter column(s) {extra}"
                     )
+            if not cols:
+                # Read in full: every column is shown already.  (The row
+                # filter of a role this module cannot read widens a narrowed
+                # read to that, after the names above were collected.)
+                possible = []
             alias_to_table_name[td.alias] = hashed_table_name(
                 sup.super_name, sup.simple_name, sup.simple_version, cols,
+                **({"possible": possible} if possible else {}),
             )
             # A top-N read is handed the files in the order of the column it
             # takes its rows by, when the estimator worked one out; every
@@ -1438,6 +1566,8 @@ class DuckDBEngine:
             alias_to_files[td.alias] = list(
                 getattr(sup, "files_in_read_order", None) or sup.files)
             alias_to_columns[td.alias] = cols
+            if possible:
+                alias_to_possible[td.alias] = possible
             # Only consulted when the file list is empty: an existing
             # table with no resources has no footer to take a schema from.
             alias_to_column_types[td.alias] = dict(sup.column_types or {})
@@ -1452,7 +1582,7 @@ class DuckDBEngine:
                          else [x for x in (tomb_path or []) if x])
         return (alias_to_table_name, alias_to_files, alias_to_columns,
                 alias_to_column_types, alias_to_filter_only,
-                alias_to_version, paths)
+                alias_to_version, paths, alias_to_possible)
 
 
 class StreamHandle:
@@ -1638,9 +1768,14 @@ class StreamHandle:
         """Cast *batch* to *target*, or ``None`` when a value does not fit."""
         import pyarrow as pa
 
+        from supertable.engine.arrow_result import conform_column
+
         try:
+            # An INTERVAL has no cast in Arrow and is converted (see
+            # ``arrow_result``); one that holds months raises, and that is
+            # the result's error, not a value that "does not fit".
             return pa.RecordBatch.from_arrays(
-                [column.cast(field.type)
+                [conform_column(column, field.type, field.name)
                  for column, field in zip(batch.columns, target)],
                 schema=target,
             )

@@ -687,9 +687,18 @@ def test_the_read_of_a_query_does_not_touch_the_root(catalog, lake, name, expect
     assert catalog.rbac_access_read(ORG, lake.name, "loader", with_root=False)[3]["role"] == "writer"
 
 
-def _asked_for(*tables):
+def _asked_for(lake_name, *tables):
+    """The tables of a query read through *lake_name*, as the parser gives
+    them: each with the SuperTable it is in.
+
+    That used to be ``"unused"`` here, and it was: the access check held
+    every table to the reader's own role by its simple name, whichever
+    SuperTable the table was in.  A table is held to the role of its own
+    SuperTable now, so the name is looked at
+    (tests/characterization/test_a_table_is_read_under_its_own_lakes_role_end_to_end.py).
+    """
     from supertable.data_classes import TableDefinition
-    return [TableDefinition(super_name="unused", simple_name=name, alias=alias, columns=list(columns))
+    return [TableDefinition(super_name=lake_name, simple_name=name, alias=alias, columns=list(columns))
             for name, alias, columns in tables]
 
 
@@ -708,7 +717,7 @@ def _read_check(lake, name, request, four: bool = False):
     from supertable.rbac.access_control import restrict_read_access
     from supertable.rbac.role_manager import RoleManager
 
-    tables = _asked_for(*REQUESTS[request])
+    tables = _asked_for(lake.name, *REQUESTS[request])
     with pytest.MonkeyPatch.context() as patched:
         if four:
             patched.delattr(RoleManager, "read_for_access_check")

@@ -524,7 +524,14 @@ class TestRewritePreservesMeaning:
 
         sql = "SELECT eid, DATE_DIFF('day', a, b) FROM events"
         rewritten = rewrite_query_with_hashed_tables(sql, {"events": "st_abc"})
-        assert rewritten == "SELECT eid, DATE_DIFF('DAY', a, b) FROM st_abc AS events"
+        # The arguments are where they were AND what they were.  This used to
+        # compare with SQLGlot's writing, in which the first argument had
+        # become 'DAY': harmless for that function, and the same mechanism
+        # that turned ``~`` into a partial match and ``INTERVAL 1 QUARTER``
+        # into 90 days.  The statement is DuckDB's own writing now.
+        assert rewritten.casefold() == (
+            "select eid, date_diff('day', a, b) from st_abc as events")
+        assert "'day', a, b" in rewritten
 
     def test_a_rewrite_with_no_tables_at_all_is_written_out_again(self):
         """An engine never receives the caller's own text (see

@@ -38,7 +38,7 @@ the tokenizer's own character offsets. Nothing is matched against raw text.
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 import sqlglot
 from sqlglot import exp
@@ -436,6 +436,84 @@ def is_cte_reference(table: exp.Table) -> bool:
                 return True
         child, node = node, node.parent
     return False
+
+
+def written_table(table: exp.Table) -> Tuple[str, str, str]:
+    """``(schema, name, alias)`` of *table* as the query writes them, ``""``
+    for a part that is not there.
+
+    This is what DuckDB's own parse of the same text gives for the table
+    (``engine_reading.EngineTable.written``), and how the two readings of a
+    query are held against each other.
+    """
+    db = table.args.get("db")
+    schema = db.name if isinstance(db, exp.Expression) and hasattr(db, "name") else ""
+    alias = ""
+    alias_expr = table.args.get("alias")
+    if isinstance(alias_expr, exp.TableAlias) and isinstance(alias_expr.this, exp.Identifier):
+        alias = alias_expr.this.name
+    return (schema or "", table.name or "", alias or "")
+
+
+def table_reading_keys(
+    root: exp.Expression, default_schema: Optional[str] = None,
+) -> List[Tuple[exp.Table, Optional[str]]]:
+    """The key each named table of *root* is read under, in the order
+    ``find_all`` gives the tables; ``None`` for a reference to a CTE.
+
+    Everything downstream of the parser is keyed by one text for each reading
+    of a table: the columns it needs, the role's view, the deletion vector,
+    the name the query is rewritten to.  That text was the alias (or, without
+    one, the table's name), and a query may use one alias for two tables:
+
+        SELECT k FROM t1 x UNION ALL SELECT k FROM t2 x
+        SELECT k FROM lake_a.orders UNION ALL SELECT k FROM lake_b.orders
+
+    Both tables then went by ``x`` (by ``orders``), the second took the place
+    of the first, and both branches read the table named last.
+
+    The key is still the alias wherever an alias stands for one table, so
+    nothing changes for any other query.  Where it stands for several, each
+    table gets a key of its own, ``<alias>@<schema>.<table>``.  A name
+    without a schema is *default_schema*'s, so ``orders`` and
+    ``lake_a.orders`` are one table to a reader of ``lake_a``.
+    """
+    found: List[Tuple[exp.Table, Optional[str], Optional[Tuple[str, str]]]] = []
+    targets: dict = {}          # alias -> the tables it stands for, in order
+    taken: Set[str] = set()
+    for table in root.find_all(exp.Table):
+        schema, name, alias = written_table(table)
+        if not name:
+            continue
+        base = alias or name
+        taken.add(base)
+        if is_cte_reference(table):
+            found.append((table, None, None))
+            continue
+        target = (schema or default_schema or "", name)
+        seen = targets.setdefault(base, [])
+        if target not in seen:
+            seen.append(target)
+        found.append((table, base, target))
+
+    keys: dict = {}
+    result: List[Tuple[exp.Table, Optional[str]]] = []
+    for table, base, target in found:
+        if base is None:
+            result.append((table, None))
+            continue
+        if len(targets[base]) == 1:
+            result.append((table, base))
+            continue
+        key = keys.get((base, target))
+        if key is None:
+            key = f"{base}@{target[0]}.{target[1]}"
+            while key in taken:
+                key += "'"
+            taken.add(key)
+            keys[(base, target)] = key
+        result.append((table, key))
+    return result
 
 
 def parse_read_statements(sql: str, dialect: str = "duckdb") -> List[exp.Expression]:

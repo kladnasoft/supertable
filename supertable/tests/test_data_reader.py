@@ -1270,6 +1270,15 @@ class TestQuerySqlHappyPath:
     @patch(f"{_MOD}.DataReader")
     @patch(f"{_MOD}._ensure_sql_limit")
     def test_ensure_limit_called_with_args(self, mock_ensure, MockDR):
+        """The bound is handed to the reader; the query's text is not rewritten.
+
+        This pinned ``_ensure_sql_limit`` being called on the text, which is
+        how the bound used to travel: SQLGlot's writing of the whole query,
+        with a LIMIT on it, was what the reader was given.  That writing
+        changes what some queries mean (``utils.engine_reading``), so every
+        bounded query was changed before it was read.  The contract — the
+        result is held to the limit — is the reader's ``row_cap`` now.
+        """
         mock_ensure.return_value = "Q LIMIT 50"
 
         from supertable.data_reader import Status
@@ -1280,7 +1289,9 @@ class TestQuerySqlHappyPath:
         from supertable.data_reader import query_sql
         query_sql("org", "sup", "SELECT * FROM t", 50, MagicMock(), "admin")
 
-        mock_ensure.assert_called_once_with("SELECT * FROM t", default_limit=50)
+        mock_ensure.assert_not_called()
+        assert mock_reader.execute.call_args.kwargs["row_cap"] == 50
+        assert MockDR.call_args.kwargs["query"] == "SELECT * FROM t"
 
 
 # ====================================================================
@@ -1461,10 +1472,12 @@ class TestQuerySqlDataReaderConstruction:
         from supertable.data_reader import query_sql
         query_sql("my_org", "my_super", "SELECT 1", 10, MagicMock(), "admin")
 
+        # The caller's text, as it came: the bound is not written into it
+        # any more (see TestQuerySqlHappyPath.test_ensure_limit_called_with_args).
         MockDR.assert_called_once_with(
             organization="my_org",
             super_name="my_super",
-            query="SELECT 1 LIMIT 10",
+            query="SELECT 1",
             source="sdk",
         )
 
@@ -1486,6 +1499,7 @@ class TestQuerySqlDataReaderConstruction:
             role_name="my_role",
             engine=sentinel_engine,
             with_scan=False,
+            row_cap=10,
         )
 
     @patch(f"{_MOD}.DataReader")
@@ -2074,7 +2088,10 @@ class TestQuerySqlLimitGuard:
         MockDR.return_value = mock_reader
 
         query_sql("org", "sup", "SELECT 1", 10, MagicMock(), "admin")
-        mock_ensure.assert_called_once_with("SELECT 1", default_limit=10)
+        # Held to the limit by the reader, which bounds the statement the
+        # engine runs; the text is not rewritten for it.
+        mock_ensure.assert_not_called()
+        assert mock_reader.execute.call_args.kwargs["row_cap"] == 10
 
     @patch(f"{_MOD}.DataReader")
     @patch(f"{_MOD}._ensure_sql_limit")

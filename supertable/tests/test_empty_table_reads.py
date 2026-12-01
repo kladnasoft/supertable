@@ -26,6 +26,7 @@ BIGINT — and rejects ``Float64``, ``Utf8`` and ``Datetime(...)`` outright.
 from __future__ import annotations
 
 import duckdb
+import polars as pl
 import pytest
 
 from supertable.data_classes import SuperSnapshot
@@ -74,11 +75,22 @@ class TestPolarsTypeTranslation:
     def test_known_types(self, polars_type, expected):
         assert duckdb_type_for_polars(polars_type) == expected
 
-    @pytest.mark.parametrize("polars_type", ["List(Int64)", "Object", "", None, "Struct({...})"])
+    @pytest.mark.parametrize("polars_type", [
+        "Object", "", None, "Struct({...})", "Struct({})", "List()", "List(Object)[0]",
+        "Struct({a: Int64})", "SomethingNew(Int64)",
+    ])
     def test_unknown_types_fall_back_to_varchar(self, polars_type):
         """VARCHAR over a guessed numeric type: the relation is empty either way,
-        and a wrong string type fails loudly instead of binding silently."""
-        assert duckdb_type_for_polars(polars_type) == "VARCHAR"
+        and a wrong string type fails loudly instead of binding silently.
+
+        ``List(Int64)`` was in this list, as a type the mapping did not know.
+        It is a list of BIGINT, which is not a guess: an emptied table with
+        such a column answered ``len(lst)`` with the length of a text where
+        the same query the day before read a list (see
+        ``TestNestedAndStoredTypes``).  What is not understood still falls
+        back, also inside a list or a struct.
+        """
+        assert duckdb_type_for_polars(polars_type).replace("[]", "") == "VARCHAR"
 
     def test_every_mapped_type_is_valid_duckdb(self, con):
         """The mapping is only useful if DuckDB accepts what it produces."""
@@ -87,6 +99,64 @@ class TestPolarsTypeTranslation:
         for polars_base, duck in _DUCKDB_TYPE_BY_POLARS_BASE.items():
             resolved = con.execute(f"SELECT CAST(NULL AS {duck})").description[0][1]
             assert resolved, f"{polars_base} -> {duck} did not resolve"
+
+
+class TestNestedAndStoredTypes:
+    """An emptied table is typed as DuckDB types the table's FILES.
+
+    The oracle is a file: each polars type is written to parquet as the
+    library's writer has polars write it, and DuckDB says what it reads there.
+    The mapping has to give that type from the type's recorded name alone.
+    """
+
+    TYPES = {
+        "lst": pl.List(pl.Int64),
+        "lst_text": pl.List(pl.String),
+        "lst_lst": pl.List(pl.List(pl.Float64)),
+        "lst_ts": pl.List(pl.Datetime("us")),
+        "lst_dec": pl.List(pl.Decimal(10, 2)),
+        "arr": pl.Array(pl.Int32, 3),
+        "st": pl.Struct({"a": pl.Int64, "b": pl.String}),
+        "st_names": pl.Struct({"a b": pl.Int64, "it's": pl.Boolean, 'q"uote': pl.Date}),
+        "st_nested": pl.Struct({"l": pl.List(pl.Int16), "s": pl.Struct({"d": pl.Date, "x": pl.Float32})}),
+        "lst_st": pl.List(pl.Struct({"a": pl.UInt8})),
+        "dur_us": pl.Duration("us"),
+        "dur_ms": pl.Duration("ms"),
+        "dur_ns": pl.Duration("ns"),
+        # (A column of nothing but nulls is not here: polars alone writes it
+        # as parquet's null type, the library's writer as 32-bit integers.
+        # It is pinned where the library's writer wrote the file:
+        # tests/characterization/
+        # test_an_interval_and_an_emptied_table_are_returned_end_to_end.py.)
+        "ts_ns": pl.Datetime("ns"),
+        "ts_tz": pl.Datetime("us", "UTC"),
+        "tm": pl.Time,
+        "u32": pl.UInt32,
+    }
+
+    @pytest.mark.parametrize("name", sorted(TYPES))
+    def test_the_type_is_the_one_duckdb_reads_from_a_file(self, name, con, tmp_path):
+        dtype = self.TYPES[name]
+        path = str(tmp_path / f"{name}.parquet")
+        pl.DataFrame({name: pl.Series([None, None], dtype=dtype)}).write_parquet(path)
+        from_the_file = con.execute(
+            f"SELECT typeof(\"{name}\") FROM read_parquet('{path}') LIMIT 1").fetchone()[0]
+        mapped = duckdb_type_for_polars(str(dtype))
+        from_the_name = con.execute(f"SELECT typeof(CAST(NULL AS {mapped}))").fetchone()[0]
+        assert from_the_name == from_the_file, (str(dtype), mapped)
+
+    def test_an_emptied_table_reads_a_list_and_a_struct_as_what_they_are(self, con):
+        create_reflection_view(con, "refl", files=[], columns=None, column_types={
+            "lst": "List(Int64)", "st": "Struct({'a': Int64, 'b c': String})",
+            "dur": "Duration(time_unit='us')", "nul": "Null"})
+        row = con.execute(
+            "SELECT typeof(len(lst)), typeof(lst[1] + 1), typeof(st.a * 2), "
+            "typeof(st.\"b c\"), typeof(dur // 1000), typeof(nul) FROM refl "
+            "UNION ALL SELECT '', '', '', '', '', '' LIMIT 1").fetchall()
+        assert row == [("", "", "", "", "", "")]       # no row of refl, and it bound
+        described = dict((r[0], r[1]) for r in con.execute("DESCRIBE refl").fetchall())
+        assert described == {"lst": "BIGINT[]", "st": 'STRUCT(a BIGINT, "b c" VARCHAR)',
+                             "dur": "BIGINT", "nul": "INTEGER"}
 
 
 class TestEmptyRelationSemantics:

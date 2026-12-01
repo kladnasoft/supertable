@@ -263,7 +263,18 @@ class TestQuerySqlNullSanitization:
         assert "Int64" in meta[0]["type"]
 
     def test_limit_is_enforced_on_sql(self, mock_reader):
-        """Verify that _ensure_sql_limit is applied before execution."""
+        """The bound reaches the reader, and the query reaches it as written.
+
+        This pinned the mechanism the bound used to travel by: ``LIMIT 500``
+        written into the text the reader was constructed with.  That text was
+        SQLGlot's writing of the whole query (``_ensure_sql_limit``), so every
+        query without a small enough LIMIT of its own was rewritten before the
+        reader saw it, and what that writing changes of a query's meaning
+        (``INTERVAL 1 QUARTER`` into 90 days, ``~`` into a partial match) was
+        changed with it.  The bound is the reader's ``row_cap`` now; that it
+        holds the result is pinned end to end in
+        tests/characterization/test_a_query_means_what_duckdb_reads_end_to_end.py.
+        """
         from supertable.data_reader import query_sql, Status
 
         instance = MagicMock()
@@ -279,7 +290,7 @@ class TestQuerySqlNullSanitization:
             role_name="admin",
         )
 
-        # DataReader should have been constructed with the LIMIT-appended SQL
         call_kwargs = mock_reader.call_args
         constructed_query = call_kwargs[1]["query"] if "query" in (call_kwargs[1] or {}) else call_kwargs[0][2]
-        assert "LIMIT 500" in constructed_query
+        assert constructed_query == "SELECT * FROM t"
+        assert instance.execute.call_args.kwargs["row_cap"] == 500

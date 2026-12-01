@@ -1,0 +1,1332 @@
+# route: supertable.utils.engine_reading
+"""DuckDB's own reading of a query, and the query written back from it.
+
+WHY THIS EXISTS
+
+A query reaches the engine with its tables replaced by the views the reader
+built.  Until 3.5.9 the text the engine was sent was SQLGlot's writing of
+SQLGlot's reading of the query, and SQLGlot's DuckDB dialect is written to
+carry a query from one dialect to another, not to give the same statement
+back.  What came out was a different query often enough:
+
+    d + INTERVAL 1 QUARTER       ->  d + (90 * INTERVAL '1' DAY)
+    code ~ 'abc'                 ->  REGEXP_MATCHES(code, 'abc')     (any part)
+    list_sort(l, 'DESC')         ->  ARRAY_SORT(l)                   (ascending)
+    (n)!                         ->  NOT (n)
+    n::INT8                      ->  CAST(n AS TINYINT)
+    MAP {n: code}                ->  MAP {'n': code}
+
+Every one of them ran, and answered.  A list of such constructs cannot be
+kept: one in five queries of the read matrix is written back as something
+DuckDB parses differently, nearly all of them harmlessly (``NULLS LAST``
+dropped where it is the default, ``'day'`` written ``'DAY'``), and nothing
+tells the harmless ones from the others but knowing what each function does.
+
+So the engine is no longer sent SQLGlot's writing.  DuckDB is asked how it
+reads the text (``json_serialize_sql``: its parser, nothing is run), the
+tables in that parse tree are replaced, and DuckDB writes the tree back out
+(``json_deserialize_sql``).  The statement that runs is the one DuckDB read,
+with other table names.
+
+WHAT IS JUDGED IS STILL WHAT RUNS
+
+The read gate (``system_query.assert_read_only``) judges SQLGlot's reading,
+and until now that reading, written out, was all the engine saw.  The engine
+now runs its own reading, so its own reading is judged as well, here, by the
+gate's rules:
+
+  * one statement, a SELECT;
+  * every relation it reads is a table the reader replaces with a view, a
+    CTE of the query where DuckDB itself would find one, a subquery, VALUES,
+    or a row generator (``unnest``, ``range``, ...): any other table
+    function, and any kind of relation this module does not know, is refused;
+  * every function it calls, wherever it stands, is put to the gate's own
+    test (``system_query._refuse_function``).
+
+And the two readings have to agree about the tables: the caller of
+``EngineReading.write`` says which tables the query was planned and
+authorized with, and DuckDB's reading has to name exactly those (see
+``engine_common.rewrite_query_with_hashed_tables``).  A table only one of
+them sees refuses the read.
+
+WHAT IS WRITTEN IS CHECKED
+
+DuckDB's writing of a tree is not always read back as that tree.  Three
+kinds of constant are not: ``1e3`` is a DOUBLE, is written ``1000.0`` and
+read back as a DECIMAL; ``1.`` is a DECIMAL(1,0), written ``1`` and read
+back as an INTEGER; the TRUE of ``x IS TRUE`` is written ``true`` and read
+back as a cast.  Those three are written as casts of a text, which DuckDB
+reads back as it wrote them.
+
+A fourth thing is not read back as it was written, and is left as DuckDB
+writes it: a VALUES list.  To DuckDB ``VALUES (1), (2)`` is ``SELECT * FROM``
+that list, it writes the list as ``(VALUES (1), (2)) AS valueslist``, and it
+reads that back as a subquery around the list: the same rows under the same
+name, one ``SELECT *`` further in.  The two trees are compared with such a
+subquery taken for the list it holds (``_values_as_they_are``), and with
+nothing else taken for anything else.
+
+For everything else the writing is parsed again and compared with the tree it
+was written from.  Where they differ, SQLGlot's writing of the query is tried
+in its place, and taken only if DuckDB reads it as the very tree the query
+has, tables replaced: the same comparison, so nothing is sent that DuckDB
+does not read as the query.  If that fails too the query is REFUSED, with an
+error that says so.  A query that cannot be written faithfully is not
+answered.
+
+A COLUMN WITHOUT AN ALIAS
+
+DuckDB names a column that has no alias after its expression, as it writes
+the expression of the statement it runs.  That statement is DuckDB's writing
+of the query, so such a column is called what DuckDB calls it there: for
+nearly every expression the name the query itself would give
+(``count_star()``, ``(k + 1)``, ``upper(s)``; SQLGlot's writing gave
+``(NOT (k IS NULL))`` for ``k IS NOT NULL``), and for a few another one.  The
+casts above show (``1e3`` is ``CAST('1000.0' AS "DOUBLE")``), the cast DuckDB
+puts inside ``INTERVAL 1 DAY`` has its type in quotes, and a bare ``NUMERIC``
+has its width.  The name DuckDB's parser gives the query's own text is not to
+be had without running that text, and nothing here runs it.  A column that
+has to be called something is given an alias, as ever.
+
+WHAT ELSE THE READING IS USED FOR
+
+The columns a table's view is narrowed to are chosen from SQLGlot's reading
+(``sql_parser.SQLParser``), and a name left out of a view is not an error
+there: DuckDB looks for it in the next table, and finds another column of the
+same name in the outer query.  This module gives the parser two things that
+make the narrowing safe whatever it understood of the query:
+
+  * ``names``: every name DuckDB reads in the place of a column and that
+    could be a column of any table: one written without a table
+    (``status``), and the parts of one whose first part names no table of the
+    query (``st.a``: a field of a struct).  And ``names_of``: for a name that
+    does stand for a table or a subquery of the query (``o`` in ``o.id``),
+    the columns asked of it.  A view shows each of ``names``, and each of
+    the names asked of its own table, that the table's files hold: so a name
+    is bound to the table it would be bound to with every column there.
+
+    ``o`` itself could be a column too, a struct with a field ``id``, of a
+    table DuckDB looks in before it comes to what the query calls ``o``, so
+    it is one of ``names``.  Except where DuckDB looks in ``o`` first: the
+    name is written in the SELECT whose own FROM names a table ``o``, and
+    nothing else in the query is called that.  Then ``id`` is a column the
+    table is asked for by name (``EngineTable.asks``): a table that lacks it
+    refuses the read, and no view is asked for a column called ``o``.  The
+    names a view is asked for are part of what it is, and a view of one
+    table's files is kept and shared by the queries that read it alike; the
+    alias a query happens to give a table must not make it another view.
+    Nor must the name of a result's column in ORDER BY (``ORDER BY total``
+    where the SELECT list gives a ``total``): that is the result's column
+    whatever the tables hold, and is none of ``names``.
+  * the tables whose every column the query depends on: a star in any SELECT
+    (``*``, ``t.*``, ``COLUMNS(...)``, ``* EXCLUDE``), a NATURAL join, a row
+    read as a whole (``SELECT t FROM t``), columns renamed by position
+    (``FROM t AS x(a, b)``).  Their views are not narrowed.
+
+And one thing for the files a read is spared (``SQLParser.
+get_predicate_constraints``): ``conditions``, every condition of a WHERE as
+DuckDB reads it.  A file is ruled out by a condition SQLGlot read in the
+query, and the statement that runs is DuckDB's reading.  Where the two read a
+condition differently (``s = E'a\\tb'`` is a tab to one and a backslash to
+the other) the file ruled out is not the one the statement has no row in.  So
+a condition rules a file out only when DuckDB reads SQLGlot's writing of it
+(``condition_as_read``) as it reads a condition of the query itself.
+"""
+
+from __future__ import annotations
+
+import copy
+import functools
+import hashlib
+import json
+import os
+import secrets
+import threading
+from dataclasses import dataclass
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+
+from supertable.system_query import (
+    _LATERAL_ROW_GENERATORS,
+    _refuse_function as _gate_refuses_function,
+)
+from supertable.utils.helper import fold_column_name
+
+
+class EngineReadingError(ValueError):
+    """The engine's reading of a query could not be had, or could not be
+    written back as the same query.  The read is refused."""
+
+
+#: Query nodes of DuckDB's parse tree.
+_QUERY_NODES = frozenset({
+    "SELECT_NODE", "SET_OPERATION_NODE", "RECURSIVE_CTE_NODE", "CTE_NODE",
+})
+
+#: The kinds of relation a FROM clause can hold, as DuckDB names them.  Only
+#: the first group is admitted; the rest are named so that one met where this
+#: module does not expect a relation is noticed.
+_ADMITTED_RELATIONS = frozenset({
+    "BASE_TABLE", "JOIN", "SUBQUERY", "TABLE_FUNCTION", "EXPRESSION_LIST",
+    "EMPTY", "EMPTY_FROM",
+})
+_RELATIONS = _ADMITTED_RELATIONS | frozenset({
+    "PIVOT", "SHOW_REF", "COLUMN_DATA", "DELIM_GET", "BOUND_TABLE_REF", "CTE",
+})
+
+#: Expression classes whose meaning does not depend on which columns a table
+#: has.  An expression of any other class is one this module does not know:
+#: no view of the query is narrowed then (nothing is refused for it: what an
+#: expression calls is judged by name, whatever its class).
+_KNOWN_EXPRESSIONS = frozenset({
+    "BETWEEN", "CASE", "CAST", "COLLATE", "COLUMN_REF", "COMPARISON",
+    "CONJUNCTION", "CONSTANT", "DEFAULT", "FUNCTION", "LAMBDA", "LAMBDA_REF",
+    "OPERATOR", "PARAMETER", "STAR", "SUBQUERY", "WINDOW", "TYPE",
+    "POSITIONAL_REFERENCE",
+})
+
+#: Longest query text whose reading is remembered.  A query with a
+#: thousand-value IN list is read again each time rather than kept.
+_REMEMBERED_CHARS = 20_000
+
+# The whole tree, with every field: ``json_deserialize_sql`` refuses a tree
+# that leaves out the fields ``skip_default`` and ``skip_empty`` drop.
+_READ = "SELECT json_serialize_sql(?::VARCHAR)"
+_WRITE = (
+    "SELECT written, json_serialize_sql(written) "
+    "FROM (SELECT json_deserialize_sql(?::JSON) AS written)"
+)
+
+_REFUSED = "it is refused rather than answered wrongly"
+
+#: A name as DuckDB compares names: the letters A to Z without regard to
+#: case, every other character as it is.  ``Straße`` is ``STRAßE`` to it and
+#: is not ``STRASSE``; ``É`` is not ``é``.  Two names are one to DuckDB
+#: exactly when this gives one text.  It is what the writer folds the names
+#: of columns with (``helper.fold_column_name``), under the name it has
+#: here because DuckDB compares the names of tables and of aliases the same
+#: way, and those are folded with it too.
+#:
+#: Python's ``lower`` and ``casefold`` make more names one than DuckDB does
+#: (``É`` and ``é``, ``ß`` and ``ss``).  A name that was taken for a column
+#: a view already shows was left out of the view, and looked for elsewhere.
+name_as_compared = fold_column_name
+
+
+@dataclass(frozen=True)
+class EngineTable:
+    """One table DuckDB reads in a query, as it is written there."""
+
+    #: The name written before the table's, ``""`` when there is none.
+    schema: str
+    #: The table's name as written.
+    name: str
+    #: The alias as written, ``""`` when there is none.
+    alias: str
+    #: DuckDB finds a CTE of the query under this name where it stands.
+    is_cte: bool
+    #: The query depends on every column of the table (see the module text).
+    all_columns: bool
+    #: What stands for the table's name in ``EngineReading.template``: one
+    #: for all the tables the query writes alike.
+    placeholder: str
+    #: The columns the query asks of this very table: ``x`` of every ``q.x``
+    #: written in the SELECT whose own FROM names this table ``q``, where
+    #: nothing else in the query goes by that name.  DuckDB looks for such a
+    #: column in this table before anywhere else, so the table has to have
+    #: it: a reader lists these by name, and a table that lacks one refuses
+    #: the read (where DuckDB would go on to look for a struct called ``q``).
+    #: As DuckDB compares names.
+    asks: FrozenSet[str] = frozenset()
+
+    @property
+    def written(self) -> Tuple[str, str, str]:
+        return (self.schema, self.name, self.alias)
+
+
+@dataclass(frozen=True)
+class EngineReading:
+    """What DuckDB reads in a query, and the query written back by DuckDB with
+    a placeholder for each table."""
+
+    template: str
+    tables: Tuple[EngineTable, ...]
+    #: Every name DuckDB reads in the place of a column that could be a
+    #: column of any table of the query, as DuckDB compares names
+    #: (``name_as_compared``).
+    names: FrozenSet[str]
+    #: For what stands for a table in the query (an alias, or a table's
+    #: name): the columns the query asks of it.  Both as DuckDB compares
+    #: names.
+    names_of: Tuple[Tuple[str, FrozenSet[str]], ...] = ()
+    #: Every condition of a WHERE of the query (what AND joins there), as
+    #: DuckDB reads it: see ``condition_as_read``.
+    conditions: FrozenSet[str] = frozenset()
+
+    def names_for(self, alias_or_name: str) -> FrozenSet[str]:
+        """Every name that could be a column of the table the query knows
+        as *alias_or_name*."""
+        wanted = name_as_compared(alias_or_name)
+        for known, names in self.names_of:
+            if known == wanted:
+                return self.names | names
+        return self.names
+
+    def write(self, names: Sequence[Optional[str]]) -> str:
+        """The statement for the engine: *names* gives, for each of
+        ``tables`` in order, what it is read as (``None`` for a CTE, which is
+        left as it is)."""
+        if len(names) != len(self.tables):
+            raise EngineReadingError(
+                "the engine reads other tables in this query than it was "
+                f"planned with; {_REFUSED}")
+        placed: Dict[str, str] = {}
+        for table, name in zip(self.tables, names):
+            if table.is_cte:
+                continue
+            if not name:
+                raise ValueError(
+                    f"table '{table.name}' is not one this query was "
+                    f"authorized to read")
+            # Tables written alike share a placeholder, and a view.
+            if placed.setdefault(table.placeholder, name) != name:
+                raise EngineReadingError(
+                    f"table '{table.name}' is read as two views where the "
+                    f"query writes it one way; {_REFUSED}")
+        text = self.template
+        for placeholder, name in placed.items():
+            text = text.replace(placeholder, _identifier(name))
+        return text
+
+
+def _identifier(name: str) -> str:
+    """*name* as an identifier DuckDB reads as that name."""
+    text = str(name)
+    if text and (text[0].isalpha() or text[0] == "_") and text.isascii() and all(
+            c.isalnum() or c == "_" for c in text) and text == text.lower():
+        return text
+    return '"' + text.replace('"', '""') + '"'
+
+
+# ---------------------------------------------------------------------------
+# Asking DuckDB
+# ---------------------------------------------------------------------------
+
+#: How many statements are parsed at a time.  A parse takes about a
+#: millisecond and a query's is kept (``_read``), so a few are plenty; the
+#: bound is what keeps a thousand reader threads from making a thousand
+#: connections.
+_CONNECTIONS = 4
+
+_FREE = threading.Condition()
+_STATE: Dict[str, Any] = {"pid": None, "con": None, "idle": [], "made": 0, "made_of": 0}
+#: Told apart from anything a query could hold: made anew in every process.
+_NONCE = secrets.token_hex(6)
+
+# The connections of the processes this one was forked from, kept so that
+# nothing of them is closed or collected here (``_start_anew_after_a_fork``).
+_INHERITED: List[Any] = []
+
+
+def _start_anew_after_a_fork() -> None:
+    """After a fork, in the child: no connection, and locks nobody holds.
+
+    The parent's database is not the child's to use: its engine threads did
+    not come along.  Nor is it the child's to close: letting the parent's
+    connection go in the child ends the process (a segmentation fault, or a
+    wait that never ends).  So it is kept as it is, for good, and the child
+    makes a database of its own when it first needs one.  A lock another
+    thread held at the moment of the fork stays held for ever, so the locks
+    are made anew as well.
+    """
+    global _FREE, _CONDITIONS_LOCK, _PATTERNS_LOCK
+    _INHERITED.append((_STATE.get("con"), list(_STATE.get("idle") or [])))
+    _FREE = threading.Condition()
+    _CONDITIONS_LOCK = threading.Lock()
+    _PATTERNS_LOCK = threading.Lock()
+    _STATE.update(pid=None, con=None, idle=[], made=0,
+                  made_of=_STATE["made_of"] + 1)
+
+
+if hasattr(os, "register_at_fork"):  # pragma: no branch - always true on POSIX
+    os.register_at_fork(after_in_child=_start_anew_after_a_fork)
+
+
+def _borrow():
+    """A connection that parses and writes statements and runs none of them.
+
+    One in-memory database for the process, made on first use, and up to
+    ``_CONNECTIONS`` cursors of it, handed out one to a caller.  It holds no
+    table, view or secret, and the text it is handed is only ever a
+    parameter.
+    """
+    with _FREE:
+        while True:
+            pid = os.getpid()
+            if _STATE["con"] is not None and _STATE["pid"] != pid:
+                # A fork the hook above was not told of: the same, here.
+                _INHERITED.append((_STATE["con"], list(_STATE["idle"])))
+                _STATE.update(pid=None, con=None, idle=[], made=0,
+                              made_of=_STATE["made_of"] + 1)
+            if _STATE["con"] is None:
+                import duckdb
+
+                con = duckdb.connect()
+                for setting in ("SET autoinstall_known_extensions=false",
+                                "SET enable_external_access=false"):
+                    try:
+                        # A missing extension is an error here, never a download.
+                        con.execute(setting)
+                    except Exception:
+                        pass
+                _STATE.update(pid=pid, con=con, idle=[], made=0,
+                              made_of=_STATE["made_of"] + 1)
+            if _STATE["idle"]:
+                return _STATE["idle"].pop(), _STATE["made_of"]
+            if _STATE["made"] < _CONNECTIONS:
+                _STATE["made"] += 1
+                return _STATE["con"].cursor(), _STATE["made_of"]
+            _FREE.wait()
+
+
+def _give_back(cursor, made_of: int, usable: bool) -> None:
+    """Hand *cursor* back.  One of a database that has been let go since
+    (``made_of`` is no longer the database's) is closed, not kept."""
+    with _FREE:
+        current = _STATE["con"] is not None and _STATE["made_of"] == made_of
+        if usable and current and _STATE["pid"] == os.getpid():
+            _STATE["idle"].append(cursor)
+        else:
+            if current:
+                _STATE["made"] = max(0, _STATE["made"] - 1)
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        _FREE.notify()
+
+
+def _ask(statement: str, *parameters: str) -> Tuple[Any, ...]:
+    cursor, made_of = _borrow()
+    usable = True
+    try:
+        return cursor.execute(statement, list(parameters)).fetchone()
+    except Exception:
+        # A statement DuckDB refuses leaves the connection as it was.  One
+        # that no longer answers is let go, and the next question is put to
+        # another.
+        try:
+            cursor.execute("SELECT 1").fetchone()
+        except Exception:
+            usable = False
+        raise
+    finally:
+        _give_back(cursor, made_of, usable)
+
+
+def reset_engine_reading() -> None:
+    """Forget every reading and let the parsing connections go (tests).
+
+    Nothing is closed here: a cursor that is out is closed when it is handed
+    back (``_give_back``), and the database goes with the last of them.
+    """
+    _read.cache_clear()
+    with _CONDITIONS_LOCK:
+        _CONDITIONS.clear()
+    with _FREE:
+        _STATE.update(pid=None, con=None, idle=[], made=0,
+                      made_of=_STATE["made_of"] + 1)
+        _FREE.notify_all()
+
+
+def _statement_of(document_text: Any, what: str) -> Dict[str, Any]:
+    """The one statement of a document ``json_serialize_sql`` gave."""
+    try:
+        document = json.loads(document_text)
+    except Exception as e:
+        # A number JSON cannot hold (1e400 is written ``inf``).
+        raise EngineReadingError(
+            f"DuckDB's reading of {what} could not be taken in "
+            f"({type(e).__name__}); {_REFUSED}") from None
+    if not isinstance(document, dict):
+        raise EngineReadingError(f"DuckDB gave no reading of {what}; {_REFUSED}")
+    if document.get("error"):
+        message = str(document.get("error_message") or "").strip() or "no reason given"
+        if str(document.get("error_type") or "").casefold() == "parser":
+            raise EngineReadingError(f"DuckDB cannot read {what}: {message}")
+        raise EngineReadingError(
+            f"DuckDB gives no reading of {what}: {message}")
+    statements = document.get("statements")
+    if not isinstance(statements, list) or len(statements) != 1 or not isinstance(
+            statements[0], dict):
+        raise EngineReadingError(
+            "only a single statement may be submitted; DuckDB reads "
+            f"{len(statements) if isinstance(statements, list) else 'none'} in {what}")
+    return statements[0]
+
+
+def _without_locations(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {key: _without_locations(value)
+                for key, value in node.items() if key != "query_location"}
+    if isinstance(node, list):
+        return [_without_locations(value) for value in node]
+    return node
+
+
+def _first_difference(a: Any, b: Any, path: str = "") -> Optional[str]:
+    """Where two trees first differ, for the error that refuses the query."""
+    if type(a) is not type(b):
+        return path or "the statement"
+    if isinstance(a, dict):
+        for key in sorted(set(a) | set(b)):
+            if key not in a or key not in b:
+                return f"{path}.{key}" if path else key
+            found = _first_difference(a[key], b[key], f"{path}.{key}" if path else key)
+            if found:
+                return found
+        return None
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return path or "the statement"
+        for position, (x, y) in enumerate(zip(a, b)):
+            found = _first_difference(x, y, f"{path}[{position}]")
+            if found:
+                return found
+        return None
+    return None if a == b else (path or "the statement")
+
+
+# ---------------------------------------------------------------------------
+# Conditions, as DuckDB reads them
+# ---------------------------------------------------------------------------
+
+def _without_decimal_widths(node: Any) -> Any:
+    """*node* with every DECIMAL constant held by its value and its scale.
+
+    ``.5`` is a DECIMAL(1,1) to DuckDB and ``0.5``, which is how SQLGlot
+    writes it, a DECIMAL(2,1): one number, written with and without the
+    zero.  A file is ruled out by the number (``SQLParser`` takes it from the
+    text, exactly), so the two are one condition.
+    """
+    if isinstance(node, list):
+        return [_without_decimal_widths(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {key: _without_decimal_widths(value) for key, value in node.items()}
+    kind = out.get("type")
+    info = kind.get("type_info") if isinstance(kind, dict) else None
+    if (isinstance(kind, dict) and kind.get("id") == "DECIMAL" and isinstance(info, dict)
+            and "is_null" in out and "width" in info):
+        out["type"] = dict(kind, type_info=dict(info, width=None))
+    return out
+
+
+def _digest(node: Any) -> str:
+    """One text for a condition's parse tree, whatever its place in the
+    query and however its numbers are written."""
+    canonical = json.dumps(_without_decimal_widths(_without_locations(node)),
+                           sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
+
+
+def _conditions_of(node: Any, found: set) -> None:
+    """The digest of every condition of every WHERE under *node*: what a
+    WHERE holds, cut at its ANDs."""
+    if isinstance(node, list):
+        for item in node:
+            _conditions_of(item, found)
+        return
+    if not isinstance(node, dict):
+        return
+    where = node.get("where_clause")
+    if isinstance(where, dict) and node.get("type") == "SELECT_NODE":
+        pending = [where]
+        while pending:
+            condition = pending.pop()
+            if (isinstance(condition, dict)
+                    and condition.get("class") == "CONJUNCTION"
+                    and condition.get("type") == "CONJUNCTION_AND"):
+                pending.extend(condition.get("children") or [])
+            elif isinstance(condition, dict):
+                found.add(_digest(condition))
+    for value in node.values():
+        _conditions_of(value, found)
+
+
+#: text of a condition -> DuckDB's reading of it (``None``: not one
+#: expression).  Kept for the process, the oldest let go past the bound.
+_CONDITIONS: Dict[str, Optional[str]] = {}
+_CONDITIONS_LOCK = threading.Lock()
+_CONDITIONS_KEPT = 8192
+
+
+def conditions_as_read(texts: Sequence[str]) -> List[Optional[str]]:
+    """DuckDB's reading of each condition of *texts*, as ``EngineReading.
+    conditions`` holds the conditions of a query; ``None`` for a text DuckDB
+    does not read as one expression.
+
+    Nothing is run: each text is parsed as the one column of a SELECT that
+    has nothing else.  Those not read before are read in one call.
+    """
+    wanted = [text if isinstance(text, str) else "" for text in texts]
+    with _CONDITIONS_LOCK:
+        known = {text: _CONDITIONS[text] for text in wanted if text in _CONDITIONS}
+    unread = [text for text in dict.fromkeys(wanted) if text.strip() and text not in known]
+    if unread:
+        try:
+            answered = _ask(
+                "SELECT " + ", ".join(["json_serialize_sql(?::VARCHAR)"] * len(unread)),
+                *[f"SELECT ({text})" for text in unread])
+        except Exception:
+            answered = [None] * len(unread)
+        read = {text: _condition_of(document) for text, document in zip(unread, answered)}
+        known.update(read)
+        with _CONDITIONS_LOCK:
+            for text, digest in read.items():
+                if len(text) <= _REMEMBERED_CHARS:
+                    _CONDITIONS[text] = digest
+            while len(_CONDITIONS) > _CONDITIONS_KEPT:
+                _CONDITIONS.pop(next(iter(_CONDITIONS)))
+    return [known.get(text) for text in wanted]
+
+
+def condition_as_read(text: str) -> Optional[str]:
+    """``conditions_as_read`` for one condition."""
+    return conditions_as_read([text])[0]
+
+
+def _condition_of(document: Any) -> Optional[str]:
+    """The digest of the one expression a ``SELECT (<text>)`` was parsed to."""
+    if document is None:
+        return None
+    try:
+        statement = _statement_of(document, "a condition")
+    except Exception:
+        return None
+    node = statement.get("node")
+    if not isinstance(node, dict) or node.get("type") != "SELECT_NODE":
+        return None
+    items = node.get("select_list")
+    source = node.get("from_table")
+    if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+            or items[0].get("alias")
+            or not isinstance(source, dict) or source.get("type") != "EMPTY"
+            or node.get("where_clause") is not None or node.get("modifiers")
+            or node.get("group_expressions") or node.get("having") is not None
+            or node.get("qualify") is not None):
+        return None
+    return _digest(items[0])
+
+
+# ---------------------------------------------------------------------------
+# Constants DuckDB does not read back as it wrote them
+# ---------------------------------------------------------------------------
+
+_PATTERNS: Dict[str, Any] = {}
+_PATTERNS_LOCK = threading.Lock()
+
+
+def _pattern(kind: str) -> Dict[str, Any]:
+    """A node of DuckDB's own making, to be copied: a cast of a text, and a
+    LIMIT.  Taken from the DuckDB that will read it back, so that it has the
+    fields that version gives such a node."""
+    with _PATTERNS_LOCK:
+        if kind not in _PATTERNS:
+            statement = _statement_of(
+                _ask(_READ, "SELECT CAST('0' AS DOUBLE) LIMIT 7")[0], "a pattern")
+            node = statement.get("node") or {}
+            cast = (node.get("select_list") or [None])[0]
+            limits = [m for m in (node.get("modifiers") or [])
+                      if isinstance(m, dict) and m.get("type") == "LIMIT_MODIFIER"]
+            if not (isinstance(cast, dict) and cast.get("class") == "CAST"
+                    and isinstance(cast.get("child"), dict)
+                    and isinstance(cast.get("cast_type"), dict)
+                    and len(limits) == 1 and isinstance(limits[0].get("limit"), dict)):
+                raise EngineReadingError(
+                    "this DuckDB does not give the parse tree the read path "
+                    f"writes a query from; {_REFUSED}")
+            _PATTERNS["cast"] = cast
+            _PATTERNS["limit"] = limits[0]
+            # DuckDB's reading of its own writing of a VALUES list: a
+            # subquery named as the list is, that is ``SELECT *`` of it.
+            wrapped = _without_locations(_statement_of(_ask(
+                _READ, "SELECT * FROM (VALUES (1)) AS valueslist")[0], "a pattern"))
+            subquery = (wrapped.get("node") or {}).get("from_table")
+            held = subquery.get("subquery") if isinstance(subquery, dict) else None
+            inner = held.get("node") if isinstance(held, dict) else None
+            listed = inner.get("from_table") if isinstance(inner, dict) else None
+            if (isinstance(subquery, dict) and subquery.get("type") == "SUBQUERY"
+                    and isinstance(listed, dict) and listed.get("type") == "EXPRESSION_LIST"
+                    and subquery.get("alias") == listed.get("alias")):
+                _PATTERNS["values"] = (
+                    {k: v for k, v in subquery.items() if k not in ("subquery", "alias")},
+                    {k: v for k, v in held.items() if k != "node"},
+                    {k: v for k, v in inner.items() if k != "from_table"},
+                )
+            else:
+                _PATTERNS["values"] = None      # this DuckDB reads it another way
+        return copy.deepcopy(_PATTERNS[kind])
+
+
+_NOT_ASKED = object()
+
+
+def _values_as_they_are(node: Any, shape: Any = _NOT_ASKED) -> Any:
+    """*node* (without locations) with DuckDB's reading of its own writing of
+    a VALUES list taken for the list.
+
+    Only that: a subquery that has the list's own name, no column names, no
+    sample, and is ``SELECT *`` of the list with nothing else, which is the
+    list's rows under the list's name.  What such a subquery looks like is
+    taken from DuckDB (``_pattern``), not written down here.
+    """
+    if shape is _NOT_ASKED:
+        shape = _pattern("values")
+    if shape is None:
+        return node                           # this DuckDB reads it another way
+    if isinstance(node, list):
+        return [_values_as_they_are(item, shape) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {key: _values_as_they_are(value, shape) for key, value in node.items()}
+    if out.get("type") != "SUBQUERY" or "class" in out:
+        return out
+    around, statement, select = shape
+    held = out.get("subquery")
+    inner = held.get("node") if isinstance(held, dict) else None
+    listed = inner.get("from_table") if isinstance(inner, dict) else None
+    if (isinstance(listed, dict) and listed.get("type") == "EXPRESSION_LIST"
+            and out.get("alias") == listed.get("alias")
+            and {k: v for k, v in out.items() if k not in ("subquery", "alias")} == around
+            and {k: v for k, v in held.items() if k != "node"} == statement
+            and {k: v for k, v in inner.items() if k != "from_table"} == select):
+        return listed
+    return out
+
+
+def _as_cast_of_text(constant: Dict[str, Any], text: str,
+                     cast_type: Dict[str, Any]) -> Dict[str, Any]:
+    """``CAST('<text>' AS <cast_type>)`` in place of *constant*."""
+    cast = _pattern("cast")
+    cast["child"]["value"]["value"] = text
+    cast["cast_type"] = copy.deepcopy(cast_type)
+    alias = constant.get("alias")
+    if alias:
+        cast["alias"] = alias
+    return cast
+
+
+def _written_as_it_is_read(constant: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What to write in place of *constant* so that DuckDB reads back the
+    value and the type it has; ``None`` for a constant written as it is."""
+    held = constant.get("value")
+    if not isinstance(held, dict) or held.get("is_null", False):
+        return None
+    kind = held.get("type")
+    type_id = kind.get("id") if isinstance(kind, dict) else None
+    value = held.get("value")
+    if type_id == "BOOLEAN" and isinstance(value, bool):
+        return _as_cast_of_text(constant, "t" if value else "f", kind)
+    if type_id == "DOUBLE" and isinstance(value, (int, float)) and not isinstance(value, bool):
+        # The shortest text that is read back as this very DOUBLE.
+        return _as_cast_of_text(constant, repr(float(value)), kind)
+    if type_id == "DECIMAL" and isinstance(value, int) and not isinstance(value, bool):
+        info = kind.get("type_info")
+        scale = info.get("scale", 0) if isinstance(info, dict) else 0
+        if scale == 0:
+            # Written with no point it is read back as a whole number.
+            return _as_cast_of_text(constant, str(value), kind)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The walk: what is read, where, and whether the read path admits it
+# ---------------------------------------------------------------------------
+
+class _Frame:
+    """One SELECT: the tables its FROM names, and what it asks of them."""
+
+    __slots__ = ("tables", "every_column")
+
+    def __init__(self) -> None:
+        self.tables: List[int] = []                  # positions in ``_Walk.tables``
+        self.every_column = False
+
+
+class _Walk:
+    def __init__(self) -> None:
+        self.tables: List[Dict[str, Any]] = []       # the BASE_TABLE nodes met
+        self.is_cte: List[bool] = []
+        self.all_columns: List[bool] = []
+        self.names: set = set()                      # USING columns, x of x.*
+        # Names are kept as DuckDB compares them (``name_as_compared``).
+        # The parts of every column, and the SELECT it is written in.
+        self.columns: List[Tuple[List[str], Optional[_Frame]]] = []
+        self.relations: set = set()                  # what stands for a relation
+        self.named: Dict[str, int] = {}              # ... and how many things go by it
+        self.known_as: List[str] = []                # what each of ``tables`` goes by
+        self.single_names: set = set()               # names written with no qualifier
+        self.star_relations: set = set()             # x of every x.*
+        self.every_column_everywhere = False
+        # ORDER BY items that are a name of the result, not of a row: see
+        # ``_names_of_the_result``.
+        self.result_names: set = set()
+        # (where it stands, its key or position there, the constant, what is
+        # written in its place): see ``_written_as_it_is_read``.  Made after
+        # the walk, so that the tree can be had with and without them.
+        self.replacements: List[Tuple[Any, Any, Dict[str, Any], Dict[str, Any]]] = []
+
+    # -- relations ---------------------------------------------------------
+
+    def _stands_for_a_relation(self, name: str) -> str:
+        """Note that something of the query goes by *name*; returns the name
+        as DuckDB compares names."""
+        name = name_as_compared(name)
+        self.relations.add(name)
+        self.named[name] = self.named.get(name, 0) + 1
+        return name
+
+    def own_table(self, name: str, frame: Optional[_Frame]) -> Optional[int]:
+        """The table of *frame*'s own FROM that goes by *name*, when nothing
+        else in the query does and it is no CTE; its position in ``tables``.
+
+        ``q.x`` written in that SELECT is then the column ``x`` of that table
+        to DuckDB, which looks there first.  Where two things go by one name
+        (an alias used in a subquery and again in the query around it) the
+        nearer one hides the other only as long as it has the column, and
+        nothing is said here.
+        """
+        if frame is None or self.named.get(name) != 1:
+            return None
+        for position in frame.tables:
+            if self.known_as[position] == name and not self.is_cte[position]:
+                return position
+        return None
+
+    def relation(self, ref: Any, ctes: FrozenSet[str], frame: Optional[_Frame]) -> None:
+        if not isinstance(ref, dict) or "class" in ref:
+            raise EngineReadingError(
+                f"DuckDB reads a relation this module does not know; {_REFUSED}")
+        kind = ref.get("type")
+        if kind not in _ADMITTED_RELATIONS:
+            raise ValueError(
+                f"{str(kind or '?').upper()} is not permitted on the read path; "
+                f"only named tables may be queried")
+
+        if kind == "BASE_TABLE":
+            name = ref.get("table_name")
+            if not isinstance(name, str) or not name:
+                raise EngineReadingError(
+                    f"DuckDB reads a table without a name; {_REFUSED}")
+            if ref.get("catalog_name"):
+                raise ValueError(
+                    f"table '{name}' is not one this query was authorized to "
+                    f"read: a table is named by its SuperTable and its name")
+            schema = ref.get("schema_name") or ""
+            position = len(self.tables)
+            self.known_as.append(self._stands_for_a_relation(ref.get("alias") or name))
+            self.tables.append(ref)
+            self.is_cte.append(not schema and name_as_compared(name) in ctes)
+            # Columns renamed by position (FROM t AS x(a, b)) are the table's
+            # first columns, in the table's order.
+            self.all_columns.append(bool(ref.get("column_name_alias")))
+            if frame is not None:
+                frame.tables.append(position)
+            self.others(ref, ctes, frame, skip=("table_name", "schema_name", "alias"))
+            return
+
+        if kind == "JOIN":
+            before = len(self.tables)
+            self.relation(ref.get("left"), ctes, frame)
+            self.relation(ref.get("right"), ctes, frame)
+            if str(ref.get("ref_type") or "").upper() == "NATURAL":
+                # The columns it joins on are the ones both sides have.
+                for position in range(before, len(self.tables)):
+                    self.all_columns[position] = True
+            for column in ref.get("using_columns") or []:
+                if isinstance(column, str):
+                    self.names.add(name_as_compared(column))
+            self.others(ref, ctes, frame, skip=("left", "right", "using_columns"))
+            return
+
+        if kind == "TABLE_FUNCTION":
+            call = ref.get("function")
+            name = call.get("function_name") if isinstance(call, dict) else None
+            plain = (isinstance(call, dict) and call.get("class") == "FUNCTION"
+                     and isinstance(name, str)
+                     and not call.get("schema") and not call.get("catalog"))
+            if not plain or name_as_compared(name) not in _row_generators():
+                raise ValueError(
+                    "only named tables may be queried; table functions such as "
+                    f"{str(name or '?').lower()}() are not permitted on the read path")
+
+        # A subquery, VALUES, a row generator, or no FROM at all: what it
+        # holds is walked like everything else.
+        if isinstance(ref.get("alias"), str) and ref.get("alias"):
+            self._stands_for_a_relation(ref["alias"])
+        self.others(ref, ctes, frame, skip=())
+
+    # -- queries -----------------------------------------------------------
+
+    def _names_of_the_result(self, node: Dict[str, Any]) -> None:
+        """Mark the ORDER BY items of *node* that name a column of its result.
+
+        ``SELECT SUM(val) AS t FROM t ORDER BY t`` orders by the sum: a bare
+        name in ORDER BY is the result's column of that name before it is
+        anything else, and the ORDER BY of a UNION has nothing but the
+        result's columns to name.  Such a name is no reading of the table
+        ``t`` as a whole row (see ``single_names``).
+        """
+        if node.get("type") == "SELECT_NODE":
+            given = {name_as_compared(str(item.get("alias")))
+                     for item in (node.get("select_list") or [])
+                     if isinstance(item, dict) and item.get("alias")}
+        else:
+            given = None                      # every bare name is the result's
+        for modifier in node.get("modifiers") or []:
+            if not isinstance(modifier, dict):
+                continue
+            for order in modifier.get("orders") or []:
+                item = order.get("expression") if isinstance(order, dict) else None
+                if not isinstance(item, dict):
+                    continue
+                if item.get("class") == "STAR":
+                    # ORDER BY ALL: by the columns of the result, whatever
+                    # they are.  (ORDER BY COLUMNS('a|b') names the table's.)
+                    if not any(item.get(part) for part in (
+                            "relation_name", "expr", "exclude_list",
+                            "replace_list", "rename_list")):
+                        self.result_names.add(id(item))
+                    continue
+                if item.get("class") != "COLUMN_REF":
+                    continue
+                parts = item.get("column_names") or []
+                if len(parts) == 1 and isinstance(parts[0], str) and (
+                        given is None or name_as_compared(parts[0]) in given):
+                    self.result_names.add(id(item))
+
+    def query(self, node: Dict[str, Any], ctes: FrozenSet[str]) -> None:
+        kind = node.get("type")
+        visible = set(ctes)
+        self._names_of_the_result(node)
+
+        if kind == "CTE_NODE":
+            # WITH name AS MATERIALIZED (query) child: the name is there for
+            # the child only.
+            name = node.get("ctename") or node.get("cte_name")
+            query, child = node.get("query"), node.get("child")
+            if not (isinstance(name, str) and name and isinstance(query, dict)
+                    and isinstance(child, dict)):
+                raise EngineReadingError(
+                    f"DuckDB reads a CTE this module does not know; {_REFUSED}")
+            self._stands_for_a_relation(name)
+            self.walk(query, frozenset(visible), None)
+            self.walk(child, frozenset(visible | {name_as_compared(name)}), None)
+            self.others(node, frozenset(visible), None,
+                        skip=("query", "child", "ctename", "cte_name", "type"))
+            return
+
+        # A CTE is there for the query its WITH belongs to, and in the
+        # definitions of that WITH for the ones after it.  It is there in its
+        # own definition only when that is a recursive one.  A name is left
+        # for DuckDB to resolve only where DuckDB finds a CTE under it, so
+        # where this differs from DuckDB it must name fewer: such a name is
+        # then taken for a table, and a table nobody planned refuses the read.
+        cte_map = node.get("cte_map")
+        entries = cte_map.get("map") if isinstance(cte_map, dict) else None
+        for entry in entries or []:
+            name = entry.get("key") if isinstance(entry, dict) else None
+            value = entry.get("value") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not name or not isinstance(value, dict):
+                raise EngineReadingError(
+                    f"DuckDB reads a CTE this module does not know; {_REFUSED}")
+            inner = value.get("query")
+            inner = inner.get("node") if isinstance(inner, dict) else None
+            within = set(visible)
+            if isinstance(inner, dict) and inner.get("type") == "RECURSIVE_CTE_NODE":
+                within.add(name_as_compared(name))
+            self.walk(value, frozenset(within), None)
+            visible.add(name_as_compared(name))
+            self._stands_for_a_relation(name)
+        if cte_map is not None and entries is None and cte_map not in ({}, []):
+            raise EngineReadingError(
+                f"DuckDB reads a WITH this module does not know; {_REFUSED}")
+        ctes = frozenset(visible)
+
+        if kind == "SELECT_NODE":
+            frame = _Frame()
+            source = node.get("from_table")
+            if source is not None:
+                self.relation(source, ctes, frame)
+            self.others(node, ctes, frame, skip=("cte_map", "from_table", "type"))
+            if frame.every_column:
+                for position in frame.tables:
+                    self.all_columns[position] = True
+            return
+
+        # A set operation or a recursive CTE: each side is a query of its own.
+        self.others(node, ctes, None, skip=("cte_map", "type"))
+
+    # -- everything else ---------------------------------------------------
+
+    def others(self, node: Dict[str, Any], ctes: FrozenSet[str],
+               frame: Optional[_Frame], skip: Tuple[str, ...]) -> None:
+        for key, value in node.items():
+            if key in skip or key == "query_location":
+                continue
+            replaced = self.walk(value, ctes, frame)
+            if replaced is not None:
+                self.replacements.append((node, key, value, replaced))
+
+    def walk(self, node: Any, ctes: FrozenSet[str],
+             frame: Optional[_Frame]) -> Optional[Dict[str, Any]]:
+        """Walk *node*.  Returns what is to be written in its place, if
+        anything; nothing is replaced here."""
+        if isinstance(node, list):
+            for position, item in enumerate(node):
+                replaced = self.walk(item, ctes, frame)
+                if replaced is not None:
+                    self.replacements.append((node, position, item, replaced))
+            return None
+        if not isinstance(node, dict):
+            return None
+
+        kind = node.get("type")
+        expression = node.get("class")
+        if expression is None:
+            # ``type`` is a name for a node and a dictionary for a value.
+            if not isinstance(kind, str):
+                self.others(node, ctes, frame, skip=())
+                return None
+            if kind in _QUERY_NODES:
+                self.query(node, ctes)
+                return None
+            if kind in _RELATIONS:
+                # A relation where none is expected: one that is read without
+                # having been looked at.
+                raise EngineReadingError(
+                    f"DuckDB reads a relation where this module expects "
+                    f"none; {_REFUSED}")
+            self.others(node, ctes, frame, skip=())
+            return None
+
+        name = node.get("function_name")
+        if isinstance(name, str) and name:
+            # Folded as far as Python folds: more names are one than to
+            # DuckDB, so a name is refused here wherever DuckDB would find
+            # the refused function under it, and in a few places more.
+            _refuse_function(name.casefold())
+
+        if expression == "COLUMN_REF":
+            parts = [name_as_compared(p) for p in (node.get("column_names") or [])
+                     if isinstance(p, str)]
+            if id(node) in self.result_names:
+                # ORDER BY total, where the SELECT list gives a ``total``:
+                # the result's column, whatever the tables have.  No name of
+                # a column of theirs, and no reading of a table as a row.
+                pass
+            elif parts:
+                self.columns.append((parts, frame))
+                if len(parts) == 1:
+                    self.single_names.add(parts[0])
+        elif expression == "STAR":
+            relation = node.get("relation_name")
+            if id(node) in self.result_names:
+                pass                                  # ORDER BY ALL
+            elif isinstance(relation, str) and relation:
+                # x.* : a table of the query, or a column that is a struct.
+                self.star_relations.add(name_as_compared(relation))
+                self.names.add(name_as_compared(relation))
+            elif frame is not None:
+                frame.every_column = True
+            else:
+                self.every_column_everywhere = True
+        elif expression == "POSITIONAL_REFERENCE":
+            # #1 is the first column of what the FROM gives.
+            if frame is not None:
+                frame.every_column = True
+            else:
+                self.every_column_everywhere = True
+        elif expression == "CONSTANT":
+            return _written_as_it_is_read(node)
+        elif expression not in _KNOWN_EXPRESSIONS:
+            self.every_column_everywhere = True
+
+        self.others(node, ctes, frame, skip=())
+        return None
+
+
+def _refuse_function(name: str) -> None:
+    """The read gate's own test of a function, by the name DuckDB reads."""
+    _gate_refuses_function(name)
+
+
+def _row_generators() -> FrozenSet[str]:
+    """The table functions the read gate admits: they make rows of the values
+    they are handed and open nothing."""
+    return _LATERAL_ROW_GENERATORS
+
+
+# ---------------------------------------------------------------------------
+# A row bound
+# ---------------------------------------------------------------------------
+
+def _bound_rows(node: Dict[str, Any], row_cap: int) -> None:
+    """Hold the statement to *row_cap* rows: its LIMIT is set to the cap when
+    it has none or a larger one, and left alone when it asks for fewer.
+
+    The bound is put into DuckDB's reading, where the statement keeps what it
+    meant: until 3.5.9 it was put into SQLGlot's writing of the query, and the
+    whole query was rewritten for it.
+    """
+    modifiers = node.get("modifiers")
+    if modifiers is None:
+        modifiers = node["modifiers"] = []
+    if not isinstance(modifiers, list):
+        raise EngineReadingError(
+            f"DuckDB reads a row bound this module does not know; {_REFUSED}")
+    limits = [m for m in modifiers
+              if isinstance(m, dict) and str(m.get("type") or "").startswith("LIMIT")]
+    wanted = _pattern("limit")
+    wanted["limit"]["value"]["value"] = int(row_cap)
+    if int(row_cap) >= 2 ** 31:
+        wanted["limit"]["value"]["type"] = {"id": "BIGINT"}
+    if not limits:
+        modifiers.append(wanted)
+        return
+    if len(limits) > 1 or limits[0].get("type") != "LIMIT_MODIFIER":
+        raise ValueError(
+            "this query's row bound is not a plain number of rows (LIMIT n), "
+            f"so it cannot be held to {int(row_cap)} rows; write its LIMIT "
+            f"as a number")
+    limit = limits[0].get("limit")
+    if limit is None:
+        limits[0]["limit"] = wanted["limit"]          # OFFSET alone
+        return
+    held = limit.get("value") if isinstance(limit, dict) else None
+    value = held.get("value") if isinstance(held, dict) else None
+    if (not isinstance(limit, dict) or limit.get("class") != "CONSTANT"
+            or isinstance(value, bool)):
+        raise ValueError(
+            "this query's row bound is not a plain number of rows (LIMIT n), "
+            f"so it cannot be held to {int(row_cap)} rows; write its LIMIT "
+            f"as a number")
+    if held.get("is_null", False):
+        limits[0]["limit"] = wanted["limit"]          # LIMIT NULL: no bound
+        return
+    if not isinstance(value, int):
+        raise ValueError(
+            "this query's row bound is not a plain number of rows (LIMIT n), "
+            f"so it cannot be held to {int(row_cap)} rows; write its LIMIT "
+            f"as a number")
+    if value > int(row_cap):
+        limits[0]["limit"] = wanted["limit"]
+
+
+# ---------------------------------------------------------------------------
+# The reading
+# ---------------------------------------------------------------------------
+
+def engine_reading(sql: str, row_cap: Optional[int] = None) -> EngineReading:
+    """DuckDB's reading of *sql*, judged, and written back with a placeholder
+    for each table (see the module text).
+
+    *row_cap* holds the statement to that many rows (``_bound_rows``).
+
+    Raises ``ValueError`` for a statement the read path does not admit, and
+    ``EngineReadingError`` (a ``ValueError``) when DuckDB cannot read the
+    text, or cannot write its reading back as the same statement.
+    """
+    if not isinstance(sql, str) or not sql.strip():
+        raise EngineReadingError("there is no query to read")
+    cap = None if row_cap is None else int(row_cap)
+    if len(sql) > _REMEMBERED_CHARS:
+        return _read.__wrapped__(sql, cap)
+    return _read(sql, cap)
+
+
+@functools.lru_cache(maxsize=512)
+def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
+    try:
+        answered = _ask(_READ, sql)
+    except Exception as e:
+        raise EngineReadingError(
+            f"DuckDB could not be asked how it reads the query "
+            f"({type(e).__name__}); {_REFUSED}") from None
+    statement = _statement_of(answered[0], "this query")
+    node = statement.get("node")
+    if not isinstance(node, dict) or node.get("type") not in _QUERY_NODES:
+        raise ValueError("only SELECT queries are permitted on the read path")
+
+    # Taken before anything is replaced in the tree: these are compared with
+    # DuckDB's reading of conditions as they are written.
+    conditions: set = set()
+    _conditions_of(node, conditions)
+
+    walk = _Walk()
+    walk.query(node, frozenset())
+
+    for position, table in enumerate(walk.tables):
+        alias_or_name = name_as_compared(table.get("alias") or table.get("table_name") or "")
+        # x.* names it, or it is read as a whole row (SELECT t FROM t: DuckDB
+        # looks for a column of that name first, and then for the table).
+        if alias_or_name in walk.star_relations or alias_or_name in walk.single_names:
+            walk.all_columns[position] = True
+    if walk.every_column_everywhere:
+        walk.all_columns = [True] * len(walk.tables)
+
+    if row_cap is not None:
+        _bound_rows(node, row_cap)
+
+    # Which table a name could be a column of.  ``o.id`` asks ``id`` of what
+    # the query knows as ``o``, and of nothing else.  A name written alone
+    # could be any table's, and so could every part of ``a.b`` where ``a``
+    # stands for no relation of the query: a field of a struct, or a table
+    # the query does not have.
+    #
+    # What a name is written after (``o``) could itself be a column, a
+    # struct, of a table DuckDB looks in before it comes to what the query
+    # calls ``o``: it is carried for every table.  Not where ``o`` is a
+    # table of the very SELECT the name is written in and nothing else is
+    # called so: DuckDB looks in that table first, and the column is asked
+    # of that table by name (``EngineTable.asks``).  Most names of most
+    # queries are of that kind, and a view that is not asked for them is
+    # the same view for every query that reads the same columns.
+    anywhere = set(walk.names)
+    asked_of: Dict[str, set] = {}
+    asks: List[set] = [set() for _ in walk.tables]
+    for parts, frame in walk.columns:
+        if len(parts) > 1 and parts[0] in walk.relations:
+            asked_of.setdefault(parts[0], set()).add(parts[1])
+            own = walk.own_table(parts[0], frame)
+            if own is None:
+                anywhere.add(parts[0])
+            else:
+                asks[own].add(parts[1])
+        else:
+            anywhere.update(parts)
+
+    # The view stands where the table stood, under the name the query knows
+    # the table by.  Tables the query writes alike are one table to every
+    # reader of it, and get one placeholder.
+    tables: List[EngineTable] = []
+    placeholders: Dict[Tuple[str, str, str], str] = {}
+    for position, table in enumerate(walk.tables):
+        schema = table.get("schema_name") or ""
+        name = table["table_name"]
+        alias = table.get("alias") or ""
+        placeholder = ""
+        if not walk.is_cte[position]:
+            placeholder = placeholders.setdefault(
+                (schema, name, alias or name), f"__st_{_NONCE}_{len(placeholders)}__")
+        tables.append(EngineTable(
+            schema=schema, name=name, alias=alias,
+            is_cte=walk.is_cte[position],
+            all_columns=walk.all_columns[position],
+            placeholder=placeholder,
+            asks=frozenset(asks[position]),
+        ))
+        if walk.is_cte[position]:
+            continue
+        table["table_name"] = placeholder
+        table["schema_name"] = ""
+        if not alias:
+            table["alias"] = name
+    expected = {placeholder: sum(1 for t in tables if t.placeholder == placeholder)
+                for placeholder in placeholders.values()}
+
+    # The query with its tables replaced, and nothing else changed: what any
+    # writing of it has to be read back as.
+    as_it_is = _without_locations(statement)
+
+    # DuckDB's own writing, of the tree with the constants and the names that
+    # make DuckDB read it back as it is (see the module text).
+    for container, key, _constant, replacement in walk.replacements:
+        container[key] = replacement
+    try:
+        template = _written_by_duckdb(statement, expected)
+    except EngineReadingError as unfaithful:
+        template = _written_by_sqlglot(sql, placeholders, as_it_is, expected, row_cap)
+        if template is None:
+            raise unfaithful
+
+    return EngineReading(
+        template=template,
+        tables=tuple(tables),
+        names=frozenset(anywhere),
+        names_of=tuple(sorted((known, frozenset(names)) for known, names in asked_of.items())),
+        conditions=frozenset(conditions),
+    )
+
+
+def _placed(written: str, expected: Dict[str, int]) -> bool:
+    """Whether each placeholder stands in *written* once for every table it
+    stands for."""
+    return all(written.count(placeholder) == count
+               for placeholder, count in expected.items())
+
+
+def _written_by_duckdb(statement: Dict[str, Any], expected: Dict[str, int]) -> str:
+    """DuckDB's writing of *statement*, if DuckDB reads it back as that."""
+    wanted = _without_locations(statement)
+    try:
+        written, read_back = _ask(
+            _WRITE, json.dumps({"error": False, "statements": [statement]}))
+    except Exception as e:
+        raise EngineReadingError(
+            f"DuckDB could not write its reading of the query back "
+            f"({type(e).__name__}: {str(e).splitlines()[0][:160]}); {_REFUSED}") from None
+    if not isinstance(written, str) or not written.strip():
+        raise EngineReadingError(
+            f"DuckDB wrote nothing for its reading of the query; {_REFUSED}")
+    again = _without_locations(_statement_of(read_back, "its own writing of the query"))
+    difference = _first_difference(_values_as_they_are(wanted), _values_as_they_are(again))
+    if difference:
+        raise EngineReadingError(
+            "DuckDB does not read its own writing of this query as the query "
+            f"(they differ at {difference}); {_REFUSED}")
+    if not _placed(written, expected):
+        raise EngineReadingError(
+            f"a table of the query could not be placed in DuckDB's "
+            f"writing of it; {_REFUSED}")
+    return written
+
+
+def _written_by_sqlglot(
+        sql: str,
+        placeholders: Dict[Tuple[str, str, str], str],
+        as_it_is: Dict[str, Any],
+        expected: Dict[str, int],
+        row_cap: Optional[int],
+) -> Optional[str]:
+    """SQLGlot's writing of *sql* with the placeholders for its tables, if
+    DuckDB reads it as *as_it_is*: the query's own tree, tables replaced.
+
+    The second way to the same end, for a query DuckDB does not read back
+    from its own writing.  What SQLGlot's writing changes of a query is why
+    DuckDB is not sent it unseen; here it is sent only when DuckDB has read
+    it as the query, node for node.  ``None`` when it has not.
+    """
+    try:
+        import sqlglot
+
+        from supertable.engine.engine_common import write_query_for_transpiling
+        from supertable.utils.sql_compat import table_reading_keys, written_table
+
+        names: Dict[str, str] = {}
+        for table, key in table_reading_keys(sqlglot.parse_one(sql, read="duckdb")):
+            if key is None:
+                continue
+            schema, name, alias = written_table(table)
+            placeholder = placeholders.get((schema, name, alias or name))
+            if placeholder is None or names.setdefault(key, placeholder) != placeholder:
+                return None
+        written = write_query_for_transpiling(sql, names, row_cap=row_cap)
+        again = _without_locations(_statement_of(
+            _ask(_READ, written)[0], "SQLGlot's writing of the query"))
+    except Exception:
+        return None
+    if _first_difference(_values_as_they_are(as_it_is), _values_as_they_are(again)) \
+            or not _placed(written, expected):
+        return None
+    return written

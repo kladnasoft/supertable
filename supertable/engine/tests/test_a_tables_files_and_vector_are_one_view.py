@@ -614,7 +614,14 @@ def test_a_vector_to_be_read_from_a_store_keeps_the_reflection_first(lake, monke
                      vector=lake.parts, cache_key="k")
     views = _views(con)
     assert len(views) == 2
-    reflection_view = next(name for name in views if re.fullmatch(r"st_[0-9a-f]{16}", name))
+    # The reflection's view is this query's own and is named for it.  It went
+    # by the reflection's bare hashed name, which this matched; a second read
+    # of the same table, version and columns has that name too, and on one
+    # database it replaced this view with one of its own files
+    # (tests/characterization/
+    # test_two_tables_of_one_query_never_share_a_view_end_to_end.py).
+    reflection_view = next(
+        name for name in views if re.fullmatch(r"st_[0-9a-f]{16}_[0-9a-f]{8}", name))
     assert order == [("reflection", reflection_view, None),
                      ("tombstone", reflection_view, ec.dv_table_name("k"))]
     assert [row["id"] for row in _rows(handle)] == [1, 3, 4, 5, 6, 9, 10]
