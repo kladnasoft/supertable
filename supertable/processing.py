@@ -3119,12 +3119,20 @@ def _untyped_keys_typed(
       such a column that it holds whole numbers and nothing more (the unit
       is a note of the writer's beside the schema), every read of the table
       shows those numbers, and the scan matches them: so 5 matches a
-      duration of 5 of its unit, and 5 ms does not match 5,000 us.
+      duration of 5 of its unit, and 5 ms does not match 5,000 us;
+    * two DECIMALs of one scale and two precisions (``Decimal(10, 2)`` in a
+      file, ``Decimal(38, 2)`` in the incoming rows) are compared in the
+      wider precision, which holds every value of either exactly.  The join
+      refused them as two types: every upsert, delete and ``newer_than``
+      write whose key was written with another precision than the table's
+      files hold failed, whether or not a key matched, while a read compares
+      the same values as equal.
 
     A timestamp with a zone beside one without, or beside a date, is left to
     the join's refusal: which instant a time without a zone is depends on the
-    zone it is read in.  Whole numbers of different widths and signs, and
-    fractions of two widths, the join compares itself, exactly.
+    zone it is read in.  So are two DECIMALs of two scales.  Whole numbers of
+    different widths and signs, and fractions of two widths, the join
+    compares itself, exactly.
     """
     to_left: Dict[str, Any] = {}
     to_right: Dict[str, Any] = {}
@@ -3171,6 +3179,17 @@ def _untyped_keys_typed(
                 to_left[column] = col.to_physical()
             if isinstance(b, polars.Duration) and (isinstance(a, polars.Duration) or a.is_integer()):
                 to_right[column] = col.to_physical()
+        elif (isinstance(a, polars.Decimal) and isinstance(b, polars.Decimal)
+              and int(a.scale or 0) == int(b.scale or 0)):
+            # One scale, two precisions: both in the wider one, which holds
+            # every value of either (a precision not given is the widest).
+            wider = polars.Decimal(
+                max(int(a.precision or _DECIMAL_DIGITS), int(b.precision or _DECIMAL_DIGITS)),
+                int(a.scale or 0))
+            if a != wider:
+                to_left[column] = col.cast(wider)
+            if b != wider:
+                to_right[column] = col.cast(wider)
     if keep_left:
         left = left.filter(polars.all_horizontal(keep_left))
     if keep_right:
