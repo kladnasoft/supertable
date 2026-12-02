@@ -75,6 +75,24 @@ WHAT POLARS WOULD CHANGE
     the engine (a BIGNUM reaches Arrow as opaque bytes, and came back as
     them): REFUSED, for a frame and for a stream alike.
 
+INSIDE A LIST, A STRUCT, A MAP
+    What is refused of a column's own values is refused of the values inside
+    it: the elements of a LIST or an ARRAY, the fields of a STRUCT, the keys
+    and values of a MAP, the members of a UNION, to any depth.  It used to be
+    asked of the top of a column only, and ``[TIME '24:00:00']`` came back as
+    ``[NULL]``, ``[340282366920938463463374607431768211455::UHUGEINT]`` as
+    ``[-1]``, a HUGEINT of 39 digits in a list rounded by the frame's own
+    conversion to Python, and a BIGNUM in a struct as bytes.  A stream is
+    held to the same for the numbers and the BIGNUM; the time of day it
+    hands on as Arrow has it, as it does at the top of a column.
+
+    What lies under a parent that is NULL is not a value of the result and
+    is not asked.  Which of the numbers inside a column are UHUGEINT is told
+    by whoever ran the query, laid out as the column's type is
+    (``unsigned_inside``); where that does not lie as Arrow's type does,
+    every number below is taken for one, so a negative one is refused rather
+    than returned on a guess.
+
 A TYPE FOR A WHOLE COLUMN
     ``materialize`` holds the whole result before it makes a frame, and
     settles each column's type on all of its values: Int64 where every
@@ -94,7 +112,7 @@ from typing import List, Optional
 import pyarrow as pa
 
 from supertable.config.defaults import logger
-from supertable.utils.arrow_maps import _maps_as_lists
+from supertable.utils.arrow_maps import _list_of, _maps_as_lists
 
 
 #: What an INTERVAL of days and time is returned as.
@@ -124,34 +142,143 @@ class WholeNumberTooWide(ValueError):
 _UNITS_A_DAY = {"s": 86_400, "ms": 86_400_000, "us": 86_400_000_000, "ns": 86_400_000_000_000}
 
 
+def _kinds_inside(kind: pa.DataType) -> tuple:
+    """The types one level down in *kind*: what a list is of, the fields of
+    a struct, the key and the value of a map, the members of a union.
+    Nothing for a type that holds no other."""
+    if not kind.num_fields:
+        # Nearly every column of nearly every result: one question, no more.
+        return ()
+    if pa.types.is_map(kind):
+        return (kind.key_type, kind.item_type)
+    if _list_of(kind) is not None:
+        return (kind.value_type,)
+    if pa.types.is_struct(kind) or pa.types.is_union(kind):
+        return tuple(kind.field(at).type for at in range(kind.num_fields))
+    return ()
+
+
+def _arrays_inside(array) -> tuple:
+    """The arrays one level down in *array*, one for each of
+    ``_kinds_inside`` and in that order.  What lies under a parent that is
+    NULL is left out: it is no value of the result, and the engine is free
+    to leave anything there."""
+    kind = array.type
+    if not kind.num_fields:
+        return ()
+    if pa.types.is_map(kind):
+        # A map is laid out as a list of key/value structs, and is read as
+        # one (nothing is copied): Arrow flattens a list, and has no way to
+        # flatten a map.
+        entries = array.cast(pa.list_(pa.struct([
+            pa.field("key", kind.key_type, nullable=False),
+            pa.field("value", kind.item_type),
+        ]))).flatten()
+        return tuple(entries.flatten())
+    if _list_of(kind) is not None:
+        return (array.flatten(),)
+    if pa.types.is_struct(kind):
+        return tuple(array.flatten())
+    if pa.types.is_union(kind):
+        return tuple(array.field(at) for at in range(kind.num_fields))
+    return ()
+
+
+def _found_inside(kind: pa.DataType, asked):
+    """What *asked* says of the first type inside *kind* (at any depth, not
+    *kind* itself) it says anything of; ``None`` when it says nothing of
+    any."""
+    for below in _kinds_inside(kind):
+        found = asked(below) or _found_inside(below, asked)
+        if found:
+            return found
+    return None
+
+
+def _leaves(array, unsigned=None):
+    """Yield ``(leaf, is_unsigned)`` for every array at the bottom of
+    *array*: itself, when it holds no other.
+
+    *unsigned* says which of them DuckDB typed UHUGEINT, laid out as the
+    type is: ``True`` for such a leaf, a tuple of as many of these as the
+    type has inside it, ``None`` for none.  Where it does not lie as Arrow's
+    type does, which leaf is the unsigned one is not known, and every leaf
+    below is taken for one.
+    """
+    inside = _arrays_inside(array)
+    if not inside:
+        yield array, unsigned is not None
+        return
+    if unsigned is None:
+        below = (None,) * len(inside)
+    elif isinstance(unsigned, tuple) and len(unsigned) == len(inside):
+        below = unsigned
+    else:
+        below = (True,) * len(inside)
+    for one, mark in zip(inside, below):
+        yield from _leaves(one, mark)
+
+
+def _chunks(column) -> list:
+    return column.chunks if isinstance(column, pa.ChunkedArray) else [column]
+
+
+def _no_form_outside(kind: pa.DataType):
+    """The engine's name for *kind* when it is a type that has no form
+    outside the engine, ``None`` for every other type."""
+    if getattr(kind, "extension_name", None) == "arrow.opaque":
+        return getattr(kind, "type_name", None) or "a type of the engine's own"
+    return None
+
+
 def refuse_types_no_result_holds(schema) -> None:
     """Raise ``ValueError`` for a result with a column of a type that has no
-    form outside the engine: DuckDB hands such a value (a BIGNUM) to Arrow
-    as opaque bytes, and the bytes were what was returned."""
+    form outside the engine, or with such a type inside a column: DuckDB
+    hands such a value (a BIGNUM) to Arrow as opaque bytes, and the bytes
+    were what was returned."""
     for field in schema or ():
-        if getattr(field.type, "extension_name", None) == "arrow.opaque":
-            what = getattr(field.type, "type_name", None) or "a type of the engine's own"
+        kind = field.type
+        what = _no_form_outside(kind)
+        if what:
             raise ValueError(
                 f"column '{field.name}' of the result is of a type that has no form outside the "
                 f"engine ({what}); write CAST(... AS VARCHAR) for its text"
+            )
+        what = kind.num_fields and _found_inside(kind, _no_form_outside)
+        if what:
+            raise ValueError(
+                f"column '{field.name}' of the result holds values of a type that has no form "
+                f"outside the engine ({what}); write CAST(... AS VARCHAR) for their text"
             )
 
 
 def _refuse_a_time_past_the_day(table: pa.Table) -> None:
     """Raise ``ValueError`` for a time of day of 24:00:00, which DuckDB has
-    and a frame has not: polars read it as NULL."""
+    and a frame has not: polars read it as NULL.  Asked of a column of
+    times and of the times inside a column."""
     import pyarrow.compute as pc
 
-    for position, field in enumerate(table.schema):
-        if not pa.types.is_time(field.type) or table.num_rows == 0:
-            continue
-        counted = pa.int64() if pa.types.is_time64(field.type) else pa.int32()
-        latest = pc.max(table.column(position).cast(counted)).as_py()
-        if latest is not None and latest >= _UNITS_A_DAY.get(field.type.unit, latest + 1):
+    if table.num_rows == 0:
+        return
+
+    def refuse(times, name: str) -> None:
+        counted = pa.int64() if pa.types.is_time64(times.type) else pa.int32()
+        latest = pc.max(times.cast(counted)).as_py()
+        if latest is not None and latest >= _UNITS_A_DAY.get(times.type.unit, latest + 1):
             raise ValueError(
-                f"column '{field.name}' of the result holds the time of day 24:00:00, which a "
+                f"column '{name}' of the result holds the time of day 24:00:00, which a "
                 f"result cannot hold; write CAST(... AS VARCHAR) for its text"
             )
+
+    for position, field in enumerate(table.schema):
+        kind = field.type
+        if pa.types.is_time(kind):
+            refuse(table.column(position), field.name)
+        elif kind.num_fields and _found_inside(kind, pa.types.is_time):
+            for chunk in _chunks(table.column(position)):
+                for leaf, _unsigned in _leaves(chunk):
+                    if pa.types.is_time(leaf.type) and len(leaf):
+                        refuse(leaf, field.name)
 
 
 def _is_interval(kind: pa.DataType) -> bool:
@@ -215,6 +342,50 @@ def refuse_more_digits_than_held(column, name: str = "") -> None:
         # ``copy_abs`` and the comparison are exact; ``abs`` would round.
         if end is not None and end.copy_abs() >= limit:
             raise _too_wide(name)
+
+
+def _is_what_a_hugeint_is_handed_as(kind: pa.DataType) -> bool:
+    """Whether *kind* is what DuckDB hands Arrow for a HUGEINT and a
+    UHUGEINT: the one type of a result that can hold more than it says."""
+    return pa.types.is_decimal(kind) and kind.precision == 38 and kind.scale == 0
+
+
+def columns_with_whole_numbers_inside(schema) -> tuple:
+    """The positions of the columns of *schema* that hold, inside a list, a
+    struct, a map or a union, what a HUGEINT is handed to Arrow as."""
+    return tuple(position for position, kind in enumerate(schema.types if schema is not None else ())
+                 if kind.num_fields and _found_inside(kind, _is_what_a_hugeint_is_handed_as))
+
+
+def refuse_wide_numbers_inside(data, unsigned_inside=(), positions=None) -> None:
+    """Raise ``WholeNumberTooWide`` for a whole number of more than 38
+    digits inside a column of *data* (a table or a record batch, as the
+    engine gave it): an element of a list, a field of a struct, a key or a
+    value of a map, a member of a union, at any depth.
+
+    *unsigned_inside*: ``(position, marks)`` for each column that holds a
+    UHUGEINT inside it, the marks as ``_leaves`` reads them.  *positions*:
+    the columns to ask, for a caller that has them from the schema already
+    (``columns_with_whole_numbers_inside``).
+    """
+    if data.num_rows == 0:
+        return
+    if positions is None:
+        positions = columns_with_whole_numbers_inside(data.schema)
+    if not positions:
+        return
+    marks = dict(unsigned_inside or ())
+    names = data.schema.names
+    for position in positions:
+        if not 0 <= position < data.num_columns:
+            continue
+        for chunk in _chunks(data.column(position)):
+            for leaf, unsigned in _leaves(chunk, marks.get(position)):
+                if not _is_what_a_hugeint_is_handed_as(leaf.type):
+                    continue
+                if unsigned:
+                    refuse_unsigned_past_the_sign(leaf, names[position])
+                refuse_more_digits_than_held(leaf, names[position])
 
 
 def _interval_chunk_as_duration(chunk, name: str):
@@ -427,7 +598,7 @@ def deduplicate_column_names(table: pa.Table) -> pa.Table:
 
 
 def batches_to_polars(batches: List[pa.RecordBatch],
-                      schema: Optional[pa.Schema] = None, unsigned=()):
+                      schema: Optional[pa.Schema] = None, unsigned=(), unsigned_inside=()):
     """Assemble streamed batches into one polars frame.
 
     An empty result still needs its columns, which is why the schema is passed
@@ -435,7 +606,8 @@ def batches_to_polars(batches: List[pa.RecordBatch],
     the right shape, not a shapeless one.
 
     *unsigned*: the positions of the columns DuckDB typed UHUGEINT (see
-    ``normalize_arrow_types``).
+    ``normalize_arrow_types``).  *unsigned_inside*: the columns that hold a
+    UHUGEINT inside them, and where (see ``refuse_wide_numbers_inside``).
     """
     import polars as pl
 
@@ -444,8 +616,11 @@ def batches_to_polars(batches: List[pa.RecordBatch],
             return pl.DataFrame()
         return _as_frame(deduplicate_column_names(
             normalize_arrow_types(schema.empty_table(), for_pandas=False)))
-    table = normalize_arrow_types(pa.Table.from_batches(batches, schema=schema),
-                                  for_pandas=False, unsigned=unsigned)
+    table = pa.Table.from_batches(batches, schema=schema)
+    # The numbers inside a column, before anything is made of the table:
+    # ``normalize_arrow_types`` asks about the columns that are numbers.
+    refuse_wide_numbers_inside(table, unsigned_inside)
+    table = normalize_arrow_types(table, for_pandas=False, unsigned=unsigned)
     return _as_frame(deduplicate_column_names(table))
 
 
@@ -495,11 +670,14 @@ def materialize(handle):
         as_read = getattr(handle, "batches_as_read", None)
         unsigned = getattr(handle, "unsigned", None)
         unsigned = tuple(unsigned) if isinstance(unsigned, (tuple, list, set, frozenset)) else ()
+        inside = getattr(handle, "unsigned_inside", None)
+        inside = tuple(inside) if isinstance(inside, (tuple, list)) else ()
         schema = getattr(handle, "schema_as_read", None)
         if callable(as_read) and isinstance(schema, pa.Schema):
             batches = list(as_read())
-            return batches_to_polars(batches, schema, unsigned=unsigned)
+            return batches_to_polars(batches, schema, unsigned=unsigned, unsigned_inside=inside)
         batches = list(handle.batches())
-        return batches_to_polars(batches, getattr(handle, "schema", None), unsigned=unsigned)
+        return batches_to_polars(batches, getattr(handle, "schema", None), unsigned=unsigned,
+                                 unsigned_inside=inside)
     finally:
         handle.close()

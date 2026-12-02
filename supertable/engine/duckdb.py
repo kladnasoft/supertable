@@ -1408,6 +1408,7 @@ class DuckDBEngine:
             logger.debug(f"{log_prefix}[duckdb.stream] {executing_query}")
             result = cursor.execute(executing_query)
             unsigned = _columns_typed_uhugeint(result)
+            unsigned_inside = _columns_with_uhugeint_inside(result)
             reader = (result.to_arrow_reader(rows)
                       if hasattr(result, "to_arrow_reader")
                       else result.fetch_record_batch(rows))
@@ -1417,6 +1418,7 @@ class DuckDBEngine:
                 cache=tombstones, tables=created_tables,
                 kept_views=kept_views, keeper=keeper,
                 lease=lease, unsigned=unsigned,
+                unsigned_inside=unsigned_inside,
             )
         except Exception as e:
             if (type(e).__name__ == "PermissionException"
@@ -1715,6 +1717,50 @@ def _columns_typed_uhugeint(result) -> tuple:
         return ()
 
 
+#: DuckDB's types that hold other types, by the ``id`` it gives them.
+_TYPES_THAT_HOLD_OTHERS = frozenset({"list", "array", "struct", "map", "union"})
+
+
+def _marks_of_uhugeint(kind):
+    """Where in *kind*, DuckDB's type of a column, a UHUGEINT lies: ``True``
+    for the type itself, a tuple of the same for the types inside a LIST, an
+    ARRAY, a STRUCT, a MAP or a UNION, ``None`` where there is none.
+
+    The types inside are in the order Arrow has them: what a list is of, the
+    fields of a struct, the key and the value of a map, the members of a
+    union.  DuckDB lists more than those for two of them: the length of an
+    ARRAY, which is no type, and the tag of a UNION, which has no name and
+    is no member of Arrow's union.
+    """
+    name = str(getattr(kind, "id", "") or "").lower()
+    if name == "uhugeint":
+        return True
+    if name not in _TYPES_THAT_HOLD_OTHERS:
+        return None
+    marks = tuple(
+        _marks_of_uhugeint(below) for called, below in kind.children
+        if isinstance(below, type(kind)) and not (name == "union" and called == "")
+    )
+    return marks if any(mark is not None for mark in marks) else None
+
+
+def _columns_with_uhugeint_inside(result) -> tuple:
+    """``(position, marks)`` for each column of *result* (a cursor that ran
+    a query) that holds a UHUGEINT inside it: in a list, a struct, a map, a
+    union.  Arrow is handed every such number as ``decimal128(38, 0)``, as
+    it is a HUGEINT, so only DuckDB can say which is which
+    (``arrow_result.refuse_wide_numbers_inside`` reads the marks)."""
+    try:
+        found = []
+        for position, column in enumerate(result.description or ()):
+            marks = _marks_of_uhugeint(column[1])
+            if isinstance(marks, tuple):
+                found.append((position, marks))
+        return tuple(found)
+    except Exception:
+        return ()
+
+
 class StreamHandle:
     """An open Arrow stream plus everything that must outlive it.
 
@@ -1730,12 +1776,19 @@ class StreamHandle:
 
     def __init__(self, reader, cursor, connection, views, dv_keys, cache,
                  tables=None, kept_views=None, keeper=None, kept_broken=False,
-                 lease=None, unsigned=()):
+                 lease=None, unsigned=(), unsigned_inside=()):
         self.reader = reader
         #: The positions of the result's columns that DuckDB typed UHUGEINT.
         #: Arrow is handed them as signed decimals, and nothing in its schema
         #: says so (``arrow_result``: a value from 2**127 is refused).
         self.unsigned = tuple(unsigned or ())
+        #: The same for a UHUGEINT inside a column (in a list, a struct, a
+        #: map): ``(position, marks)``, see ``_columns_with_uhugeint_inside``.
+        self.unsigned_inside = tuple(unsigned_inside or ())
+        #: The columns that hold whole numbers of 38 digits inside them, of
+        #: which each batch is asked whether they fit; settled on the schema
+        #: by the first batch that asks.
+        self._whole_numbers_inside = None
         self._cursor = cursor
         self._con = connection
         self._views = views
@@ -1819,6 +1872,19 @@ class StreamHandle:
             if 0 <= position < batch.num_columns:
                 refuse(batch.column(position), batch.schema.names[position])
 
+    def _refuse_too_wide_inside(self, batch) -> None:
+        """Refuse *batch*, as the engine gave it, for a whole number of more
+        than 38 digits inside one of its columns
+        (``arrow_result.refuse_wide_numbers_inside``).  A result without a
+        list, a struct or a map of such numbers is asked nothing."""
+        from supertable.engine.arrow_result import (
+            columns_with_whole_numbers_inside, refuse_wide_numbers_inside)
+
+        if self._whole_numbers_inside is None:
+            self._whole_numbers_inside = columns_with_whole_numbers_inside(self.reader.schema)
+        if self._whole_numbers_inside:
+            refuse_wide_numbers_inside(batch, self.unsigned_inside, self._whole_numbers_inside)
+
     def _prepare(self):
         """Settle the declared schema, from the first batch. ``(schema, cast)``.
 
@@ -1860,6 +1926,7 @@ class StreamHandle:
         # Before anything is cast: 2**128 - 1 reaches here as -1, and that
         # fits every type.
         self._refuse_too_wide(self._pending, self.unsigned, refuse_unsigned_past_the_sign)
+        self._refuse_too_wide_inside(self._pending)
         conformed = self._conform(self._pending, normalized)
         if conformed is None:
             # A value outside int64. Advertise what DuckDB gave us and leave
@@ -1929,6 +1996,7 @@ class StreamHandle:
                     yield batch
                     continue
                 self._refuse_too_wide(batch, self.unsigned, refuse_unsigned_past_the_sign)
+                self._refuse_too_wide_inside(batch)
                 if not cast_needed:
                     self._refuse_too_wide(batch, self._decimals_as_read, refuse_more_digits_than_held)
                     yield batch
