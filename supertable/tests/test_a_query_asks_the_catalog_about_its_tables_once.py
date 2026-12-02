@@ -764,8 +764,28 @@ def _assert_targets_exist_as_it_was(self, physical_tables) -> None:
         if key in seen:
             continue
         seen.add(key)
+        # Changed once since this was copied: a name no key can be built from
+        # (``FROM T``) is the name of no lake and of no table.  The key's own
+        # ``ValueError`` used to come out of the check, and out of
+        # ``execute``, where every other unknown name is "not found"
+        # (test_a_frame_that_cannot_be_stored_as_given_is_refused.py's
+        # end-to-end twin reads such a name).
+        def named(*segments) -> bool:
+            try:
+                (RK.meta_leaf if len(segments) == 3 else RK.meta_root)(*segments)
+            except ValueError:
+                return False
+            return True
+
+        RK.meta_root(self.organization, "a")
+        if not named(self.organization, super_name):
+            raise SuperTableNotFoundError(self.organization, super_name)
         if not catalog.root_exists(self.organization, super_name):
             raise SuperTableNotFoundError(self.organization, super_name)
+        if not named(self.organization, super_name, simple_name):
+            raise TableNotFoundError(
+                self.organization, super_name, simple_name
+            )
         if not catalog.leaf_exists(self.organization, super_name, simple_name):
             raise TableNotFoundError(
                 self.organization, super_name, simple_name
@@ -820,7 +840,9 @@ def test_the_refusals_compared_are_of_every_kind(caplog):
     assert check("a replica given a table its source has not", "one table")[1] == "TableNotFoundError"
     assert check("a replica of another lake", "a table only the source has") == ("returned", None)
     assert check("a root", "a leaf of empty text") == ("returned", None), "a key that is there"
-    assert check("a root", "a name in capitals")[1] == "ValueError"
+    # A name no key is built from is no table's name: not found, where the
+    # key's own ValueError came out of the check (and of ``execute``) before.
+    assert check("a root", "a name in capitals")[1] == "TableNotFoundError"
     assert check("no root", "a name in capitals")[1] == "SuperTableNotFoundError", \
         "the lake is asked for before the name is looked at, as it was"
     assert check("a replica of a name no key is built from", "one table")[1] == "ValueError"
@@ -851,7 +873,7 @@ def test_tables_of_two_lakes_are_checked_in_the_order_they_are_named(caplog, cas
         "a table of the first is missing, after the second lake": ("raised", "TableNotFoundError"),
         "the first lake is not there, the second has a name no key is built from": (
             "raised", "SuperTableNotFoundError"),
-        "a name no key is built from, in the lake named second": ("raised", "ValueError"),
+        "a name no key is built from, in the lake named second": ("raised", "TableNotFoundError"),
         "blank names among them": ("returned",),
     }[case]
     assert ran.outcome[:len(expected)] == expected

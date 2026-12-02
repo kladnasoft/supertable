@@ -106,7 +106,11 @@ A timestamp without a zone is a Delta `timestamp_ntz`, a type a table may hold o
 
 ## 4. Parquet behavior
 
-The Parquet writer copies each current resource into `files/`, reusing an existing destination path when present. It lists the directory to identify files no longer referenced, and deletes obsolete files after copying current ones. Listing failures are ignored and deletion failures only produce warnings.
+The Parquet writer copies each current resource into `files/`, reusing an existing destination path when present. It lists the directory to identify files no longer referenced, and deletes obsolete files after copying current ones.
+
+A folder that cannot be listed is not written to: the last mirror stays as it is and the mirror step fails (the write itself stands). The failure used to be taken for an empty folder, and the new snapshot's files were copied in beside every file of the last one. An obsolete file that cannot be removed is the mirror step's failure as well, where it was a warning under a mirror reported as written; the next write removes it.
+
+Dropping a table (`SimpleTable.delete`) removes its mirrors of every format first (`MirrorFormats.remove_table`), enabled now or not; a mirror that cannot be removed fails the drop with the table still in place. The folder of a dropped table used to keep every row the table had.
 
 This is a directory of physical data files with no transaction log, and a reader of it is anything that lists the folder. A write that only adds files (an append to a table without a deletion vector) is safe for such a reader: each file appears whole or not at all, and every listing is the table as some write left it. A write that replaces files is not, and cannot be made so without a log: the new files and the old ones change places one file at a time, and no backend removes several files and adds several others in one step. Between the first copy and the last delete a listing shows rows twice (a compaction that merges three files into one: every row of them twice; a delete: the rows the file keeps twice and the deleted row still there), because the new files are copied in before the old ones are removed. Removing first would show rows missing instead, which is no better. A reader that needs the table as of one write reads the Delta or the Iceberg mirror, which name their files in a log. No historical snapshot index is maintained.
 

@@ -454,7 +454,9 @@ def test_text_beside_text_stored_as_categories_is_compared_as_text():
     (pl.Boolean, pl.Int64), (pl.Int8, pl.Boolean), (pl.Binary, pl.Utf8), (pl.Utf8, pl.Int64), (pl.Float64, pl.Utf8),
     (pl.Date, pl.Datetime("us", "UTC")), (pl.Datetime("us", "UTC"), pl.Datetime("us")),
     (pl.Datetime("ns"), pl.Datetime("ms", "Europe/Budapest")), (pl.Duration("us"), pl.Datetime("us")),
-    (pl.Enum(["a", "b"]), pl.Utf8), (pl.Enum(["a", "b"]), pl.Enum(["b", "a"])), (pl.Int128, pl.Float64),
+    # (An Enum beside text was here.  It is compared as the texts they are, as the scan compares
+    #  them: test_a_keyed_write_is_refused_or_carried_out_whichever_way_its_rows_are_found.py.)
+    (pl.Enum(["a", "b"]), pl.Enum(["b", "a"])), (pl.Int128, pl.Float64),
     (pl.List(pl.Int64), pl.List(pl.Int32)),
 ])
 def test_what_cannot_be_compared_exactly_is_refused(incoming_type, existing_type):

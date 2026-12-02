@@ -64,11 +64,23 @@ Authorization and parser construction occur before that broad execution handler.
 
 An `INTERVAL` in the result (`ts - ts`, `MAX(ts) - MIN(ts)`, `INTERVAL 1 HOUR`) is returned as `Duration('us')`, a day being 24 hours. An interval that holds months has no length and is refused with an error that names the column: write `CAST(... AS VARCHAR)` for its text, or take its parts with `date_part()` or `date_diff()`. A column of a type polars cannot hold at all is an error status, not an exception.
 
+A result holds no number it cannot show. A `Duration('us')` holds 106,751,991 days and a few hours either way: a longer interval is refused (it used to come back as another, negative length). A whole number of more than 38 digits is refused as well: DuckDB hands a `HUGEINT` and a `UHUGEINT` to Arrow as `DECIMAL(38, 0)`, a `HUGEINT` of 39 digits came back rounded, and a `UHUGEINT` from 2^127 (half of all `md5_number()` values) came back negative. Write `CAST(... AS VARCHAR)` for the digits. Inside a list or a struct such a number is not looked for.
+
+`execute()` settles each column's type on all of the result: `Int64` where every whole number fits, the exact `DECIMAL(38, 0)` otherwise. It used to take the type a stream settles on its first batch, so a result whose first number past 2^63 lay in a later batch was an error in one row order and an answer in another. `stream()` still has its types from its first batch, and says so when a later batch does not fit.
+
+Three more values are not changed on the way to a frame. A `MAP` that is NULL is NULL (it came back as an empty list). A `TIME` of `24:00:00`, which DuckDB has and a frame has not, is refused (it came back as NULL). A value of a type that has no form outside the engine (a `BIGNUM`) is refused, for a frame and for a stream (it came back as raw bytes). Types that change and keep their values: a `MAP` is a list of key/value structs, `TIMESTAMP_S` is milliseconds, `TIME` nanoseconds, `TIMETZ` a time of day, `UUID` text, `BIT` binary, an `ENUM` categorical. An empty result has the types of a result that fits: a `DECIMAL(38, 0)` column without rows is `Int64`.
+
+`stream()` and `execute()` differ in two more things: a stream keeps repeated column names where `execute()` adds `_1`, and `query_sql` turns NaN into NULL and, through its rows, drops nanoseconds.
+
 A table with no file left is read as an empty relation typed from its recorded schema, with the types DuckDB gives the table's files: a list is a list of what it holds, a struct has its fields, a polars `Duration` is its count (`BIGINT`), a column of nothing but nulls a 32-bit integer.
 
 AUTO can select Spark when a registered cluster meets the estimated size threshold. A Spark result is materialized the same way, from the stream handle described in [Query engine](09_query_engine.md#5-spark-execution).
 
 ## 2. Accepted SQL and table preflight
+
+A table or a lake named in a case the catalog cannot have (`FROM T`: names are lower case) is not found, as an error status like any unknown name; the catalog key's own error used to be raised out of `execute()`. Refusals that are raised by the parser are raised as before: a query that reads no table, and a CTE named like a table the query also reads.
+
+Queries plain DuckDB answers and a read refuses: positional references (`SELECT #1`), an alias of the select list used in `WHERE` or in a later select item, a derived table without an alias whose column is named outside it, a recursive CTE with declared columns joined to a table, `FROM t, unnest(t.l) AS z(e)`, a column written with its lake (`lake.t.k`), two lakes' tables of one name joined with `USING`, `LIMIT 10 %`, and `x'41'`. A lambda with a named parameter over one table is answered.
 
 An unqualified name such as `orders` uses the constructor's `super_name`. A qualified name such as `archive.orders` selects another SuperTable within the same organization. The reader checks each distinct physical target in Redis before estimating files:
 

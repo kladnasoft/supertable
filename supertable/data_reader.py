@@ -69,6 +69,52 @@ class ShareFilterUnavailable(ReadAccessUnavailable):
     """A share row filter could not be read; the full table would be served."""
 
 
+def _a_key_can_be_built(organization: str, super_name: str, simple_name: Optional[str] = None) -> bool:
+    """Whether the catalog can have a lake of this name (and, with
+    *simple_name*, a table of that name in it): whether its key can be
+    built.  An organization no key can be built from is not a matter of the
+    query's names, and raises as it always did."""
+    from supertable import redis_keys as RK
+
+    RK.meta_root(organization, "a")
+    try:
+        if simple_name is None:
+            RK.meta_root(organization, super_name)
+        else:
+            RK.meta_leaf(organization, super_name, simple_name)
+    except ValueError:
+        return False
+    return True
+
+
+def _narrow_to_the_shares_columns(rbac_views: dict, alias: str, share_columns) -> None:
+    """Narrow what may be read of *alias* to *share_columns*, a linked
+    share's ``_allowed_columns``, in *rbac_views* (alias -> ``RbacViewDef``).
+
+    The list is read as a role's is (``normalize_allowed_columns``): ``["*"]``
+    is every column, a list of names those columns, an empty list none.
+    Beside a role's own list the columns both allow are left.  Raises
+    ``ValueError`` for a list in a shape that is not known, and
+    ``PermissionError`` when no column is left: the caller fails the read.
+    """
+    from supertable.rbac.row_column_security import normalize_allowed_columns
+    from supertable.utils.helper import fold_column_name
+
+    allowed = normalize_allowed_columns(share_columns)
+    if allowed == ["*"]:
+        return
+    existing = rbac_views.get(alias)
+    if existing is not None and list(existing.allowed_columns) != ["*"]:
+        shared = {fold_column_name(str(name)) for name in allowed}
+        allowed = [name for name in existing.allowed_columns if fold_column_name(str(name)) in shared]
+    if not allowed:
+        raise PermissionError("no column may be read under the share's column list")
+    if existing is not None:
+        existing.allowed_columns = allowed
+    else:
+        rbac_views[alias] = RbacViewDef(allowed_columns=allowed, where_clause="")
+
+
 class DataReader:
     """
     Facade — preserves the original interface; now delegates:
@@ -155,8 +201,22 @@ class DataReader:
             if key in seen:
                 continue
             seen.add(key)
+            # A name no catalog key can be built from (``FROM T``: a table's
+            # name is in lower case) is the name of no lake and of no table.
+            # The key's own error used to come out of ``execute`` raised
+            # ("Invalid Redis key segment for 'simple': 'T'"), where every
+            # other unknown name is an error status.  Asked of the names the
+            # query gives, and of nothing else: whatever else the catalog
+            # raises for (a replica of a lake that cannot be named) is
+            # raised as it was.
+            if not _a_key_can_be_built(self.organization, super_name):
+                raise SuperTableNotFoundError(self.organization, super_name)
             if not catalog.root_exists(self.organization, super_name):
                 raise SuperTableNotFoundError(self.organization, super_name)
+            if not _a_key_can_be_built(self.organization, super_name, simple_name):
+                raise TableNotFoundError(
+                    self.organization, super_name, simple_name
+                )
             if not catalog.leaf_exists(self.organization, super_name, simple_name):
                 raise TableNotFoundError(
                     self.organization, super_name, simple_name
@@ -677,7 +737,24 @@ class DataReader:
                     # row_filter on the share.  Inject it as a synthetic RBAC
                     # WHERE clause so the executor enforces it automatically.
                     try:
+                        # Written where a read does not take them from, the
+                        # filter and the column list cannot be applied: the
+                        # read is refused (``share_markers_a_read_does_not_take``).
+                        not_taken = getattr(estimator, "share_markers_not_taken", None)
+                        not_taken = not_taken.get((td.super_name, td.simple_name)) if isinstance(not_taken, dict) else None
+                        if not_taken:
+                            raise ValueError(
+                                "its catalog entry carries " + "; ".join(not_taken) + ". A read takes a "
+                                "share's row filter and column list from the table's snapshot alone")
                         if isinstance(payload, dict):
+                            # The columns a share lets be read.  Nothing on
+                            # the read path looked at them: ``SELECT *`` over
+                            # a share with a column list returned every
+                            # column.  They are a mask like a role's, and
+                            # narrow what the role may see.
+                            share_columns = payload.get("_allowed_columns")
+                            if share_columns is not None:
+                                _narrow_to_the_shares_columns(reflection.rbac_views, td.alias, share_columns)
                             share_row_filter = payload.get("_row_filter")
                             # ``None`` and ``""`` are how a share says it has
                             # no filter.  Anything else IS a filter and has to

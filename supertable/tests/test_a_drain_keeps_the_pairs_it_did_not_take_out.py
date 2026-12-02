@@ -372,13 +372,16 @@ class TestDrainedAgain:
 
     def test_a_pair_under_no_file_is_not_counted_against_a_file(self, data_dir, tombstone_dir):
         """f1 has two rows.  The vector names one of them, and says of row 3 (which is in another
-        file) that it is in f1 too.  Counted by the name, that is two of two: a dead file."""
+        file) that it is in f1 too.  Counted by the name, that is two of two: a dead file.
+
+        The reclaim counted so, and dropped f1 with row 11 in it, alive.  It asks a file that the
+        count says may be dead for its row ids now
+        (``test_the_reclaim_drops_a_file_only_when_its_own_rows_are_dead.py``), and keeps f1."""
         f1 = a_file(data_dir, "f1.parquet", [10, 11])
         other = a_file(data_dir, "other.parquet", [3, 4])
         resources = [f1, other]
         as_it_was = vector([(f1["file"], 3), (f1["file"], 10)])
-        dropped, _, _ = reclaim_fully_dead_files(resources, as_it_was, tombstone_dir, 1)
-        assert dropped == {f1["file"]}                       # with row 11 in it, alive
+        assert reclaim_fully_dead_files(resources, as_it_was, tombstone_dir, 1) == (set(), None, None)
 
         left: list = []
         drain({"resources": resources}, vector([(f1["file"], 3)]), data_dir, left)

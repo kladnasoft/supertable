@@ -456,6 +456,8 @@ def _read_parquet_safe(
         p.add("files_read", 1)
         p.add("bytes_read", int(file_size))
         p.add("rows_read", int(df.height))
+        if _KINDS_TO_LEARN:
+            _learn_kinds_from_a_frame(path, df)
         return df
     except FileNotFoundError as e:
         if must_exist:
@@ -2703,6 +2705,14 @@ def _is_newer(incoming: "polars.Expr", existing: "polars.Expr", incoming_type, e
     how.
     """
     a, b = incoming_type, existing_type
+    # A list, an array or a struct has no order a version could have.  Two of
+    # one type were handed to the engine to compare, and what came back was
+    # its own error from deep inside the write (``cannot perform '>'
+    # comparison between series ... of dtype: list[i64]``).
+    if any(isinstance(kind, (polars.List, polars.Array, polars.Struct)) for kind in (a, b)):
+        raise VersionNotComparable(
+            f"newer_than: the version column {column!r} is {a} in the incoming rows and {b} in a file "
+            f"of the table; a list, an array or a struct is no version, and cannot be compared")
     if a == b or _is_untyped(a) or _is_untyped(b):
         return incoming > existing
 
@@ -2766,8 +2776,15 @@ def _is_newer(incoming: "polars.Expr", existing: "polars.Expr", incoming_type, e
         if x is not None and y is not None:
             return x > y
 
-    if (a == polars.Utf8 or isinstance(a, polars.Categorical)) and (
-            b == polars.Utf8 or isinstance(b, polars.Categorical)):
+    # Text, and text stored as numbered categories, is what its file holds:
+    # text.  That goes for an Enum beside text as for a Categorical.  An
+    # Enum beside text was refused here, while the scan, which reads the
+    # file's text, compared the two as texts: the same write was refused or
+    # carried out by whether the scan was on.  (Two Enums of one type are
+    # compared above, in the order of their categories; two Enums of two
+    # types have two orders, and stay refused.)
+    text_a, text_b = a == polars.Utf8 or _is_text_by_category(a), b == polars.Utf8 or _is_text_by_category(b)
+    if text_a and text_b and not (isinstance(a, polars.Enum) and isinstance(b, polars.Enum)):
         return incoming.cast(polars.Utf8) > existing.cast(polars.Utf8)
 
     raise VersionNotComparable(
@@ -4317,6 +4334,135 @@ def _with_the_kinds_the_scan_told(combined: polars.DataFrame) -> polars.DataFram
         return combined
 
 
+# ---------------------------------------------------------------------------
+# A key column of a file described before the exact type, and the join
+# ---------------------------------------------------------------------------
+# "A file whose key the join would refuse is not ruled out before it" was
+# asked of the exact type alone, and a file described before that was
+# recorded has none: it was ruled out by its bounds as before, and the write
+# then met the join's refusal or not by where its keys lay.  Over tables an
+# earlier release had described, an upsert whose key had a zone, sent to a
+# table of keys without one, was refused when the key lay inside a file's
+# bounds and went through when it lay outside them, leaving a key column of
+# two kinds; a truth value sent to a table of whole numbers went through
+# either way.
+#
+# What such a row does say is its physical type and the name of its logical
+# type.  For most columns that is all there is to say (whole numbers of 64
+# bits, text, a date), and the join is asked about that.  For a timestamp it
+# leaves the unit and the zone open, for a whole number of a named width the
+# width and the sign: the file is ruled out only if the join takes the key
+# whichever of them the column is.  Otherwise it is left for the join, which
+# reads it; the frame it is read into says what the column is, and that is
+# kept and put into the statistics like what the scan tells
+# (``_KINDS_TO_RECORD``), so that such a file is read for this once.
+
+#: ``file path -> {column: (physical type, logical type)}``: the key columns
+#: whose exact type the next read of the file is to tell.
+_KINDS_TO_LEARN: "OrderedDict[str, Dict[str, Tuple[str, str]]]" = OrderedDict()
+_KINDS_TO_LEARN_MAX_FILES = 16384
+
+
+def _exact_types_a_row_may_be(column: str, physical: str, logical: str) -> Optional[Tuple[str, ...]]:
+    """The exact types a statistics row without one may stand for, from its
+    physical type and the name of its logical type; ``None`` when that is
+    not known here (a decimal, a name with a dot in it, which may be a field
+    inside a nested column, and anything else not listed)."""
+    if "." in column or physical not in _SCAN_PHYSICAL_TYPES:
+        return None
+    if not logical:
+        return (physical,)
+    if logical in ("STRING", "DATE"):
+        return (f"{physical} {logical}",)
+    if logical == "TIMESTAMP":
+        return tuple(f"{physical} TIMESTAMP({unit},{zone})"
+                     for unit in _SCAN_TIME_UNITS for zone in ("utc", "local"))
+    if logical == "INT":
+        widths = {"INT64": (64,), "INT32": (8, 16, 32)}.get(physical, ())
+        return tuple(f"{physical} INT({width},{sign})"
+                     for width in widths for sign in ("signed", "unsigned")) or None
+    return None
+
+
+def _the_join_takes_a_file_not_told(
+        file: str, column: str, physical: str, logical: str, incoming_type, asked: Dict[tuple, bool],
+) -> bool:
+    """Whether the join takes the key *column* of *file*, whose statistics
+    row has no exact type, beside *incoming_type*, whatever the column is
+    exactly.  ``False`` leaves the file for the join."""
+    with _KINDS_TOLD_LOCK:
+        told = (_KINDS_TOLD_BY_THE_SCAN.get(file) or {}).get(column)
+    if told:
+        return _the_join_takes_a_file_of(told, incoming_type, asked)
+    may_be = _exact_types_a_row_may_be(column, physical, logical)
+    answers = [_the_join_takes_a_file_of(text, incoming_type, asked) for text in may_be or ()]
+    if answers and all(answers):
+        return True
+    if may_be is None or any(answers):
+        # Not settled by what the row says: the read of the file will tell.
+        with _KINDS_TOLD_LOCK:
+            waiting = dict(_KINDS_TO_LEARN.get(file) or {})
+            waiting[column] = (physical, logical)
+            _KINDS_TO_LEARN[file] = waiting
+            _KINDS_TO_LEARN.move_to_end(file)
+            while len(_KINDS_TO_LEARN) > _KINDS_TO_LEARN_MAX_FILES:
+                _KINDS_TO_LEARN.popitem(last=False)
+    return False
+
+
+_TIME_UNIT_NAMES = {"ms": "milliseconds", "us": "microseconds", "ns": "nanoseconds"}
+
+
+def _exact_type_a_frame_tells(physical: str, logical: str, dtype) -> Optional[str]:
+    """The exact type of a column whose statistics row says *physical* and
+    *logical*, from the type a frame read from its file has for it: the text
+    ``_exact_leaf_type`` makes.  ``None`` where the two do not settle it."""
+    if logical == "TIMESTAMP" and physical == "INT64" and isinstance(dtype, polars.Datetime):
+        unit = _TIME_UNIT_NAMES.get(dtype.time_unit)
+        return f"INT64 TIMESTAMP({unit},{'utc' if dtype.time_zone else 'local'})" if unit else None
+    if logical == "INT":
+        for (width, signed), kind in _WHOLE_BY_WIDTH.items():
+            if dtype == kind and physical == ("INT64" if width == 64 else "INT32"):
+                return f"{physical} INT({width},{'signed' if signed else 'unsigned'})"
+    return None
+
+
+def _learn_kinds_from_a_frame(path: str, frame: polars.DataFrame) -> None:
+    """Take from *frame*, read from the file *path*, the exact type of the
+    key columns that are waiting to be told (``_KINDS_TO_LEARN``)."""
+    try:
+        with _KINDS_TOLD_LOCK:
+            waiting = _KINDS_TO_LEARN.get(path)
+            if not waiting:
+                return
+            learned: Dict[str, str] = {}
+            for column, (physical, logical) in list(waiting.items()):
+                if column not in frame.columns:
+                    continue
+                del waiting[column]
+                text = _exact_type_a_frame_tells(physical, logical, frame.schema[column])
+                if text:
+                    learned[column] = text
+            if not waiting:
+                del _KINDS_TO_LEARN[path]
+            if not learned:
+                return
+            kept = dict(_KINDS_TOLD_BY_THE_SCAN.get(path) or {})
+            kept.update(learned)
+            _KINDS_TOLD_BY_THE_SCAN[path] = kept
+            _KINDS_TOLD_BY_THE_SCAN.move_to_end(path)
+            to_record = dict(_KINDS_TO_RECORD.get(path) or {})
+            to_record.update(learned)
+            _KINDS_TO_RECORD[path] = to_record
+            _KINDS_TO_RECORD.move_to_end(path)
+            while len(_KINDS_TOLD_BY_THE_SCAN) > _KINDS_TOLD_BY_THE_SCAN_MAX_FILES:
+                _KINDS_TOLD_BY_THE_SCAN.popitem(last=False)
+            while len(_KINDS_TO_RECORD) > _KINDS_TO_RECORD_MAX_FILES:
+                _KINDS_TO_RECORD.popitem(last=False)
+    except Exception as e:                                  # pragma: no cover
+        logging.debug(f"[stats] what the read of {path} told of its key columns was not kept: {e}")
+
+
 #: The key and version types DuckDB holds as polars does.  Not a timestamp of
 #: nanoseconds with a zone (cut to microseconds), not a time of day or a
 #: duration (nanoseconds here), not what is compared by more than its value
@@ -4394,6 +4540,15 @@ def _the_scan_compares_as_the_join(
     try:
         if any(not _the_scan_holds(incoming_df.schema[c]) for c in columns):
             return False
+        # The scan hands back each matched row with the file it is in, under
+        # the name the deletion vector has for that (``__file__``).  A key or
+        # a version column of that very name was returned under it instead:
+        # the caller's values went into the vector as file names, no pair
+        # named a file of the table, and the vector could never be drained.
+        # The join takes a row's file from the file it read, not from a
+        # column: such a write is left to it.
+        if any(fold_column_name(str(c)) == TOMBSTONE_FILE_COL for c in columns):
+            return False
         if stored_stats_df is None or stored_stats_df.height == 0:
             return False
         described = stats_derived(
@@ -4414,6 +4569,25 @@ def _the_scan_compares_as_the_join(
         # write.
         if _spelled_another_way(stored_stats_df, columns, candidates):
             return False
+        # A file that holds one of these columns as a nested one (a struct,
+        # a list).  The statistics name a nested column by its leaves, each
+        # under its dotted path, so the rows asked for below, which are
+        # found by the column's own name, have none of such a file: nothing
+        # was asked about it, the scan was handed it, and beside a version
+        # column that is a struct in the file and text in the frame it
+        # declared every incoming row stale, where the join refuses the
+        # write.  It is left the write.
+        shown = columns_shown_by_statistics(stored_stats_df)
+        if shown is None:
+            return False
+        for column in columns:
+            folded = fold_column_name(column)
+            if any(text and _EXACT_TYPE_IN in text for _leaf, text in shown.columns.get(folded, ())):
+                return False
+            # A dotted name that does not say which column it belongs to (a
+            # row from before the exact type) may be a field of this one.
+            if any(name.startswith(folded + ".") for name in shown.dotted):
+                return False
         kind_columns = [c for c in _KIND_COLUMNS if c in stored_stats_df.columns]
 
         def _recorded() -> polars.DataFrame:
@@ -4712,6 +4886,56 @@ def tombstone_parts(pointer) -> List[str]:
     return [x for x in pointer if x]
 
 
+# ---------------------------------------------------------------------------
+# A vector the writer vouches for
+# ---------------------------------------------------------------------------
+# Every pair this writer puts into a deletion vector names the file its row
+# was read from.  A vector that holds nothing else can be believed by name:
+# as many pairs under a file's name as the file has rows is every row of the
+# file (``reclaim_fully_dead_files``), with no file read to make sure.
+#
+# A part written by something else (an earlier library, another tool) can
+# name a file for a row the file does not hold.  So the writer says which
+# vector it vouches for: the snapshot records a mark of the vector's parts
+# when the vector was empty, or vouched for, before the write that made
+# them.  A vector whose parts are not the ones marked (a part was added or
+# replaced by something that did not mark it), and one of a snapshot that
+# has no mark (written before this), is not vouched for: its names are then
+# checked against the files.
+
+#: The snapshot's key for the mark of the vector the writer vouches for.
+TOMBSTONE_VOUCHED_KEY = "tombstone_vouched"
+
+
+def vouch_for(pointer) -> Optional[str]:
+    """The mark of the vector *pointer* names (a snapshot's ``tombstone``);
+    ``None`` for no vector."""
+    parts = tombstone_parts(pointer)
+    if not parts:
+        return None
+    return hashlib.sha1("\n".join(str(part) for part in parts).encode("utf-8")).hexdigest()[:16]
+
+
+def vector_is_vouched_for(snapshot: Optional[Dict]) -> bool:
+    """Whether the writer vouches for the deletion vector of *snapshot*:
+    it has none, or its parts are the ones the snapshot marks."""
+    if not isinstance(snapshot, dict):
+        return False
+    mark = vouch_for(snapshot.get("tombstone"))
+    return mark is None or snapshot.get(TOMBSTONE_VOUCHED_KEY) == mark
+
+
+def mark_the_vector(snapshot: Dict, vouched: bool) -> None:
+    """Record in *snapshot* whether its deletion vector, as it stands now,
+    is vouched for: *vouched* says whether it was before this write, which
+    has added only pairs of its own."""
+    mark = vouch_for(snapshot.get("tombstone")) if vouched else None
+    if mark is None:
+        snapshot.pop(TOMBSTONE_VOUCHED_KEY, None)
+    else:
+        snapshot[TOMBSTONE_VOUCHED_KEY] = mark
+
+
 def _max_tombstone_parts() -> int:
     """Part count that triggers a checkpoint (merge parts into one base)."""
     try:
@@ -4792,12 +5016,99 @@ def build_tombstone_file(
     return prev_parts + [delta_path], combined
 
 
+def rows_the_vector_hides(
+        vector: Optional[polars.DataFrame],
+        resources: List[Dict],
+        profiler: Optional[Profiler] = None,
+) -> int:
+    """How many rows of the files in *resources* the deletion *vector* hides.
+
+    What a delete of everything reports is the rows of the table's files less
+    these.  It used to be less the vector's height, and a vector can hold
+    pairs that hide no row of the table: pairs that name a file the table no
+    longer lists, and pairs without a file name whose row is in no file.  A
+    table of six live rows and two such pairs reported four rows deleted.
+
+    A pair that names a listed file hides a row of it, and no more of them
+    than the file has rows.  A pair that names another file hides none.  A
+    pair without a file name (a vector part this library did not write, or
+    what a drain could not take out) says nothing of where its row is: when
+    there is one, the files are asked for their row ids, which is the only
+    time a file is read for this.
+    """
+    if vector is None or vector.height == 0 or ROWID_COL not in vector.columns:
+        return 0
+    rows_of = {r.get("file"): int(r.get("rows") or 0)
+               for r in resources or [] if isinstance(r, dict) and r.get("file")}
+    if TOMBSTONE_FILE_COL not in vector.columns:
+        named, nameless = None, vector.select(ROWID_COL)
+    else:
+        no_name = polars.col(TOMBSTONE_FILE_COL).is_null() | (polars.col(TOMBSTONE_FILE_COL) == TOMBSTONE_NO_FILE)
+        named, nameless = vector.filter(~no_name), vector.filter(no_name).select(ROWID_COL)
+    hidden = 0
+    if named is not None and named.height:
+        counted = named.unique().group_by(TOMBSTONE_FILE_COL).agg(polars.len().alias("__n__"))
+        for file, n in counted.iter_rows():
+            hidden += min(int(n), rows_of.get(file, 0))
+    if nameless.height:
+        pairs = identify_all_rowids(list(resources or []), profiler=profiler)
+        if pairs is not None and pairs.height:
+            held = pairs.select(polars.col(ROWID_COL).cast(polars.Int64))
+            # a row a named pair hides as well is hidden once
+            if named is not None and named.height:
+                held = held.join(named.select(polars.col(ROWID_COL).cast(polars.Int64)).unique(),
+                                 on=ROWID_COL, how="anti")
+            hidden += held.join(nameless.select(polars.col(ROWID_COL).cast(polars.Int64)).unique(),
+                                on=ROWID_COL, how="semi").height
+    return min(hidden, sum(rows_of.values()))
+
+
+def _row_ids_of_the_files_that_may_be_dead(
+        may_be_dead: Dict[str, Tuple[int, int]],
+        named_by_this_write: Optional[polars.DataFrame],
+        profiler: Optional[Profiler] = None,
+) -> Dict[str, polars.Series]:
+    """``file -> its row ids`` for the files of *may_be_dead* (``file ->
+    (rows, size)``) whose row ids could be established: from the pairs this
+    write made where they name as many rows as the file has, from the file
+    itself otherwise.  A file that cannot be read, that has no row id column
+    or a row without an id is left out."""
+    p = profiler or get_null_profiler()
+    known: Dict[str, polars.Series] = {}
+    if named_by_this_write is not None and named_by_this_write.height \
+            and TOMBSTONE_FILE_COL in named_by_this_write.columns:
+        named = named_by_this_write.filter(
+            polars.col(TOMBSTONE_FILE_COL).is_in(list(may_be_dead)) & polars.col(ROWID_COL).is_not_null()
+        ).unique()
+        for (f,), pairs in named.group_by(TOMBSTONE_FILE_COL):
+            if pairs.height >= may_be_dead[f][0]:
+                known[f] = pairs.get_column(ROWID_COL).cast(polars.Int64)
+    for f, (_rows, size) in may_be_dead.items():
+        if f in known:
+            continue
+        try:
+            frame = _read_parquet_safe(f, profiler=p, file_size=size, columns=[ROWID_COL])
+        except Exception as e:
+            logging.warning(f"[reclaim] the row ids of {f} could not be read; the file is kept: {e}")
+            continue
+        if frame is None or ROWID_COL not in frame.columns:
+            continue
+        ids = frame.get_column(ROWID_COL)
+        if ids.null_count() or ids.len() == 0:
+            continue
+        p.add("reclaim_files_asked", 1)
+        known[f] = ids.cast(polars.Int64)
+    return known
+
+
 def reclaim_fully_dead_files(
         resources: List[Dict],
         combined_dv: polars.DataFrame,
         tombstone_dir: str,
         compression_level: int,
         profiler: Optional[Profiler] = None,
+        named_by_this_write: Optional[polars.DataFrame] = None,
+        names_are_true: bool = False,
 ) -> Tuple[Set[str], Optional[str], Optional[polars.DataFrame]]:
     """Drop data files whose every physical row is in the deletion-vector.
 
@@ -4807,9 +5118,31 @@ def reclaim_fully_dead_files(
     Such a file is 100% dead and can be removed for free: no rewrite, just drop
     it from ``resources`` and drop its ``__rowid__``s from the vector.
 
-    A file is fully dead when the count of its rowids in *combined_dv* equals
-    its physical ``rows`` count.  (rowids are table-unique and each lives in one
-    file, so the vector never holds more rowids for a file than the file has.)
+    A file is fully dead when every row id it holds is in *combined_dv*.
+
+    That used to be told by a count: as many pairs under the file's name as
+    the file has rows.  A pair names a file by what the vector's part says,
+    and a part this library did not write (an earlier one, another tool) can
+    name a file for a row id the file does not hold, or name a row twice.
+    Such a pair counted too: a file of three rows with two of them deleted
+    and one such pair beside them was dropped with its live row, and the row
+    the pair did hide was read again.
+
+    So the count is believed only of a vector the writer vouches for
+    (*names_are_true*: ``vector_is_vouched_for``), which is every vector this
+    library built from an empty one.  Of any other it only says which files
+    may be dead, and of those:
+
+      - a file all of whose rows *named_by_this_write* names (the pairs this
+        write made, from rows it read out of that very file) is dead without
+        being asked: that is the write that replaces every row of a file;
+      - any other is asked for its row ids (one column), and is dead when
+        the vector holds them all.  A file that cannot be asked is kept: the
+        next drain reads it.
+
+    And the pairs taken out of the vector are the ones of the row ids that
+    left with a file, under whichever name: a pair that names a dropped file
+    for a row another file holds stays, and that row stays hidden.
 
     Returns ``(sunset_files, new_tombstone_path, new_dv)``:
       - nothing fully dead → ``(set(), None, None)`` — caller keeps its current
@@ -4827,24 +5160,48 @@ def reclaim_fully_dead_files(
     )
     dead_map = {f: int(n) for f, n in dead_counts.iter_rows()}
 
-    fully_dead: Set[str] = set()
+    may_be_dead: Dict[str, Tuple[int, int]] = {}
     for r in resources:
         if not isinstance(r, dict):
             continue
         f = r.get("file")
         rows = int(r.get("rows") or 0)
         if f and rows > 0 and dead_map.get(f, 0) >= rows:
-            fully_dead.add(f)
+            may_be_dead[f] = (rows, int(r.get("file_size") or 0))
 
+    if not may_be_dead:
+        return set(), None, None
+
+    fully_dead: Set[str] = set()
+    if names_are_true:
+        # Every pair names the file its row is in: the count is the file's
+        # dead rows, and the pairs under its name are its row ids.
+        fully_dead = set(may_be_dead)
+        held = combined_dv.filter(polars.col(TOMBSTONE_FILE_COL).is_in(list(fully_dead))).select(
+            TOMBSTONE_FILE_COL, polars.col(ROWID_COL).cast(polars.Int64))
+        ids_of = {}
+    else:
+        ids_of = _row_ids_of_the_files_that_may_be_dead(may_be_dead, named_by_this_write, profiler=p)
+    if ids_of:
+        held = polars.concat(
+            [polars.DataFrame({TOMBSTONE_FILE_COL: polars.Series([f] * ids.len(), dtype=polars.Utf8),
+                               ROWID_COL: ids}) for f, ids in ids_of.items()])
+        alive = held.join(combined_dv.select(ROWID_COL).unique(), on=ROWID_COL, how="anti")
+        with_a_live_row = set(alive.get_column(TOMBSTONE_FILE_COL).unique().to_list())
+        fully_dead = {f for f in ids_of if f not in with_a_live_row}
+        if with_a_live_row:
+            logging.warning(
+                f"[reclaim] {len(with_a_live_row)} file(s) are named by as many pairs of the deletion "
+                f"vector as they have rows and hold a row it does not name; they are kept"
+            )
     if not fully_dead:
         return set(), None, None
 
-    # A pair without a file name names no file that is dropped here: it is
-    # kept.  (``is_in`` is null for it, and a filter drops what is null.)
-    survivors = combined_dv.filter(
-        polars.col(TOMBSTONE_FILE_COL).is_null()
-        | ~polars.col(TOMBSTONE_FILE_COL).is_in(list(fully_dead))
-    )
+    # The pairs of the row ids that leave with the files, whatever file a
+    # pair names for them.  A pair without a file name, and one that names a
+    # dropped file for a row id it did not hold, stay.
+    gone = held.filter(polars.col(TOMBSTONE_FILE_COL).is_in(list(fully_dead))).select(ROWID_COL).unique()
+    survivors = combined_dv.join(gone, on=ROWID_COL, how="anti", maintain_order="left")
     if survivors.height == 0:
         return fully_dead, None, None
 
@@ -5111,8 +5468,16 @@ _BIGINT_MIN, _BIGINT_MAX = -(2 ** 63), 2 ** 63 - 1
 #: keeps 64 bytes of a longer one, less the bytes of a character that would be
 #: cut in two (the upper bound moved up so that it still bounds), and the
 #: footer does not say that it did: a bound of this length or more is a bound,
-#: and is not taken for a value of the column.  (Not told either: the bounds
-#: of an Enum column, which are those of its categories.)
+#: and is not taken for a value of the column.
+#:
+#: That holds for the lower bound, which is the text cut off.  The upper one
+#: is moved up after the cut so that it still bounds: its last character is
+#: raised by one, and a last character that cannot be raised is dropped and
+#: the one before it raised.  What is left can be of any length: the greatest
+#: of ``'x' * 10 + '\U0010ffff' * 20`` is recorded as ``'xxxxxxxxxy'``.  So an
+#: upper text bound is a value for certain only where it is the lower one as
+#: well (``_route_stats_exactly``); it used to be said to be one whenever it
+#: was short.
 _TEXT_BOUND_CUT = 61
 
 _EPOCH = datetime(1970, 1, 1)
@@ -5228,9 +5593,10 @@ def _route_stats_exactly(stat) -> Tuple[Optional[str], object, object, bool, boo
         return "double", mn, mx, True, True
     if isinstance(mn, str):
         mn, mx = str(mn), str(mx)
-        return ("string", mn, mx,
-                len(mn.encode("utf-8", "replace")) < _TEXT_BOUND_CUT,
-                len(mx.encode("utf-8", "replace")) < _TEXT_BOUND_CUT)
+        min_exact = len(mn.encode("utf-8", "replace")) < _TEXT_BOUND_CUT
+        # The upper bound of a text is a value only where nothing says it
+        # may have been moved up: see ``_TEXT_BOUND_CUT``.
+        return "string", mn, mx, min_exact, min_exact and mx == mn
     # bytes / binary / anything else → unsupported
     return nothing
 
@@ -5263,9 +5629,26 @@ def _read_footer_metadata(path: str, profiler: Optional[Profiler] = None):
         return None
 
 
+def _columns_stored_as_categories(md) -> Set[str]:
+    """The columns of a file that are texts stored as numbered categories (a
+    polars Enum or Categorical), by what the schema kept in its footer says;
+    none when that cannot be read.
+
+    The bounds the writer records for such a column are those of its
+    categories, used by a row or not: an Enum of ``a``, ``m``, ``z`` whose
+    rows are all ``m`` has the bounds ``a`` and ``z``.  They bound the
+    column, and neither need be a value of it.
+    """
+    try:
+        return {field.name for field in md.schema.to_arrow_schema() if pa.types.is_dictionary(field.type)}
+    except Exception:
+        return set()
+
+
 def _stats_rows_for_metadata(file_path: str, md) -> List[dict]:
     """Build the per-(row_group × column) stats rows for one file's footer."""
     rows: List[dict] = []
+    by_category = _columns_stored_as_categories(md)
     # What each column is, exactly: a matter of the file's schema, the same
     # in every row group.
     exact_types: Optional[List[Optional[str]]] = None
@@ -5323,6 +5706,9 @@ def _stats_rows_for_metadata(file_path: str, md) -> List[dict]:
                 # else: unsupported type → stats_available stays False
                 if category is not None:
                     row["stats_available"] = True
+                    if name in by_category:
+                        # The bounds of its categories, not of its rows.
+                        min_exact = max_exact = False
                     row["min_is_exact"], row["max_is_exact"] = bool(min_exact), bool(max_exact)
             rows.append(row)
     return rows
@@ -5391,8 +5777,48 @@ def extract_stats_rows(
 #: statistics no longer describe (``build_stats_file``): a footer is read with
 #: its whole file, so the work is bounded by files and by bytes, and a table
 #: larger than that is described over several writes.
+#:
+#: Over several writes it was not: the write that found the statistics gone
+#: described this many files, and from then on there was a statistics file
+#: that could be read, so nothing looked for the files it had no row for
+#: until a compaction did.  A table of 301 files stayed with 257 of them
+#: described.  The snapshot now records how many files a write left without
+#: statistics (``STATS_NOT_DESCRIBED_KEY``), and a write that finds that
+#: number goes on where the last one stopped (``build_stats_file``'s *fill*).
 _STATS_REBUILD_MAX_FILES = 256
 _STATS_REBUILD_MAX_BYTES = 512 << 20
+
+#: The snapshot's key for the number of data files a write knows to be
+#: without statistics; absent when it knows of none.
+STATS_NOT_DESCRIBED_KEY = "stats_files_not_described"
+
+
+def statistics_are_to_be_filled(snapshot: Optional[Dict]) -> bool:
+    """Whether the next write to the table of *snapshot* is to look for data
+    files the statistics do not describe: the snapshot says a write left
+    some.
+
+    Not for a table whose snapshot names no statistics at all.  Nothing was
+    lost there, and a write does not start reading through a table that may
+    be large: a compaction describes it, as before."""
+    if not isinstance(snapshot, dict):
+        return False
+    try:
+        return int(snapshot.get(STATS_NOT_DESCRIBED_KEY) or 0) > 0
+    except (TypeError, ValueError):
+        return True
+
+
+def record_files_not_described(snapshot: Dict, left: Optional[int]) -> None:
+    """Record in *snapshot* how many data files a pass over the statistics
+    left without them; *left* is ``None`` when no pass was made (what the
+    snapshot says then stands)."""
+    if left is None:
+        return
+    if left > 0:
+        snapshot[STATS_NOT_DESCRIBED_KEY] = int(left)
+    else:
+        snapshot.pop(STATS_NOT_DESCRIBED_KEY, None)
 
 
 def _rows_for_files_not_described(
@@ -5435,6 +5861,8 @@ def build_stats_file(
         profiler: Optional[Profiler] = None,
         surviving: Optional[Callable[[], List[Tuple[str, int]]]] = None,
         verify: bool = False,
+        fill: bool = False,
+        left_out: Optional[List[int]] = None,
 ) -> Tuple[Optional[str], Optional[polars.DataFrame]]:
     """Carry forward the previous stats parquet and apply this write's delta.
 
@@ -5454,6 +5882,13 @@ def build_stats_file(
     looked for and described.  That costs a pass over the artifact, so it is
     what a compaction asks for and a write does not.
 
+    *fill*: the table's snapshot says files are without statistics
+    (``statistics_are_to_be_filled``).  The pass is then made by a write as
+    well, also by one that brings no file and removes none, and describes as
+    many more files as one write may.  *left_out*, when given, is told how
+    many files a pass left without statistics (appended; nothing when no
+    pass was made).
+
     Returns ``(stats_path, combined_df)``:
       - no new rows AND nothing removed → ``(prev_stats_path, None)`` — pure
         carry-forward; the new snapshot reuses the previous file, no rewrite.
@@ -5466,7 +5901,12 @@ def build_stats_file(
     new_df = new_rows if new_rows is not None else _empty_stats_df()
     has_new = new_df.height > 0
 
-    if not has_new and not removed:
+    # Nothing new and nothing removed: the statistics stay the file they are,
+    # unless the files they have no row for are to be looked for (*fill*,
+    # *verify*).  A compaction that had nothing to merge or drain returned
+    # here before it looked, so "a compaction describes them" held only for
+    # one that rewrote a file.
+    if not has_new and not removed and not ((fill or verify) and surviving is not None):
         return prev_stats_path, None
 
     # Serve the previous stats from the in-process cache: the prune phase of
@@ -5491,11 +5931,17 @@ def build_stats_file(
     else:
         combined = new_df
 
-    if surviving is not None and (verify or (prev_stats_path and prev_df is None)):
+    if surviving is not None and (verify or fill or (prev_stats_path and prev_df is None)):
         again, left = _rows_for_files_not_described(combined, surviving(), profiler=p)
+        if left_out is not None:
+            left_out.append(int(left))
         if again is not None:
             combined = polars.concat([combined, again], how="vertical_relaxed")
             p.add("stats_files_described_again", int(again.get_column(STATS_FILE_PATH_COL).n_unique()))
+        elif not has_new and not removed:
+            # Asked to fill, and there was nothing to add: the statistics
+            # stay the file they are.
+            return prev_stats_path, None
         if prev_stats_path and prev_df is None:
             logging.warning(
                 f"[stats] the statistics file {prev_stats_path} could not be read; "
@@ -5923,8 +6369,10 @@ def prune_overlapping_files_by_stats(
     ruled out by or not.  A file that records, for one of them, a type the
     join would refuse beside it is not ruled out at all (see "A file whose
     key the join would refuse is not ruled out before it").  A file
-    described before the exact type is ruled out as it was: nothing is known
-    of what its key is exactly.
+    described before the exact type is asked what its rows do say, and is
+    ruled out only where the join takes the key whatever the column is
+    exactly ("A key column of a file described before the exact type, and
+    the join").
 
     *kinds_out*, when given, is told what the rows walked here record each
     column as: ``column -> {(physical type, logical type, exact type)}``, for
@@ -5975,8 +6423,17 @@ def prune_overlapping_files_by_stats(
             met_kinds[col].add((row.get("physical_type") or "", row.get("logical_type") or "", there))
         if _EXACT_TYPE_IN in there:
             continue
-        if there and col in incoming_types and not _the_join_takes_a_file_of(there, incoming_types[col], asked):
-            must_be_met.add(fp)
+        if col in incoming_types:
+            if there:
+                taken = _the_join_takes_a_file_of(there, incoming_types[col], asked)
+            else:
+                # Described before the exact type: see "A key column of a
+                # file described before the exact type, and the join".
+                taken = _the_join_takes_a_file_not_told(
+                    fp, col, row.get("physical_type") or "", row.get("logical_type") or "",
+                    incoming_types[col], asked)
+            if not taken:
+                must_be_met.add(fp)
         of_group = index.setdefault(fp, {}).setdefault(rg, {})
         stored = None if col in of_group else _stored_lane(row)
         if stored is not None and stored[0] == "timestamp" and there:
@@ -6464,12 +6921,23 @@ def _known_file_cannot_match(
     beside the incoming one (*types*: what each key column is in the file):
     the file is then left for the join (``_the_join_takes``), whatever its
     other key columns hold.
+
+    And not while it is not known what one of the write's key columns is in
+    the file.  A file is remembered for the key columns of the write that
+    met it: one written by a write keyed on ``k`` says nothing of ``g``.  A
+    later write keyed on ``k`` and ``g`` was ruled out of it by the values
+    of ``k``, and never met the join that refuses its ``g`` (text, beside
+    the file's whole numbers): the same write was refused where its ``k``
+    lay in the file, and in a process that had not met the file.
     """
-    if types:
+    # (A file whose types were never told at all, an entry made before they
+    # were kept, is judged by its values as it was: *types* is ``None``.)
+    if types is not None:
         for column in overwrite_columns:
+            if column not in incoming_keys.columns:
+                continue
             file_type = types.get(column)
-            if file_type is not None and column in incoming_keys.columns and not _the_join_takes(
-                    file_type, incoming_keys.schema[column]):
+            if file_type is None or not _the_join_takes(file_type, incoming_keys.schema[column]):
                 return False
     for column in overwrite_columns:
         of_file = known.get(column)
@@ -7309,7 +7777,7 @@ def prune_files_by_predicates(
     several = _columns_of_several_kinds(listed, kinds)
     if several:
         occurrences = [
-            {c: pred for c, pred in occ.items() if c.lower() not in several}
+            {c: pred for c, pred in occ.items() if fold_column_name(c) not in several}
             for occ in occurrences
         ]
         if any(not occ for occ in occurrences):
@@ -7523,7 +7991,7 @@ def _columns_of_several_kinds(
     for n in listed:
         here: Set[str] = set()
         for name, physical, logical, _exact in kinds[n]:
-            low = name.lower()
+            low = fold_column_name(name)
             if low in here:
                 several.add(low)
             here.add(low)
@@ -7621,7 +8089,7 @@ def _columns_of_several_types(
     not_told: Dict[str, Set[Tuple[str, str]]] = {}  # the same, of files without the exact type
     for n in in_turn:
         for name, physical, logical, exact in kinds[n]:
-            low = name.lower()
+            low = fold_column_name(name)
             names.setdefault(low, set()).add((physical, logical))
             if exact:
                 told.setdefault(low, set()).add(exact.partition(_EXACT_TYPE_IN)[0])
@@ -7637,7 +8105,7 @@ def _columns_of_several_types(
     if not several:
         return ()
     return _columns_as_first_spelled(
-        kinds, in_turn, lambda name, _physical, _logical, _exact: name.lower() in several)
+        kinds, in_turn, lambda name, _physical, _logical, _exact: fold_column_name(name) in several)
 
 
 def _column_of_leaf(name: str, exact: str) -> Optional[str]:
@@ -7832,7 +8300,7 @@ def _kinds_shown(
     recorded: Dict[Tuple[str, str, str], Set[str]] = {}
     for n in numbers:
         for name, physical, logical, exact in kinds[n]:
-            known = recorded.setdefault((name.lower(), physical, logical), set())
+            known = recorded.setdefault((fold_column_name(name), physical, logical), set())
             if exact:
                 known.add(exact)
     shown: Dict[int, frozenset] = {}
@@ -7842,7 +8310,7 @@ def _kinds_shown(
         here = set()
         found: List[Tuple[str, str]] = []
         for name, physical, logical, exact in kinds[n]:
-            low = name.lower()
+            low = fold_column_name(name)
             if not exact and "." not in name:
                 known = recorded[(low, physical, logical)]
                 if len(known) == 1:
@@ -7874,7 +8342,7 @@ def _leaves_read_together(
             continue
         taken.add(n)
         for name, where in leaves[n]:
-            key = (name.lower(), where)
+            key = (fold_column_name(name), where)
             if key not in seen:
                 seen.add(key)
                 out.append((name, where))
@@ -8096,9 +8564,9 @@ def _file_bounds(
     a few hundred rows one polars expression costs milliseconds in its query
     engine, and this runs for the first read of every new statistics file.
     """
-    wanted = column.lower()
+    wanted = fold_column_name(column)
     names = stored_stats_df.get_column("column_name").to_list()
-    at = [i for i, name in enumerate(names) if name is not None and name.lower() == wanted]
+    at = [i for i, name in enumerate(names) if name is not None and fold_column_name(name) == wanted]
     if not at:
         return {}
 
@@ -8181,7 +8649,7 @@ def _columns_read_together(
             continue
         taken.add(n)
         for name in sequences[n]:
-            low = name.lower()
+            low = fold_column_name(name)
             if low not in seen:
                 seen.add(low)
                 out.append(name)
@@ -8227,7 +8695,7 @@ def order_files_by_stats(
         return file_keys
 
     bounds = stats_derived(
-        stored_stats_df, ("file bounds", column.lower()),
+        stored_stats_df, ("file bounds", fold_column_name(column)),
         lambda: _file_bounds(stored_stats_df, column),
     )
     bounded = [fk for fk in file_keys if fk in bounds]

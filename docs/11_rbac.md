@@ -272,6 +272,10 @@ Role/user mutations attempt to emit audit events when the audit package is avail
 
 ## 7. Boundaries to account for in applications
 
+A linked share narrows a read by a row filter (`_row_filter`) and a list of the columns that may be read (`_allowed_columns`), both taken from the snapshot the read takes its files from: the catalog entry's payload when it holds the snapshot, the snapshot file the entry names otherwise. The column list is a mask like a role's (`["*"]` is every column, an empty list none; beside a role's own list the columns both allow are left); nothing on the read path used to look at it. Written on the entry itself, or in a payload that holds no snapshot, neither can be applied, and the read is refused; such a read used to return the whole table.
+
+`SELECT *` under a role's column list returns the columns in alphabetical order (the role's list is stored sorted), not in the order the role was written in. `EXPLAIN ANALYZE` under a role returns the engine's plan as it is: data-file paths, the name of the deletion-vector table and per-operator row counts.
+
 - Supply role names only after application authentication and assignment checks. Direct use of manager getters, catalog methods, or stored-job helpers is not a replacement for an application authorization layer.
 - Treat `admin` and `superadmin` as unrestricted readers regardless of table policy fields.
 - A query may name a table of another SuperTable. The role name the reader was given is then looked up in that SuperTable too, and its tables are read as that role reads them there. Users are assigned to roles in each SuperTable separately: before a query with qualified table names is let through, check that the caller holds the role of that name in every SuperTable it names, or refuse qualified names.

@@ -390,12 +390,20 @@ def test_a_key_column_with_a_null_counts_too(tmp_path):
     assert _kept_knowing_the_types(files, stats, incoming, ["k", "g"]) == [0, 1], "text beside whole numbers"
 
 
-def test_files_described_before_the_exact_type_are_ruled_out_as_they_were(tmp_path):
-    """Nothing is known of what their key is exactly."""
+def test_files_described_before_the_exact_type_are_asked_what_their_rows_do_say(tmp_path):
+    """A row without the exact type still says the physical type and the
+    name of the logical type, and for whole numbers of 64 bits that is all
+    there is to say: the join refuses a truth value beside them, so the file
+    is left for the join.  It used to be ruled out by its bounds, "nothing
+    being known of what its key is exactly", and the write went through
+    (``test_a_file_described_before_the_exact_type_meets_the_join.py``)."""
     files, stats = _described(tmp_path, [pl.DataFrame({"k": [5, 6]}), pl.DataFrame({"k": [True, False]})], before={0, 1})
 
-    assert _kept_knowing_the_types(files, stats, pl.DataFrame({"k": [True]}), ["k"]) == [1]
-    assert _kept_knowing_the_types(files, stats.drop("exact_type"), pl.DataFrame({"k": [True]}), ["k"]) == [1]
+    assert _kept_knowing_the_types(files, stats, pl.DataFrame({"k": [True]}), ["k"]) == [0, 1]
+    assert _kept_knowing_the_types(files, stats.drop("exact_type"), pl.DataFrame({"k": [True]}), ["k"]) == [0, 1]
+    # whole numbers beside whole numbers: ruled out by the bounds as before
+    assert _kept_knowing_the_types(files[:1], stats, pl.DataFrame({"k": [99]}), ["k"]) == []
+    assert _kept_knowing_the_types(files[:1], stats, pl.DataFrame({"k": [6]}), ["k"]) == [0]
 
 
 def _met(files, stats, incoming: pl.DataFrame) -> list:

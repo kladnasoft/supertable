@@ -82,6 +82,29 @@ class MirrorFormats:
         logger.info(f"[mirror] disabled {fmt} -> {out}")
         return out
 
+    #: The folder each format's mirrors are in, under a lake.
+    FOLDERS = ("delta", "iceberg", "parquet")
+
+    @staticmethod
+    def remove_table(super_table, table_name: str) -> int:
+        """Remove the mirrors of *table_name*; how many objects they were.
+
+        For a table that is dropped.  Its mirrors were left where they were:
+        the folder of a dropped table still held every row it had, for any
+        engine that read the mirror, and a table written to the name later
+        mirrored into a folder that had another table's files in it.  Every
+        format's folder is removed, enabled now or not: a mirror may have
+        been written while its format was.
+
+        Raises what the storage raises; the caller then keeps the table.
+        """
+        base = os.path.join(super_table.organization, super_table.super_name)
+        removed = 0
+        for folder in MirrorFormats.FOLDERS:
+            count = super_table.storage.delete_tree(os.path.join(base, folder, table_name))
+            removed += count if isinstance(count, int) else 0
+        return removed
+
     # ---------- mirroring (internal) ----------------------------------------
     @staticmethod
     def mirror_if_enabled(

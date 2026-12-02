@@ -39,6 +39,7 @@ from supertable.simple_table import (
     schema_is_of_the_files,
 )
 from supertable.utils.helper import columns_read_as_one, fold_column_name
+from supertable.utils.arrow_maps import _holds_a_map, _list_of, _maps_as_lists, _without_maps  # noqa: F401
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.processing import (
@@ -53,6 +54,11 @@ from supertable.processing import (
     identify_all_rowids,
     build_tombstone_file,
     reclaim_fully_dead_files,
+    rows_the_vector_hides,
+    vector_is_vouched_for,
+    mark_the_vector,
+    statistics_are_to_be_filled,
+    record_files_not_described,
     build_stats_file,
     extract_stats_rows,
     probe_ranges_from_df,
@@ -105,78 +111,245 @@ def _safe_json(obj):
             return "{}"
 
 
-def _list_of(arrow_type):
-    """How to make the kind of list *arrow_type* is of another value type, or
-    ``None`` when it is no list."""
-    types = pa.types
-    if types.is_fixed_size_list(arrow_type):
-        return lambda inner: pa.list_(inner, arrow_type.list_size)
-    if types.is_large_list(arrow_type):
-        return pa.large_list
-    if types.is_list(arrow_type):
-        return pa.list_
-    for is_one, make in (("is_large_list_view", "large_list_view"), ("is_list_view", "list_view")):
-        if getattr(types, is_one, lambda _t: False)(arrow_type):
-            return getattr(pa, make)
-    return None
-
-
-def _holds_a_map(arrow_type) -> bool:
-    """Whether *arrow_type* is a MAP or has one inside it."""
-    if pa.types.is_map(arrow_type):
+def _holds_a_decimal_of_256_bits(arrow_type) -> bool:
+    """Whether *arrow_type* is a DECIMAL of more than 38 digits or has one inside it."""
+    if pa.types.is_decimal256(arrow_type):
         return True
     if pa.types.is_struct(arrow_type):
-        return any(_holds_a_map(arrow_type.field(at).type) for at in range(arrow_type.num_fields))
-    return _list_of(arrow_type) is not None and _holds_a_map(arrow_type.value_type)
-
-
-def _without_maps(arrow_type):
-    """*arrow_type* with every MAP in it as what polars reads a map as: a
-    list of structs of a ``key`` and a ``value``."""
+        return any(_holds_a_decimal_of_256_bits(arrow_type.field(at).type)
+                   for at in range(arrow_type.num_fields))
     if pa.types.is_map(arrow_type):
-        return pa.list_(pa.struct([
-            pa.field("key", _without_maps(arrow_type.key_type), nullable=False),
-            pa.field("value", _without_maps(arrow_type.item_type)),
-        ]))
+        return (_holds_a_decimal_of_256_bits(arrow_type.key_type)
+                or _holds_a_decimal_of_256_bits(arrow_type.item_type))
+    return _list_of(arrow_type) is not None and _holds_a_decimal_of_256_bits(arrow_type.value_type)
+
+
+def _as_a_frame(data):
+    """*data*, as ``DataWriter.write`` is handed it, as a polars frame.
+
+    ``polars.from_arrow`` with the three things it does not do:
+
+    * A column without a name.  polars names it ``column_<position>``, and
+      the engine reads the empty name of a polars frame as ``C<position>``:
+      the write reported success, the table had a column the caller never
+      named, and a keyed write on ``""`` was then refused for a column that
+      "is not present".  A frame with such a column is refused.
+    * An Arrow DECIMAL of more than 38 digits (``decimal256``).  polars has
+      no such type and panicked over it, and a panic reaches Python as a
+      ``BaseException``: it went past every handler of the write.  It is
+      refused by name before polars sees it.
+    * Any other panic of polars over what it is handed (a NULL inside a
+      fixed-size list of a filtered table is one) is raised as the
+      ``ValueError`` every other refusal of a frame is.
+    """
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        for field in data.schema:
+            if field.name == "":
+                raise ValueError(
+                    "A column has no name. Every column of a table is read by its name; give it one.")
+            if _holds_a_decimal_of_256_bits(field.type):
+                raise ValueError(
+                    f"Column '{field.name}' is a DECIMAL of more than 38 digits ({field.type}). "
+                    "A table holds decimals of up to 38 digits; cast the column to one, or to text.")
+    try:
+        frame = polars.from_arrow(_maps_as_lists(data))
+    except BaseException as e:
+        if type(e).__name__ != "PanicException":
+            raise
+        raise ValueError(
+            f"The frame holds a column that cannot be taken ({str(e)[:200]}). "
+            "Cast it to a type a table holds before writing it."
+        ) from None
+    if isinstance(frame, polars.DataFrame) and "" in frame.columns:
+        raise ValueError(
+            "A column has no name. Every column of a table is read by its name; give it one.")
+    return frame
+
+
+#: The whole numbers of 128 bits polars has, where it has them.
+_WHOLE_NUMBERS_OF_128_BITS = tuple(
+    kind for kind in (getattr(polars, "Int128", None), getattr(polars, "UInt128", None))
+    if kind is not None)
+
+
+def _held_as_a_decimal(dtype):
+    """*dtype* with every 128-bit whole number in it as ``Decimal(38, 0)``;
+    *dtype* itself when it has none."""
+    if any(dtype == kind for kind in _WHOLE_NUMBERS_OF_128_BITS):
+        return polars.Decimal(38, 0)
+    if isinstance(dtype, polars.List):
+        inner = _held_as_a_decimal(dtype.inner)
+        return dtype if inner is dtype.inner else polars.List(inner)
+    if isinstance(dtype, polars.Array):
+        inner = _held_as_a_decimal(dtype.inner)
+        return dtype if inner is dtype.inner else polars.Array(inner, dtype.size)
+    if isinstance(dtype, polars.Struct):
+        fields = [(field, _held_as_a_decimal(field.dtype)) for field in dtype.fields]
+        if all(held is field.dtype for field, held in fields):
+            return dtype
+        return polars.Struct([polars.Field(field.name, held) for field, held in fields])
+    return dtype
+
+
+def _wide_whole_numbers_as_decimals(dataframe):
+    """*dataframe* with its 128-bit whole numbers (``Int128``, ``UInt128``,
+    alone or inside a list, an array or a struct) as ``Decimal(38, 0)``.
+
+    polars writes such a column as sixteen bytes with nothing that says they
+    are a number, and the engine reads what the file says: the write
+    succeeded, ``SELECT x`` returned ``b'\\x05\\x00...'`` for 5, and
+    ``WHERE x = 5`` and ``sum(x)`` were errors.  No file of the kind has
+    statistics either (Arrow refuses its footer).  ``DECIMAL(38, 0)`` is the
+    widest whole number the engine reads from a file, and what a result
+    holds a number past 64 bits as; it is what the column is stored as.
+
+    A value of more than 38 digits (from 10^38: such a column can hold up to
+    39) has no place in it, and the frame is refused with ``ValueError``
+    before anything is reserved or written.
+
+    A frame without such a column is asked nothing but its types.
+    """
+    wide = {}
+    for name, dtype in dataframe.schema.items():
+        held = _held_as_a_decimal(dtype)
+        if held is not dtype:
+            wide[name] = held
+    for name, held in wide.items():
+        column = dataframe.get_column(name)
+        try:
+            converted = column.cast(held)
+        except polars.exceptions.InvalidOperationError:
+            # A value that does not fit; or polars refusing the cast for
+            # another reason (an array of two dimensions with a NULL row is
+            # one).  The cast that makes a NULL of what does not fit tells
+            # them apart: it has made one exactly when a value did not fit.
+            try:
+                converted = column.cast(held, strict=False)
+            except polars.exceptions.PolarsError as refused:
+                raise ValueError(
+                    f"Column '{name}' holds 128-bit whole numbers that cannot be stored as "
+                    f"DECIMAL(38, 0), the widest whole number the engine reads: {refused}"
+                ) from None
+            if _nulls_under(converted) != _nulls_under(column):
+                raise ValueError(
+                    f"Column '{name}' holds a whole number of more than 38 digits. A 128-bit whole "
+                    "number is stored as DECIMAL(38, 0), the widest whole number the engine reads, "
+                    "and that holds 38 digits. Store the column as text, or as Float64 where a "
+                    "rounded number will do."
+                ) from None
+        dataframe = dataframe.with_columns(converted)
+    return dataframe
+
+
+def _refuse_beside_raw_128_bit_numbers(snapshot: dict, columns) -> None:
+    """Raise ``ValueError`` when the table's files hold one of *columns* as
+    the sixteen raw bytes a 128-bit whole number used to be written as.
+
+    Such a table was written before the writer stored these numbers as
+    ``DECIMAL(38, 0)``.  The engine reads its files' column as bytes, and
+    cannot read bytes and decimals as one column: a file of each kind in one
+    table makes every read of the column an error, and a keyed write on it
+    is refused by the join.  The table is left as it is instead.
+
+    Told by the type the snapshot's schema records for the column, which is
+    the type of its files for as long as no write of another type was taken.
+    """
+    try:
+        recorded = {fold_column_name(str(name)): str(kind)
+                    for name, kind in dict(snapshot.get("schema") or {}).items()}
+    except (TypeError, ValueError, AttributeError):
+        return
+    for name in columns:
+        was = recorded.get(fold_column_name(str(name)), "")
+        if "Int128" in was:
+            raise ValueError(
+                f"Column '{name}' is held by this table's files as raw 128-bit whole numbers "
+                f"({was}), written before such numbers were stored as DECIMAL(38, 0). The engine "
+                "reads those files' column as bytes and cannot read the two as one column. Write "
+                "the values to a column of another name, or write the table anew."
+            )
+
+
+def _nulls_under(series) -> int:
+    """How many NULLs *series* has among the values under its lists, arrays
+    and structs (a list that is NULL or empty counts as one)."""
+    dtype = series.dtype
+    if isinstance(dtype, polars.List):
+        return _nulls_under(series.explode())
+    if isinstance(dtype, polars.Array):
+        return _nulls_under(series.arr.explode())
+    if isinstance(dtype, polars.Struct):
+        return sum(_nulls_under(series.struct.field(field.name)) for field in dtype.fields)
+    return series.null_count()
+
+
+def _holds_a_time_in_nanoseconds(arrow_type) -> bool:
+    """Whether *arrow_type* is a time of day in nanoseconds or has one inside it."""
+    if pa.types.is_time64(arrow_type):
+        return arrow_type.unit == "ns"
+    if pa.types.is_struct(arrow_type):
+        return any(_holds_a_time_in_nanoseconds(arrow_type.field(at).type)
+                   for at in range(arrow_type.num_fields))
+    return _list_of(arrow_type) is not None and _holds_a_time_in_nanoseconds(arrow_type.value_type)
+
+
+def _times_in_microseconds(arrow_type):
+    """*arrow_type* with every time of day in it in microseconds."""
+    if pa.types.is_time64(arrow_type):
+        return pa.time64("us")
     if pa.types.is_struct(arrow_type):
         fields = [arrow_type.field(at) for at in range(arrow_type.num_fields)]
-        return pa.struct([pa.field(field.name, _without_maps(field.type), field.nullable)
+        return pa.struct([pa.field(field.name, _times_in_microseconds(field.type), field.nullable)
                           for field in fields])
     make = _list_of(arrow_type)
     if make is not None:
-        return make(_without_maps(arrow_type.value_type))
+        return make(_times_in_microseconds(arrow_type.value_type))
     return arrow_type
 
 
-def _maps_as_lists(data):
-    """*data* as ``DataWriter.write`` is handed it, with every Arrow MAP of a
-    pyarrow table or record batch turned into the list of key/value structs
-    polars reads a map as, by pyarrow.
+def _holds_a_time(dtype) -> bool:
+    """Whether the polars *dtype* is a time of day or has one inside it."""
+    if dtype == polars.Time:
+        return True
+    if isinstance(dtype, (polars.List, polars.Array)):
+        return _holds_a_time(dtype.inner)
+    if isinstance(dtype, polars.Struct):
+        return any(_holds_a_time(field.dtype) for field in dtype.fields)
+    return False
 
-    polars has no map type: ``polars.from_arrow`` reads ``map<k, v>`` as
-    ``list<struct<key: k, value: v>>``, and in doing so it takes a NULL map
-    for an empty one.  A table handed over with ``[[('a', 1)], [], None]``
-    was stored, and read back, as ``[[{a: 1}], [], []]``: the row that had
-    no map had an empty one, and ``m IS NULL`` was false for it.  So did a
-    NULL map inside a struct, a list or another map.  pyarrow makes the same
-    list of structs of a map and keeps which are NULL (the two are laid out
-    alike, and nothing is copied); the type polars then reads is the one it
-    always read, so a table's files do not change their type.
 
-    Anything else is handed back as it is: a table without a map (which is
-    asked nothing but its types), a polars frame, and whatever else
-    ``polars.from_arrow`` takes.
+def _refuse_times_finer_than_a_microsecond(dataframe) -> None:
+    """Raise ``ValueError`` for a frame that holds a time of day off the
+    microsecond.
+
+    A polars ``Time`` counts nanoseconds and is written so; the engine's
+    ``TIME`` counts microseconds, and reads the file's value cut to them.
+    ``00:00:00.000000001`` was stored, read back as ``00:00:00``, and
+    counted by ``WHERE t = TIME '00:00:00'`` beside the row that is
+    midnight, while a keyed write on ``t`` at midnight replaced that one row
+    only: the writer and a read took the same value for two keys.  (A time
+    of day a Python ``datetime.time`` can hold is on the microsecond, and is
+    what nearly every frame has.)
+
+    Whether a value would be cut is asked of Arrow: its cast to microseconds
+    refuses to lose one, in a list or a struct as well.  A frame without a
+    time of day is asked nothing but its types.
     """
-    if not isinstance(data, (pa.Table, pa.RecordBatch)):
-        return data
-    schema = data.schema
-    if not any(_holds_a_map(field.type) for field in schema):
-        return data
-    table = data if isinstance(data, pa.Table) else pa.Table.from_batches([data])
-    return table.cast(pa.schema(
-        [pa.field(field.name, _without_maps(field.type), field.nullable, field.metadata)
-         for field in schema],
-        metadata=schema.metadata))
+    for name, dtype in dataframe.schema.items():
+        if not _holds_a_time(dtype):
+            continue
+        column = dataframe.get_column(name).to_arrow()
+        if not _holds_a_time_in_nanoseconds(column.type):
+            continue
+        try:
+            column.cast(_times_in_microseconds(column.type))
+        except pa.ArrowInvalid:
+            raise ValueError(
+                f"Column '{name}' holds a time of day finer than a microsecond. The engine reads "
+                "a time of day to the microsecond: a read would return another value than was "
+                "written, and take for one time what a keyed write takes for two. Cut or round "
+                "the column to microseconds before writing it."
+            ) from None
 
 
 class DataWriter:
@@ -530,6 +703,13 @@ class DataWriter:
             return self.PUBLISHED_WITHOUT_THE_LOCK
         if published is None:
             raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from error
+        # Nothing was published, and the lock is released: whoever takes a
+        # created table back for this failure is told so
+        # (``_take_back_created_table``).
+        try:
+            error.supertable_lock_given_up = True
+        except Exception:   # noqa: BLE001 - an error that takes no attribute
+            pass
         raise error
 
     def _was_published(self, simple_name: str, snapshot_path: str, base_path, lp):
@@ -586,7 +766,7 @@ class DataWriter:
         return None
 
     def _take_back_created_table(self, simple_name: str, created_snapshot_path: str,
-                                 token, lp) -> None:
+                                 token, lp, lock_given_up: bool = False) -> None:
         """Remove the table a first write created, when that write has failed.
 
         A write to a name that is no table creates the table first: an empty
@@ -604,13 +784,24 @@ class DataWriter:
         this writer no longer has the lock of: there the empty table stays,
         as it always did.  Never raises: the failure being reported is the
         write's.
+
+        *lock_given_up*: this writer released the lock itself before it knew
+        that the write had failed (a commit that got no answer,
+        ``_settle_unanswered_commit``).  The script above then finds no lock
+        of this writer's and leaves the entry, and the empty table stayed.
+        It is removed while nobody holds the table's lock
+        (``RedisCatalog.remove_created_leaf_once_unlocked``).
         """
         org, sup = self.super_table.organization, self.super_table.super_name
         try:
             remove = getattr(self.catalog, "remove_created_leaf", None)
             if not callable(remove) or not token:
                 return
-            if remove(org, sup, simple_name, created_snapshot_path, token) is not True:
+            removed = remove(org, sup, simple_name, created_snapshot_path, token) is True
+            if not removed and lock_given_up:
+                unlocked = getattr(self.catalog, "remove_created_leaf_once_unlocked", None)
+                removed = callable(unlocked) and unlocked(org, sup, simple_name, created_snapshot_path) is True
+            if not removed:
                 return
             logger.info(lp("the table this write created is removed again: the write failed"))
             try:
@@ -619,6 +810,50 @@ class DataWriter:
                 pass                  # an unreferenced file, as any failed write leaves
         except Exception as e:   # noqa: BLE001 - the write's own failure is what is raised
             logger.warning(lp(f"the table this write created could not be removed: {e!s}"))
+
+    def _take_back_a_table_whose_creation_got_no_answer(self, simple_name: str, token, lp) -> None:
+        """Remove the table this write created when the creating call itself
+        failed.
+
+        The call that stores a new table's entry can take effect in Redis
+        and fail here (its reply lost on the way).  The writer then does not
+        know that it created a table, or with which snapshot, and the table
+        stayed: empty, never written to, under a name that was unknown before
+        the write and whose write had raised.
+
+        This writer holds the table's lock and found no table when it
+        began, so an entry that is there now and names a snapshot nothing was
+        ever written to came from that call.  It is read and removed by the
+        script that removes a created table (the lock and the path are
+        compared there).  Never raises.
+        """
+        org, sup = self.super_table.organization, self.super_table.super_name
+        try:
+            read = getattr(self.catalog, "get_own_leaf", None)
+            remove = getattr(self.catalog, "remove_created_leaf", None)
+            if not callable(read) or not callable(remove) or not token:
+                return
+            entry = read(org, sup, simple_name)
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                return
+            held = entry.get("payload")
+            if not isinstance(held, dict):
+                held = self.super_table.storage.read_json(entry["path"])
+            never_written_to = (
+                isinstance(held, dict) and not held.get("resources")
+                and not held.get("previous_snapshot") and not held.get("tombstone")
+                and int(held.get("snapshot_version") or 0) == 0 and int(entry.get("version") or 0) == 0)
+            if not never_written_to:
+                return
+            if remove(org, sup, simple_name, entry["path"], token) is not True:
+                return
+            logger.info(lp("the table this write created is removed again: its creation got no answer"))
+            try:
+                self.super_table.storage.delete(entry["path"])
+            except Exception:
+                pass                  # an unreferenced file, as any failed write leaves
+        except Exception as e:   # noqa: BLE001 - the write's own failure is what is raised
+            logger.warning(lp(f"the table this write may have created could not be looked for: {e!s}"))
 
     @staticmethod
     def _files_that_stay(snapshot: dict, removed) -> list:
@@ -667,6 +902,45 @@ class DataWriter:
         "timestamp": "Datetime",
         "binary":    "Binary",
     }
+
+    def _greatest_rowid_held(self, snapshot: dict, lp=None) -> int | None:
+        """The greatest row id the files and the deletion vector of
+        *snapshot* hold; ``None`` when they hold none.
+
+        For a snapshot that records no high-water mark.  The vector is asked
+        as well as the files: it can name a row whose file is gone, and a new
+        row given that id would be hidden by it.  Each file is asked for its
+        ``__rowid__`` column alone.  A file that cannot be read, or has no
+        such column, is passed over with a warning: what it holds is then not
+        known here, and a read of the table says what is wrong with it.
+        """
+        say = lp or (lambda message: message)
+        greatest = None
+        for resource in snapshot.get("resources") or []:
+            path = resource.get("file") if isinstance(resource, dict) else None
+            if not path:
+                continue
+            try:
+                frame = _read_parquet_safe(path, columns=[ROWID_COL])
+            except Exception as e:                                  # pragma: no cover
+                frame = None
+                logger.warning(say(f"the row ids of {path} could not be read: {e}"))
+            if frame is None or ROWID_COL not in frame.columns:
+                logger.warning(say(f"no row id could be read from {path}; it is passed over"))
+                continue
+            held = frame.get_column(ROWID_COL).max()
+            if held is not None and (greatest is None or int(held) > greatest):
+                greatest = int(held)
+        try:
+            vector = load_tombstone(snapshot.get("tombstone"), allow_cache=True)
+        except Exception as e:
+            vector = None
+            logger.warning(say(f"the deletion vector could not be read for its row ids: {e}"))
+        if vector is not None and ROWID_COL in vector.columns and vector.height:
+            held = vector.get_column(ROWID_COL).max()
+            if held is not None and (greatest is None or int(held) > greatest):
+                greatest = int(held)
+        return greatest
 
     def _reserve_rowids_above(self, simple_name: str, count: int, floor: int) -> tuple[int, bool]:
         """Reserve *count* contiguous row ids, all above *floor*.
@@ -1182,6 +1456,9 @@ class DataWriter:
         # The empty snapshot of a table this write creates: taken back should
         # the write fail (``_take_back_created_table``).
         created_snapshot_path = None
+        # Set while the table is being created, and until it is known whether
+        # this write created it.
+        creating = False
 
         try:
             logger.debug(lp(f"➡️ Starting write(overwrite_cols={overwrite_columns}, compression={compression_level}, newer_than={newer_than}, delete_only={delete_only})"))
@@ -1196,7 +1473,12 @@ class DataWriter:
             mark("access")
 
             # --- Convert input -------------------------------------------------
-            dataframe: DataFrame = polars.from_arrow(_maps_as_lists(data))
+            given = _as_a_frame(data)
+            dataframe: DataFrame = _wide_whole_numbers_as_decimals(given)
+            # The columns that came as 128-bit whole numbers.
+            made_decimals = [] if dataframe is given else [
+                name for name, dtype in given.schema.items() if dataframe.schema[name] != dtype]
+            del given
             incoming_rows = dataframe.height
             incoming_columns = dataframe.width
             mark("convert")
@@ -1303,7 +1585,16 @@ class DataWriter:
             except TableNotFoundError:
                 # Explicit table creation: first write to a new name. Logged
                 # because creating a table is a material event, not a detail.
+                if delete_only:
+                    # A delete of rows of a name that is no table has nothing
+                    # to delete, and creates nothing.  It used to create the
+                    # table first: an empty one, without a schema, which a
+                    # read then refused ("No parquet files and no declared
+                    # schema") where the name had been unknown.
+                    logger.info(lp("table does not exist: a delete has nothing to delete, and creates none"))
+                    return (incoming_columns, 0, 0, 0)
                 logger.info(lp("table does not exist → creating it (first write)"))
+                creating = True
                 simple_table = SimpleTable(
                     self.super_table, simple_name, create_if_missing=True,
                 )
@@ -1311,11 +1602,20 @@ class DataWriter:
                 # object that created it (and not another writer meanwhile).
                 created = getattr(simple_table, "created_snapshot_path", None)
                 created_snapshot_path = created if isinstance(created, str) else None
+                creating = False
             last_simple_table, last_simple_table_path = simple_table.get_simple_table_snapshot()
+            # Whether the table's deletion vector is one this writer vouches
+            # for (``processing.vector_is_vouched_for``): asked now, of the
+            # snapshot as it was read.
+            vector_vouched_for = vector_is_vouched_for(last_simple_table)
             # The version of the catalog entry that snapshot was read from: the
             # commit names it, and Redis publishes only over that very entry.
             base_entry_version = getattr(simple_table, "snapshot_entry_version", None)
             mark("snapshot")
+
+            # --- A column the table's files hold as raw 128-bit numbers --------
+            if made_decimals:
+                _refuse_beside_raw_128_bit_numbers(last_simple_table, made_decimals)
 
             # --- Row ids above every id the table has handed out ---------------
             # The ids were reserved from the Redis counter before the lock.
@@ -1329,8 +1629,26 @@ class DataWriter:
             # below the mark for no fault at all, when another writer reserved
             # later and committed first.  It is given up the same way: which of
             # the two it is cannot be told from here.)
+            #
+            # A snapshot that records no mark (it was written before the mark
+            # was, or a delete has since recorded 0 for it) says nothing about
+            # the ids its rows have.  The counter was then believed as it was:
+            # with the counter lost as well, the rows of an append were
+            # numbered from 1 again, beside rows that had those ids, and the
+            # delete of one hid the other.  The mark of such a table is taken
+            # from what it holds, once: this write records it.
             if not delete_only and incoming_rows > 0:
                 _mark = row_identity.snapshot_watermark(last_simple_table)
+                if not _mark and (last_simple_table.get("resources")
+                                  or tombstone_parts(last_simple_table.get("tombstone"))):
+                    _held = self._greatest_rowid_held(last_simple_table, lp)
+                    mark("rowid_mark_from_files")
+                    if _held is not None:
+                        _mark = max(_held, _mark or 0)
+                        logger.info(lp(
+                            f"the snapshot of '{simple_name}' records no row-id high-water mark; "
+                            f"the greatest row id its files and deletion vector hold is {_mark}"
+                        ))
                 if _mark is not None and start_rowid <= _mark:
                     start_rowid, _behind = self._reserve_rowids_above(
                         simple_name, incoming_rows, _mark)
@@ -1623,12 +1941,23 @@ class DataWriter:
                 deleted = new_delete_pairs.height
                 if delete_all:
                     # Every row the table has: the rows of its files, less the
-                    # ones the vector already names.
+                    # ones of them the vector already hides.  That is not the
+                    # vector's height: a pair that names a file the table no
+                    # longer lists hides no row of it
+                    # (``rows_the_vector_hides``).
+                    _hidden = int(last_simple_table.get("tombstone_rows", 0) or 0)
+                    if _hidden and prev_tombstone_path:
+                        if prev_dv_df is None:
+                            prev_dv_df = load_tombstone(
+                                prev_tombstone_path, allow_cache=True, required=True,
+                                profiler=profiler)
+                        _hidden = rows_the_vector_hides(
+                            prev_dv_df, last_simple_table.get("resources") or [], profiler=profiler)
                     deleted = max(0, sum(
                         int(r.get("rows") or 0)
                         for r in (last_simple_table.get("resources") or [])
                         if isinstance(r, dict)
-                    ) - int(last_simple_table.get("tombstone_rows", 0) or 0))
+                    ) - _hidden)
                 mark("identify_deletes")
                 logger.debug(lp(
                     f"step[deletes]: tombstoning {deleted} live row(s) this write "
@@ -1773,6 +2102,8 @@ class DataWriter:
                             tombstone_dir=tombstone_dir,
                             compression_level=compression_level,
                             profiler=profiler,
+                            named_by_this_write=new_delete_pairs,
+                            names_are_true=vector_vouched_for,
                         )
                     )
                     if reclaimed_files:
@@ -1939,6 +2270,10 @@ class DataWriter:
                 #    and its row count.
                 last_simple_table["tombstone"] = tombstone_path
                 last_simple_table["tombstone_rows"] = tombstone_rows
+                # This write added only pairs of its own to the vector, each
+                # naming the file its row was read from: the vector is
+                # vouched for as it was before.
+                mark_the_vector(last_simple_table, vector_vouched_for)
                 # Seed the in-process cache so the NEXT write's carry-forward read
                 # (prev_dv_df above) is a pure memory hit.  The frame is the fresh
                 # build/reclaim result when this write changed the vector, else the
@@ -2080,6 +2415,9 @@ class DataWriter:
                 new_stats_rows = extract_stats_rows(
                     new_data_files, profiler=profiler, footer_md_cache=footer_md_cache
                 )
+                # A write goes on describing the files an earlier one left
+                # without statistics, where the snapshot says there are some.
+                _not_described: list = []
                 stats_path, combined_stats_df = build_stats_file(
                     stats_dir=stats_dir,
                     prev_stats_path=last_simple_table.get("stats_file"),
@@ -2088,7 +2426,10 @@ class DataWriter:
                     compression_level=compression_level,
                     profiler=profiler,
                     surviving=lambda: self._files_that_stay(last_simple_table, sunset_files),
+                    fill=statistics_are_to_be_filled(last_simple_table),
+                    left_out=_not_described,
                 )
+                record_files_not_described(last_simple_table, _not_described[-1] if _not_described else None)
                 stats_rows = (
                     combined_stats_df.height
                     if combined_stats_df is not None
@@ -2343,10 +2684,18 @@ class DataWriter:
 
                 result_tuple = (total_columns, total_rows, inserted, deleted)
 
-        except Exception as e:
+        except BaseException as e:
+            # Whatever ended the write.  This caught ``Exception`` only: a
+            # first write ended by Ctrl-C, or by a panic of the frame library
+            # (which reaches Python as a ``BaseException``), left the empty
+            # table it had created.
             logger.error(lp(f"write() failed: {e!s}"))
             if created_snapshot_path:
-                self._take_back_created_table(simple_name, created_snapshot_path, token, lp)
+                self._take_back_created_table(
+                    simple_name, created_snapshot_path, token, lp,
+                    lock_given_up=getattr(e, "supertable_lock_given_up", False) is True)
+            elif creating:
+                self._take_back_a_table_whose_creation_got_no_answer(simple_name, token, lp)
             raise
         finally:
             # Release per-simple lock first
@@ -2601,6 +2950,8 @@ class DataWriter:
             )
             # As in ``write``: the commit publishes only over this entry.
             base_entry_version = getattr(simple_table, "snapshot_entry_version", None)
+            # As in ``write``: asked of the snapshot as it was read.
+            vector_vouched_for = vector_is_vouched_for(last_simple_table)
             table_config = self._get_table_config(simple_name)
             files_before = len(last_simple_table.get("resources") or [])
             result["files_before"] = files_before
@@ -2810,6 +3161,8 @@ class DataWriter:
                         tombstone_after_df.height
                         if tombstone_after_df is not None else 0
                     )
+                    # What the drain left is pairs of the vector as it was.
+                    mark_the_vector(last_simple_table, vector_vouched_for)
 
                 # Carry forward + extend the external column-statistics parquet
                 # for the compacted file set: drop rows of every sunset file and
@@ -2822,6 +3175,7 @@ class DataWriter:
                 new_stats_rows = extract_stats_rows(
                     new_data_files, footer_md_cache=footer_md_cache,
                 )
+                _not_described: list = []
                 stats_path, combined_stats_df = build_stats_file(
                     stats_dir=stats_dir,
                     prev_stats_path=last_simple_table.get("stats_file"),
@@ -2830,7 +3184,10 @@ class DataWriter:
                     compression_level=compression_level,
                     surviving=lambda: self._files_that_stay(last_simple_table, all_sunset),
                     verify=True,
+                    fill=statistics_are_to_be_filled(last_simple_table),
+                    left_out=_not_described,
                 )
+                record_files_not_described(last_simple_table, _not_described[-1] if _not_described else None)
                 last_simple_table["stats_file"] = stats_path
                 last_simple_table["stats_rows"] = (
                     combined_stats_df.height
@@ -3088,6 +3445,22 @@ class DataWriter:
         self._refuse_columns_a_read_takes_for_one(dataframe.columns)
         if overwrite_columns and not all(col in dataframe.columns for col in overwrite_columns):
             raise ValueError("Some overwrite columns are not present in the dataset")
+        # A write that stores rows gives each its own ``__rowid__`` and
+        # ``__timestamp__``, whatever the frame holds under those names.  As
+        # a key or a version of such a write the column therefore matched
+        # nothing: an "upsert" keyed on ``__rowid__`` inserted every row
+        # again, beside the row it was meant to replace, and said so only in
+        # its counts.  (A delete stores nothing, and is keyed on a row id as
+        # on any column: it deletes the row of that id.)
+        if not delete_only:
+            for name in list(overwrite_columns or []) + ([newer_than] if isinstance(newer_than, str) else []):
+                if name in (ROWID_COL, TIMESTAMP_COL):
+                    raise ValueError(
+                        f"'{name}' is given to every row by the writer, whatever the frame holds under "
+                        "that name, so a write keyed on it or versioned by it matches no row. Key the "
+                        "write on a column of the frame's own; to remove rows by their row id, send a "
+                        "delete (delete_only=True)."
+                    )
         # delete_only with no overwrite_columns is the delete-all path (tombstone
         # every existing row); with overwrite_columns it deletes the matches.
         if newer_than is not None:
@@ -3097,3 +3470,7 @@ class DataWriter:
                 raise ValueError(f"newer_than column '{newer_than}' is not present in the dataset")
             if not overwrite_columns:
                 raise ValueError("newer_than requires overwrite_columns to be set")
+        # A delete stores nothing, and has to be able to name what a file
+        # written before holds.
+        if not delete_only:
+            _refuse_times_finer_than_a_microsecond(dataframe)

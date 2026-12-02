@@ -169,11 +169,17 @@ def test_a_text_bound_the_writer_cut_is_a_bound_and_not_a_value():
     assert (row["min_is_exact"], row["max_is_exact"]) == (False, False)
 
 
-def test_a_short_text_bound_is_a_value():
+def test_a_short_lower_text_bound_is_a_value():
+    """The upper one was said to be one as well.  The writer moves the upper
+    bound of a long text up to a text that can be short, and the footer does
+    not say that it did
+    (``test_a_bound_is_called_a_value_only_where_it_is_one.py``)."""
     row = _row(pl.Series(["apple", "pear"]))
 
     assert (row["min_string"], row["max_string"]) == ("apple", "pear")
-    assert (row["min_is_exact"], row["max_is_exact"]) == (True, True)
+    assert (row["min_is_exact"], row["max_is_exact"]) == (True, False)
+    one = _row(pl.Series(["apple", "apple"]))
+    assert (one["min_is_exact"], one["max_is_exact"]) == (True, True)
 
 
 def test_a_column_without_footer_statistics_has_no_count_of_nulls():

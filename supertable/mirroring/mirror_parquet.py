@@ -77,6 +77,14 @@ def _list_co_located_paths(storage, table_files_dir: str) -> Set[str]:
 
     Tries storage.ls -> storage.listdir -> storage.list_files (StorageInterface
     canonical method) so that standard backends always succeed.
+
+    Raises when the folder cannot be listed.  The failure used to be taken
+    for an empty folder: nothing was then known to be obsolete, the files of
+    the new snapshot were copied in beside every file of the last one, and
+    the mirror held the rows a delete had just taken out beside the rows
+    that stayed (a table of 1, 3, 4 mirrored as 1, 1, 2, 3, 3, 4, 4), with
+    nothing logged.  A mirror that cannot be listed is not written: the last
+    one stays as it is, and the caller reports the failure.
     """
     rels: Set[str] = set()
     try:
@@ -88,12 +96,13 @@ def _list_co_located_paths(storage, table_files_dir: str) -> Set[str]:
         elif hasattr(storage, "list_files"):
             # StorageInterface canonical listing method
             entries = storage.list_files(table_files_dir, "*") or []
-        for p in entries:
-            fn = p.rstrip("/").split("/")[-1]
-            if fn:
-                rels.add("/".join(("files", fn)))
-    except Exception:
-        pass
+    except Exception as e:
+        raise RuntimeError(
+            f"the folder of the Parquet mirror could not be listed ({table_files_dir}): {e}") from e
+    for p in entries:
+        fn = p.rstrip("/").split("/")[-1]
+        if fn:
+            rels.add("/".join(("files", fn)))
     return rels
 
 
@@ -162,6 +171,7 @@ def write_parquet_table(super_table, table_name: str, simple_snapshot: Dict[str,
         return
 
     # Delete obsolete co-located files (physically remove unused parquet from the mirror folder)
+    left: List[str] = []
     for rp in to_remove:
         rel = rp
         if rel.startswith("abfss://"):
@@ -176,8 +186,21 @@ def write_parquet_table(super_table, table_name: str, simple_snapshot: Dict[str,
                 if super_table.storage.exists(alt_abs):
                     abs_path = alt_abs
             super_table.storage.delete(abs_path)
+        except FileNotFoundError:
+            pass                    # gone already: what was wanted
         except Exception as e:
+            left.append(rel)
             logger.warning(f"[mirror][parquet] failed to delete obsolete {rel}: {e}")
+
+    if left:
+        # The mirror is every file in its folder: one that is obsolete and
+        # still there is rows the table no longer has, served beside the
+        # ones it does.  That was a warning under a write that reported the
+        # mirror written; it is the mirror step's failure.  The next write
+        # removes what is obsolete then.
+        raise RuntimeError(
+            f"{len(left)} obsolete file(s) could not be removed from the Parquet mirror of "
+            f"'{table_name}'; until they are, it holds rows the table no longer has")
 
     logger.info(
         f"[mirror][parquet] updated '{table_name}' (files now={len(current_paths)}, removed={len(to_remove)})"

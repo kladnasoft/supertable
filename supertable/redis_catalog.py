@@ -506,6 +506,35 @@ redis.call('DEL', KEYS[1])
 return 1
 """
 
+    # The same entry, removed by a writer that has given its lock up: one
+    # whose commit got no answer releases the lock first, so that a commit
+    # still on its way finds the lock gone, and only then learns that nothing
+    # was published.  The script above then leaves the entry (the token holds
+    # no lock), and the empty table stayed.  Here it is removed while NOBODY
+    # holds the table's lock and it still names the snapshot it was created
+    # with: no writer is building on it (a writer reads a table's snapshot
+    # under the lock, and commits only while it still has it), and a writer
+    # that comes later finds no table and creates its own.
+    #
+    #   KEYS  leaf, lock
+    #   ARGV  the path of the snapshot the entry was created with
+    #   ->    1 removed, 0 left as it is
+    _LUA_LEAF_REMOVE_CREATED_UNLOCKED = """
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+  return 0
+end
+local ok, obj = pcall(cjson.decode, cur)
+if not ok or type(obj) ~= 'table' or obj['path'] ~= ARGV[1] then
+  return 0
+end
+redis.call('DEL', KEYS[1])
+return 1
+"""
+
     # ------------- RBAC Lua scripts ------------- #
 
     _LUA_RBAC_BUMP_META = """
@@ -778,6 +807,7 @@ return generation
         self._leaf_commit_fenced = self.r.register_script(self._LUA_LEAF_COMMIT_FENCED)
         self._leaf_create = self.r.register_script(self._LUA_LEAF_CREATE)
         self._leaf_remove_created = self.r.register_script(self._LUA_LEAF_REMOVE_CREATED)
+        self._leaf_remove_created_unlocked = self.r.register_script(self._LUA_LEAF_REMOVE_CREATED_UNLOCKED)
 
         # Distributed locking (delegates to supertable.locking.redis_lock)
         self._locker = RedisLocking(self.r)
@@ -1262,6 +1292,23 @@ return generation
             )
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] remove_created_leaf error: {e}")
+            raise
+        return int(removed or 0) == 1
+
+    def remove_created_leaf_once_unlocked(self, org: str, sup: str, simple: str, path: str) -> bool:
+        """Remove the entry a first write created, for a writer that has
+        given its lock up: only while nobody holds the table's lock and the
+        entry still names *path*, the empty snapshot it was created with.
+        Returns whether it was removed.  Raises ``redis.RedisError`` when
+        Redis could not be asked.
+        """
+        try:
+            removed = self._leaf_remove_created_unlocked(
+                keys=[RK.meta_leaf(org, sup, simple), RK.lock_leaf(org, sup, simple)],
+                args=[path],
+            )
+        except redis.RedisError as e:
+            logger.error(f"[redis-catalog] remove_created_leaf_once_unlocked error: {e}")
             raise
         return int(removed or 0) == 1
 
@@ -2266,13 +2313,21 @@ return generation
             try:
                 obj = json.loads(raw)
                 simple = k.rsplit("meta:leaf:doc:", 1)[-1]
-                yield {
+                item = {
                     "simple": simple,
                     "version": int(obj.get("version", -1)),
                     "ts": int(obj.get("ts", 0)),
                     "path": obj.get("path", ""),
                     "payload": obj.get("payload"),
                 }
+                # A share's row filter or column list written on the entry
+                # itself, where no read takes them from, is handed on so that
+                # the read can be refused (``DataEstimator``): left out here,
+                # nothing said the entry had carried one.
+                for name in ("_row_filter", "_allowed_columns"):
+                    if obj.get(name) not in (None, ""):
+                        item[name] = obj[name]
+                yield item
             except Exception:
                 continue
 

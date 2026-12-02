@@ -534,6 +534,15 @@ class SimpleTable:
         simple_table_folder = os.path.join(
             self.super_table.organization, self.super_table.super_name, self.identity, self.simple_name
         )
+        # The table's mirrors go first: they are copies of its rows, and a
+        # mirror left behind is the dropped table still being served to
+        # whoever reads the mirror.  A failure raises like the wipe below,
+        # with the table and its pointer still in place.
+        from supertable.mirroring.mirror_formats import MirrorFormats
+
+        mirrored = MirrorFormats.remove_table(self.super_table, self.simple_name)
+        if mirrored:
+            logger.info(f"Deleted Table (mirrors): {self.simple_name} ({mirrored} object(s) removed)")
         removed = self.storage.delete_tree(simple_table_folder)
 
         # Storage is provably gone — only now is it safe to drop the pointer.

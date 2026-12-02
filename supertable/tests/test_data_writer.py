@@ -2058,6 +2058,10 @@ class TestWriteAutoCompaction:
             "resources": _small_resources(100),
             "tombstone": "/d/tombstone/dv.parquet",
             "tombstone_rows": 50,
+            # As every snapshot the writer makes: without the mark, the
+            # table's files and its vector are asked for the row ids they
+            # hold before a row is numbered, which reads the vector too.
+            "rowid_high_watermark": 5_000,
         }
         mock_simple = MagicMock(data_dir="/d")
         mock_simple.get_simple_table_snapshot.return_value = (snap, "/p")

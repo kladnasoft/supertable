@@ -23,6 +23,7 @@ Here: what a table holds before and after each of those, as a read returns it.
 """
 from __future__ import annotations
 
+import importlib
 import os
 import uuid
 
@@ -34,6 +35,8 @@ from supertable.data_reader import DataReader, engine
 from supertable.data_writer import DataWriter
 from supertable.simple_table import SimpleTable
 from supertable.super_table import SuperTable
+
+data_writer = importlib.import_module("supertable.data_writer")
 
 ORG = "kladna-soft"
 ROLE = "superadmin"
@@ -177,10 +180,15 @@ def test_the_merge_a_write_makes_takes_such_files(lake):
 
 
 @pytest.mark.skipif(not hasattr(pl, "Int128"), reason="this polars has no 128-bit whole numbers")
-def test_a_table_of_128_bit_whole_numbers_takes_keyed_writes_and_is_compacted(lake):
+def test_a_table_of_128_bit_whole_numbers_takes_keyed_writes_and_is_compacted(lake, monkeypatch):
     """Arrow refuses such a file whole, footer and all, so every read of it
     raised: the table could be appended to and queried, and no row of it
-    could be replaced or deleted."""
+    could be replaced or deleted.
+
+    The writer stores a 128-bit whole number as DECIMAL(38, 0) now, and no
+    file of the kind comes from it any more; the table here is written as
+    the writer wrote it before that."""
+    monkeypatch.setattr(data_writer, "_wide_whole_numbers_as_decimals", lambda frame: frame)
     lake.configure(max_memory_chunk_size=16 * 1024 * 1024)
     wide = pl.Int128
 

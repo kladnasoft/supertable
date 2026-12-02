@@ -1407,6 +1407,7 @@ class DuckDBEngine:
             rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
             logger.debug(f"{log_prefix}[duckdb.stream] {executing_query}")
             result = cursor.execute(executing_query)
+            unsigned = _columns_typed_uhugeint(result)
             reader = (result.to_arrow_reader(rows)
                       if hasattr(result, "to_arrow_reader")
                       else result.fetch_record_batch(rows))
@@ -1415,7 +1416,7 @@ class DuckDBEngine:
                 views=created_views, dv_keys=acquired_dv_keys,
                 cache=tombstones, tables=created_tables,
                 kept_views=kept_views, keeper=keeper,
-                lease=lease,
+                lease=lease, unsigned=unsigned,
             )
         except Exception as e:
             if (type(e).__name__ == "PermissionException"
@@ -1703,6 +1704,17 @@ class DuckDBEngine:
         }
 
 
+def _columns_typed_uhugeint(result) -> tuple:
+    """The positions of the columns of *result* (a cursor that ran a query)
+    that DuckDB typed UHUGEINT.  Arrow is handed such a column as
+    ``decimal128(38, 0)``, as it is a HUGEINT, so only DuckDB can say."""
+    try:
+        return tuple(position for position, column in enumerate(result.description or ())
+                     if str(column[1]) == "UHUGEINT")
+    except Exception:
+        return ()
+
+
 class StreamHandle:
     """An open Arrow stream plus everything that must outlive it.
 
@@ -1718,8 +1730,12 @@ class StreamHandle:
 
     def __init__(self, reader, cursor, connection, views, dv_keys, cache,
                  tables=None, kept_views=None, keeper=None, kept_broken=False,
-                 lease=None):
+                 lease=None, unsigned=()):
         self.reader = reader
+        #: The positions of the result's columns that DuckDB typed UHUGEINT.
+        #: Arrow is handed them as signed decimals, and nothing in its schema
+        #: says so (``arrow_result``: a value from 2**127 is refused).
+        self.unsigned = tuple(unsigned or ())
         self._cursor = cursor
         self._con = connection
         self._views = views
@@ -1749,6 +1765,11 @@ class StreamHandle:
         #: The batch ``_prepare`` peeked to settle the schema, held so the
         #: first consumer receives it rather than it being consumed twice.
         self._pending = None
+        #: The same batch as the engine gave it, for ``batches_as_read``.
+        self._pending_as_read = None
+        #: The whole-number decimal columns of a stream that hands them over
+        #: as they are: each batch is asked whether its values fit their type.
+        self._decimals_as_read = ()
         # Guards cancel/close against each other. Without it a watcher thread
         # can call interrupt() on a cursor the main thread has already closed,
         # which is a use-after-free in DuckDB's C++ layer and aborts the
@@ -1783,6 +1804,21 @@ class StreamHandle:
             return None
         return self._prepare()[0]
 
+    @property
+    def schema_as_read(self):
+        """The schema the engine gave the result, before any type of it is
+        settled: what ``batches_as_read`` yields."""
+        if self.reader is None:
+            return None
+        return self.reader.schema
+
+    def _refuse_too_wide(self, batch, positions, refuse) -> None:
+        """Ask *refuse* (of ``arrow_result``) about the columns of *batch*
+        at *positions*."""
+        for position in positions:
+            if 0 <= position < batch.num_columns:
+                refuse(batch.column(position), batch.schema.names[position])
+
     def _prepare(self):
         """Settle the declared schema, from the first batch. ``(schema, cast)``.
 
@@ -1804,7 +1840,8 @@ class StreamHandle:
         if self._schema_cache is not None:
             return self._schema_cache
 
-        from supertable.engine.arrow_result import normalize_arrow_schema
+        from supertable.engine.arrow_result import (
+            normalize_arrow_schema, refuse_more_digits_than_held, refuse_unsigned_past_the_sign)
 
         raw = self.reader.schema
         normalized, changed = normalize_arrow_schema(raw, for_pandas=False)
@@ -1813,13 +1850,16 @@ class StreamHandle:
             return self._schema_cache
 
         try:
-            self._pending = next(iter(self.reader))
+            self._pending = self._pending_as_read = next(iter(self.reader))
         except StopIteration:
             # No rows: nothing can contradict the normalized schema, and an
             # empty result still needs its columns to have the right types.
             self._schema_cache = (normalized, True)
             return self._schema_cache
 
+        # Before anything is cast: 2**128 - 1 reaches here as -1, and that
+        # fits every type.
+        self._refuse_too_wide(self._pending, self.unsigned, refuse_unsigned_past_the_sign)
         conformed = self._conform(self._pending, normalized)
         if conformed is None:
             # A value outside int64. Advertise what DuckDB gave us and leave
@@ -1828,6 +1868,12 @@ class StreamHandle:
                 "[duckdb.stream] scale-zero decimal exceeds int64; "
                 "streaming the raw decimal type"
             )
+            import pyarrow as pa
+
+            self._decimals_as_read = tuple(
+                position for position, field in enumerate(raw)
+                if pa.types.is_decimal(field.type) and field.type.scale == 0)
+            self._refuse_too_wide(self._pending, self._decimals_as_read, refuse_more_digits_than_held)
             self._schema_cache = (raw, False)
         else:
             self._pending = conformed
@@ -1838,21 +1884,53 @@ class StreamHandle:
         """Yield record batches until exhausted, then release resources.
 
         Every batch matches :attr:`schema`, because a consumer that builds a
-        frame from ``(batches, schema)`` — which is what ``materialize`` does —
-        fails outright if a batch disagrees with it.
+        frame from ``(batches, schema)`` fails outright if a batch disagrees
+        with it.
         """
+        return self._read(as_read=False)
+
+    def batches_as_read(self):
+        """Yield every batch as the engine gave it (:attr:`schema_as_read`),
+        then release resources as ``batches`` does.
+
+        For a consumer that holds the whole result before it uses it
+        (``arrow_result.materialize``): it settles each column's type on all
+        of the column's values, where ``batches`` has to settle it on the
+        first batch.  A result whose first whole number past 2**63 lay in a
+        later batch was an error through ``execute`` for that reason, and an
+        answer when its rows came in another order.
+        """
+        return self._read(as_read=True)
+
+    def _read(self, as_read: bool):
         if self.reader is None:
             return
+        from supertable.engine.arrow_result import (
+            refuse_more_digits_than_held, refuse_types_no_result_holds, refuse_unsigned_past_the_sign)
+
         failed = None
         try:
-            target, cast_needed = self._prepare()
-            if self._pending is not None:
-                batch, self._pending = self._pending, None
-                self.rows_streamed += batch.num_rows
-                yield batch
+            # A column of a type that has no form outside the engine is
+            # refused before a batch of it is handed on.
+            refuse_types_no_result_holds(self.reader.schema)
+            if as_read:
+                target, cast_needed = None, False
+                first = self._pending_as_read
+            else:
+                target, cast_needed = self._prepare()
+                first = self._pending
+            self._pending = self._pending_as_read = None
+            if first is not None:
+                self.rows_streamed += first.num_rows
+                yield first
             for batch in self.reader:
                 self.rows_streamed += batch.num_rows
+                if as_read:
+                    yield batch
+                    continue
+                self._refuse_too_wide(batch, self.unsigned, refuse_unsigned_past_the_sign)
                 if not cast_needed:
+                    self._refuse_too_wide(batch, self._decimals_as_read, refuse_more_digits_than_held)
                     yield batch
                     continue
                 conformed = self._conform(batch, target)

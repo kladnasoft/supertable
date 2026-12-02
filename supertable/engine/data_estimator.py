@@ -134,6 +134,36 @@ def get_missing_columns(
 _A_ZONE_IN_A_TYPE = re.compile(r"time_zone=(?!None)")
 
 
+#: What a linked share's catalog entry carries to narrow a read of it: a row
+#: filter, and the list of the columns that may be read.
+SHARE_NARROWS_BY = ("_row_filter", "_allowed_columns")
+
+
+def share_markers_a_read_does_not_take(leaf, taken) -> List[str]:
+    """Where the catalog entry *leaf* carries a share's row filter or column
+    list outside *taken*, the snapshot a read takes its files from.
+
+    A read takes the two from that snapshot and from nowhere else: the
+    entry's payload when the payload holds the snapshot, the snapshot file
+    the entry names otherwise.  Written on the entry itself, or in a payload
+    that holds no snapshot, they were not seen, and the read returned the
+    whole table (``odata/policy`` meanwhile read the filter from the payload
+    whatever else it held, and reported a filter that was not applied).  The
+    library writes them in neither place; a read that finds one there is
+    refused, because what it was to be narrowed by cannot be applied.
+    """
+    if not isinstance(leaf, dict):
+        return []
+    found: List[str] = []
+    payload = leaf.get("payload")
+    for name in SHARE_NARROWS_BY:
+        if leaf.get(name) not in (None, ""):
+            found.append(f"{name} on the catalog entry itself")
+        if isinstance(payload, dict) and payload is not taken and payload.get(name) not in (None, ""):
+            found.append(f"{name} in a payload that holds no snapshot")
+    return found
+
+
 class DataEstimator:
     """
     Estimates which files will be read for a query and validates read access.
@@ -191,6 +221,11 @@ class DataEstimator:
         # share row filter from here, so one read is one snapshot; see
         # ``estimate`` for why a second catalog read cannot be used for them.
         self.resolved_snapshots: Dict[Tuple[str, str], Dict] = {}
+        # (super_name, simple_name) -> where that table's catalog entry
+        # carries a share's row filter or column list outside the snapshot a
+        # read takes them from (``share_markers_a_read_does_not_take``).  The
+        # reader refuses such a read.
+        self.share_markers_not_taken: Dict[Tuple[str, str], List[str]] = {}
 
     def _schema_to_dict(self, schema_obj) -> Dict[str, str]:
         """Normalize schema representations into a {name: type} dict."""
@@ -505,15 +540,19 @@ class DataEstimator:
         for it in items:
             if not it.get("path"):
                 continue
-            snapshots.append(
-                {
-                    "table_name": it["simple"],
-                    "last_updated_ms": int(it.get("ts", 0)),
-                    "path": it["path"],
-                    "version": it['version'],
-                    "payload": it.get("payload"),
-                }
-            )
+            entry = {
+                "table_name": it["simple"],
+                "last_updated_ms": int(it.get("ts", 0)),
+                "path": it["path"],
+                "version": it['version'],
+                "payload": it.get("payload"),
+            }
+            # What a share narrows a read by, written on the entry itself
+            # (``share_markers_a_read_does_not_take``).
+            for name in SHARE_NARROWS_BY:
+                if it.get(name) not in (None, ""):
+                    entry[name] = it[name]
+            snapshots.append(entry)
         return snapshots
 
     def _collect_snapshots_from_redis(self, organization, super_name) -> List[Dict]:
@@ -946,6 +985,7 @@ class DataEstimator:
         # Filled below, per table; emptied first so a second estimate() on this
         # object cannot hand out the snapshots of the first.
         self.resolved_snapshots = {}
+        self.share_markers_not_taken = {}
         # The lakes found by this call, and by no call before it.
         self._roots_read = set()
         reflection_file_size = 0        # projected (selected-column) bytes — routing
@@ -992,6 +1032,10 @@ class DataEstimator:
                     if not (isinstance(current_snapshot_data, dict) and isinstance(
                             current_snapshot_data.get("resources"), list)):
                         current_snapshot_data = super_table.read_simple_table_snapshot(current_snapshot_path)
+                    not_taken = share_markers_a_read_does_not_take(snapshot, current_snapshot_data)
+                    if not_taken:
+                        self.share_markers_not_taken.setdefault(
+                            (super_name, simple_name), []).extend(not_taken)
 
                     current_version = current_snapshot_data.get("snapshot_version", 0)
                     current_schema = self._schema_to_dict(current_snapshot_data.get("schema", {}))
