@@ -111,25 +111,34 @@ class SnapshotSupersededError(LockLostError):
     Nothing was published.  A ``LockLostError``, because it is the same
     refusal for the same reason and is answered the same way: the write can be
     made again, and is then built from the snapshot that is current.
+
+    *built_from_no_table*: the snapshot was the first of a table that did not
+    exist, to be published over nothing, and an entry was there: the table
+    was created in between.
     """
 
     def __init__(self, organization: str, super_name: str, simple_name: str,
-                 expected_version=None, found_version=None):
+                 expected_version=None, found_version=None, built_from_no_table: bool = False):
+        built_from = ("no table" if built_from_no_table
+                      else f"entry version {expected_version}")
+        found = (f"an entry of version {found_version}" if built_from_no_table
+                 else f"{found_version}")
         RuntimeError.__init__(
             self,
             f"Table changed during write, refusing to publish snapshot: "
             f"{organization}/{super_name}/{simple_name} "
-            f"(built from entry version {expected_version}, found {found_version})"
+            f"(built from {built_from}, found {found})"
         )
         self.organization = organization
         self.super_name = super_name
         self.simple_name = simple_name
         self.expected_version = expected_version
         self.found_version = found_version
+        self.built_from_no_table = built_from_no_table
 
     def __reduce__(self):
         return (type(self), (self.organization, self.super_name, self.simple_name,
-                             self.expected_version, self.found_version))
+                             self.expected_version, self.found_version, self.built_from_no_table))
 
 
 class CommitOutcomeUnknownError(RuntimeError):

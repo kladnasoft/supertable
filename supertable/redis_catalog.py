@@ -250,6 +250,30 @@ def validate_username(username: str) -> None:
 # any new key must be added to redis_keys.py first.
 
 
+
+def _as_a_tables_first_commit(leaf_script: str, version_read: str = "") -> str:
+    """*leaf_script* (one of the two that store a table's entry), storing
+    the entry as the first commit to a table has always left it: version 1.
+
+    A table used to be created before its first write, with an entry of
+    version 0 that named an empty snapshot, and the first commit stored
+    version 1 over it.  A table that comes into being with its first commit
+    has the same entry after it: the same lines store it, with the version
+    given instead of counted from an entry that is not there.
+
+    *version_read*: the lines of *leaf_script* that read the version of the
+    entry that is there, when it has them as a text of their own.  They are
+    left out: there is no entry to read.
+    """
+    counted = "local new_version = old_version + 1"
+    if leaf_script.count(counted) != 1:
+        raise AssertionError("the leaf script does not count its version where it did")
+    if version_read:
+        if leaf_script.count(version_read + counted) != 1:
+            raise AssertionError("the leaf script does not read its version where it did")
+        return leaf_script.replace(version_read + counted, "local new_version = 1")
+    return leaf_script.replace(counted, "local new_version = 1")
+
 class RedisCatalog:
     """
     Redis-backed catalog for SuperTable:
@@ -400,7 +424,8 @@ return doc['version']
     #   KEYS  leaf, root, lock
     #   ARGV  payload JSON, snapshot path, now in ms, lock token ('' = no
     #         check), the version of the leaf the snapshot was built from
-    #         ('' = no check), '1' to store the leaf without its payload
+    #         ('' = no check), '1' to store the leaf without its payload,
+    #         '1' for the first snapshot of a table that does not exist
     #   ->    {1, leaf version, root version}, or, with nothing written:
     #         {0}: the lock key does not hold the token
     #         {2, leaf version}: the leaf is not at the version given
@@ -417,6 +442,20 @@ return doc['version']
     # Everything that can fail to be read is read before the first write: the
     # lock, the root (once more than the root script needs, for this reason)
     # and the leaf.  So an error leaves both documents as they were.
+    #
+    # The first snapshot of a table that does not exist (the seventh
+    # argument).  A table used to be created before its first write: an
+    # entry of version 0 naming an empty snapshot (``_LUA_LEAF_CREATE``
+    # below), which the first commit then replaced.  A write that failed in
+    # between left that entry where it could not take it back: an empty table
+    # under a name that was unknown before a write that had raised.  Such a
+    # write now stores nothing until it commits, and commits here: the entry
+    # is stored only where the table has none (the answer is {2, the version
+    # found} otherwise, as for any snapshot built from an entry that is no
+    # longer the table's), and it is stored as the first commit always left
+    # it, version 1 (``_as_a_tables_first_commit``).  An entry that holds an
+    # empty text is no entry, as it is none to the creating script.  The
+    # version in the fifth argument is not looked at then.
     _LUA_LEAF_COMMIT_FENCED = (
         "local function commit_leaf(KEYS, ARGV)\n"
         + _LUA_LEAF_PAYLOAD_CAS_SET
@@ -430,6 +469,12 @@ return doc['version']
         + "local function version_of_leaf(key)\n"
         + _LUA_LEAF_OLD_VERSION
         + "return old_version\nend\n"
+        + "local function first_leaf(KEYS, ARGV)\n"
+        + _as_a_tables_first_commit(_LUA_LEAF_PAYLOAD_CAS_SET, _LUA_LEAF_OLD_VERSION)
+        + "\nend\n"
+        + "local function first_leaf_path(KEYS, ARGV)\n"
+        + _as_a_tables_first_commit(_LUA_LEAF_CAS_SET)
+        + "\nend\n"
         + """
 local token = ARGV[4]
 if token and token ~= '' then
@@ -437,16 +482,30 @@ if token and token ~= '' then
     return {0}
   end
 end
-local built_from = ARGV[5]
-if built_from and built_from ~= '' then
-  local found = version_of_leaf(KEYS[1])
-  if found ~= tonumber(built_from) then
-    return {2, found}
+local over_nothing = ARGV[7] == '1'
+if over_nothing then
+  local cur = redis.call('GET', KEYS[1])
+  if cur and cur ~= '' then
+    return {2, version_of_leaf(KEYS[1])}
+  end
+else
+  local built_from = ARGV[5]
+  if built_from and built_from ~= '' then
+    local found = version_of_leaf(KEYS[1])
+    if found ~= tonumber(built_from) then
+      return {2, found}
+    end
   end
 end
 redis.call('GET', KEYS[2])
 local leaf_version
-if ARGV[6] == '1' then
+if over_nothing then
+  if ARGV[6] == '1' then
+    leaf_version = first_leaf_path({KEYS[1]}, {ARGV[2], ARGV[3]})
+  else
+    leaf_version = first_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
+  end
+elseif ARGV[6] == '1' then
   leaf_version = commit_leaf_path({KEYS[1]}, {ARGV[2], ARGV[3]})
 else
   leaf_version = commit_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
@@ -456,14 +515,16 @@ return {1, leaf_version, root_version}
 """
     )
 
-    # The first entry of a table, stored only when the table has none.
+    # The entry of an empty table, stored only when the table has none.
     #
-    # A table is created by its first writer: an empty snapshot and the entry
-    # that names it.  The entry was stored by the leaf script above, which
-    # replaces whatever is there.  A writer that had found no entry, lost its
-    # lock, and stored its empty one after another writer had created the
-    # table and committed to it, put an empty table in place of that commit.
-    # Stored only over nothing, an entry that came in between stands.
+    # A table made ahead of its first write (``SimpleTable`` by itself; the
+    # writer used to make one at every first write, and now creates the table
+    # with its commit, see above): an empty snapshot and the entry that names
+    # it.  The entry was stored by the leaf script above, which replaces
+    # whatever is there.  A writer that had found no entry, lost its lock, and
+    # stored its empty one after another writer had created the table and
+    # committed to it, put an empty table in place of that commit.  Stored
+    # only over nothing, an entry that came in between stands.
     #
     #   KEYS  leaf
     #   ARGV  payload JSON, snapshot path, now in ms
@@ -481,7 +542,10 @@ return commit_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
 """
     )
 
-    # The entry a first write created, removed again when that write failed.
+    # The entry of a table made ahead of its first write, removed again.  It
+    # was what a writer did when its first write had failed, while it created
+    # its table before it wrote; no write calls this now, there being nothing
+    # of a failed first write to remove.
     # Only by the writer that holds the table's lock, and only while the entry
     # still names the empty snapshot it was created with: compared and removed
     # in one script, so that neither an entry another writer has since
@@ -1184,6 +1248,7 @@ return generation
             lock_token: Optional[str] = None,
             expected_version: Optional[int] = None,
             path_only: bool = False,
+            over_nothing: bool = False,
     ) -> Tuple[int, int]:
         """Publish a table's new snapshot in one round trip: lock, leaf, root.
 
@@ -1212,6 +1277,15 @@ return generation
         ``set_leaf_path_cas`` does: the way a snapshot is published that the
         entry cannot hold.  *payload* is not looked at then.
 
+        *over_nothing*: the snapshot is the first of a table that does not
+        exist, built from no entry.  It is published only where the table
+        has no entry, and that publication is what creates the table: the
+        entry is stored at version 1, as the first commit to a table has
+        always left it.  Raises ``SnapshotSupersededError``, with nothing
+        written, when an entry is there (another writer created the table,
+        or this very commit went through before and is sent again).
+        *expected_version* is not looked at then.
+
         Raises ``LeafPayloadNotStorable`` (a ``redis.ResponseError``), with
         nothing sent, for a payload holding a number that is not finite, as
         ``set_leaf_payload_cas`` does; any other ``redis.RedisError`` is logged
@@ -1224,12 +1298,12 @@ return generation
         if lock_token and self._locker.is_known_lost(lock_key, lock_token):
             raise LockLostError(org, sup, simple)
         payload_json = "" if path_only else self._leaf_payload_text(payload)
-        built_from = "" if expected_version is None else int(expected_version)
+        built_from = "" if expected_version is None or over_nothing else int(expected_version)
         try:
             reply = self._leaf_commit_fenced(
                 keys=[RK.meta_leaf(org, sup, simple), RK.meta_root(org, sup), lock_key],
                 args=[payload_json, path, int(now_ms or _now_ms()), lock_token or "",
-                      built_from, "1" if path_only else ""],
+                      built_from, "1" if path_only else "", "1" if over_nothing else ""],
             )
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] commit_leaf_and_bump_root error: {e}")
@@ -1242,7 +1316,8 @@ return generation
             if int(reply[0]) == 2 and len(reply) == 2:
                 raise SnapshotSupersededError(
                     org, sup, simple,
-                    expected_version=expected_version, found_version=int(reply[1]),
+                    expected_version=None if over_nothing else expected_version,
+                    found_version=int(reply[1]), built_from_no_table=bool(over_nothing),
                 )
         raise redis.ResponseError(f"unexpected reply from the commit script: {reply!r}")
 
@@ -1278,7 +1353,9 @@ return generation
 
     def remove_created_leaf(self, org: str, sup: str, simple: str, path: str,
                             lock_token: str) -> bool:
-        """Remove the entry a first write created, when that write has failed.
+        """Remove the entry of a table made ahead of its first write (an
+        empty table, as ``create_leaf_if_absent`` stores one).  No write calls
+        it: a first write creates its table with its commit.
 
         Removed only if *lock_token* holds the table's lock and the entry
         still names *path*, the empty snapshot it was created with; both are
@@ -1296,8 +1373,8 @@ return generation
         return int(removed or 0) == 1
 
     def remove_created_leaf_once_unlocked(self, org: str, sup: str, simple: str, path: str) -> bool:
-        """Remove the entry a first write created, for a writer that has
-        given its lock up: only while nobody holds the table's lock and the
+        """Remove the entry of a table made ahead of its first write, for a
+        caller that holds no lock: only while nobody holds the table's lock and the
         entry still names *path*, the empty snapshot it was created with.
         Returns whether it was removed.  Raises ``redis.RedisError`` when
         Redis could not be asked.

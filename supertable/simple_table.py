@@ -361,6 +361,14 @@ class SimpleTable:
             one reads the catalog as always.  Honoured with
             ``create_if_missing=False`` only: whether to create a table is
             still decided by the existence check (``leaf_exists``).
+        at_first_commit: With ``create_if_missing=True``, for a writer:
+            a table that does not exist is not created here.  Nothing is
+            stored, in Redis or on storage; the object stands for a table
+            that is to come into being with the first snapshot published
+            for it (``to_be_created``), and hands out the snapshot of a
+            table without files to build that one from
+            (``get_simple_table_snapshot``).  A table that exists is opened
+            as always.
     """
 
     def __init__(
@@ -370,6 +378,7 @@ class SimpleTable:
         *,
         create_if_missing: bool = True,
         keep_leaf: bool = False,
+        at_first_commit: bool = False,
     ):
         self.super_table = super_table
         self.identity = "tables"
@@ -386,6 +395,9 @@ class SimpleTable:
         )
         self.data_dir = os.path.join(self.simple_dir, "data")
         self.snapshot_dir = os.path.join(self.simple_dir, "snapshots")
+        # Set for a table that does not exist and is to be created by the
+        # first snapshot published for it (``at_first_commit``).
+        self.to_be_created = False
 
         # Fast path: if meta:leaf exists, don't touch storage
         if keep_leaf and not create_if_missing:
@@ -409,11 +421,10 @@ class SimpleTable:
         ):
             return
 
-        # Read-only opt-out: refuse to bootstrap as a side effect. The
-        # writer leaves the default so the first write to a new table
-        # naturally creates it; readers opt out so a query against a
-        # missing name fails fast rather than materializing an empty
-        # table.
+        # Read-only opt-out: refuse to bootstrap as a side effect. Readers
+        # opt out so a query against a missing name fails fast rather than
+        # materializing an empty table. (The writer asks for a table that
+        # its first commit creates, below.)
         if not create_if_missing:
             raise TableNotFoundError(
                 self.super_table.organization,
@@ -421,7 +432,36 @@ class SimpleTable:
                 simple_name,
             )
 
+        if at_first_commit:
+            # A writer's first write to this name.  The table used to be
+            # created here: an empty snapshot and the catalog entry that
+            # names it, before the write had written anything.  A write that
+            # then failed had to take the table back, and could not when it
+            # had no way to: the process had died, or Redis had stopped
+            # answering after the creating call.  The empty table stayed,
+            # under a name that was unknown before a write that had failed.
+            # Now nothing is stored until the write publishes its snapshot,
+            # and the entry that publication stores is the table's first.
+            self.to_be_created = True
+            return
+
         self.init_simple_table()
+
+    def _snapshot_of_no_files(self) -> Dict[str, Any]:
+        """The snapshot of this table before anything was written to it."""
+        return {
+            "simple_name": self.simple_name,
+            "location": self.simple_dir,
+            "snapshot_version": 0,
+            "last_updated_ms": int(datetime.now().timestamp() * 1000),
+            "previous_snapshot": None,
+            "schema": [],
+            "resources": [],
+            "tombstone": None,
+            "tombstone_rows": 0,
+            "stats_file": None,
+            "stats_rows": 0,
+        }
 
     def init_simple_table(self) -> None:
         """
@@ -442,19 +482,7 @@ class SimpleTable:
         # Bootstrap leaf pointer in Redis (version=0, empty initial snapshot)
         initial_snapshot_file = generate_filename(alias=self.identity)
         new_simple_path = os.path.join(self.snapshot_dir, initial_snapshot_file)
-        snapshot_data = {
-            "simple_name": self.simple_name,
-            "location": self.simple_dir,
-            "snapshot_version": 0,
-            "last_updated_ms": int(datetime.now().timestamp() * 1000),
-            "previous_snapshot": None,
-            "schema": [],
-            "resources": [],
-            "tombstone": None,
-            "tombstone_rows": 0,
-            "stats_file": None,
-            "stats_rows": 0,
-        }
+        snapshot_data = self._snapshot_of_no_files()
         self.storage.write_json(new_simple_path, snapshot_data)
 
         # The entry that names it (version 0), stored only when the table has
@@ -464,8 +492,10 @@ class SimpleTable:
         #
         # ``created_snapshot_path`` is that snapshot when this object created
         # the table, and ``None`` when it did not (an entry was there, or the
-        # catalog cannot say): a writer whose first write fails takes back
-        # only a table that is its own.
+        # catalog cannot say).  The writer took back, by it, a table of its
+        # own whose first write had failed; it no longer creates a table
+        # ahead of its commit (``at_first_commit``), and this is for a caller
+        # that makes one.
         now_ms = int(datetime.now().timestamp() * 1000)
         org, sup = self.super_table.organization, self.super_table.super_name
         self.created_snapshot_path = None
@@ -561,7 +591,18 @@ class SimpleTable:
         Read the current heavy snapshot via the Redis leaf pointer.
 
         If the Redis leaf stores a snapshot payload, use it to avoid storage reads.
+
+        For a table that is to be created by its first commit
+        (``to_be_created``) nothing is read: the snapshot is that of a table
+        without files, and its path is ``None``: it is in no file, and it was
+        read from no entry (``snapshot_entry_version`` is ``None``).  The
+        snapshot built from it is published over nothing
+        (``RedisCatalog.commit_leaf_and_bump_root(over_nothing=True)``).
         """
+        if self.__dict__.get("to_be_created"):
+            self.snapshot_entry_version = None
+            return self._snapshot_of_no_files(), None
+
         # The entry this object was opened with (``keep_leaf``), used once.
         ptr = self.__dict__.pop("_opened_leaf", None)
         if ptr is None:
@@ -724,7 +765,10 @@ class SimpleTable:
                 version, which says that nothing is known.
         """
         p = profiler or get_null_profiler()
-        if last_snapshot is not None and last_snapshot_path is not None:
+        if last_snapshot is not None and (
+                last_snapshot_path is not None or self.__dict__.get("to_be_created")):
+            # (A table that is to be created has a snapshot to build from and
+            # no file of it: its first snapshot has no previous one.)
             last_simple_table = last_snapshot
             last_simple_table_path = last_snapshot_path
         else:

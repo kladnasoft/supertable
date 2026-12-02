@@ -130,9 +130,12 @@ def _any_of_the_three_steps(trips) -> bool:
 
 
 class _OpenedAsItWas(SimpleTable):
-    """A table opened the way every caller but ``DataWriter.write`` opens it."""
+    """A table opened the way every caller but ``DataWriter.write`` opens it:
+    its entry asked for and then read, and a table that does not exist
+    created there and then, before the write has written anything."""
 
-    def __init__(self, super_table, simple_name, *, create_if_missing=True, keep_leaf=False):
+    def __init__(self, super_table, simple_name, *, create_if_missing=True, keep_leaf=False,
+                 at_first_commit=False):
         super().__init__(super_table, simple_name, create_if_missing=create_if_missing)
 
 
@@ -360,19 +363,22 @@ def test_the_entry_is_read_once_in_a_write_and_never_asked_for(lake):
         assert trips.count(COMMIT) == 1 and not _any_of_the_three_steps(trips)
 
 
-def test_a_first_write_asks_once_and_then_creates_the_table_as_before(lake):
+def test_a_first_write_asks_once_and_then_creates_the_table_with_its_commit(lake):
+    """Nothing is stored for the table before the commit: it used to be
+    created at the open (an entry for an empty table, and its snapshot read
+    back), and stayed when the write failed where it could not be taken
+    back."""
     _result, trips = lake.write(_rows(0))
 
     start = trips.index("SET lock:leaf:doc:orders")
-    assert trips[start + 1:start + 9] == [
+    assert trips[start + 1:start + 6] == [
         "GET meta:root", "GET meta:leaf:doc:orders",        # the open: there is no entry
         "GET meta:root", "EXISTS meta:leaf:doc:orders",     # the creating open confirms it
-        "EVALSHA meta:leaf:doc:orders",                     # the empty table's entry
-        "GET meta:root", "GET meta:leaf:doc:orders",        # its snapshot
-        COMMIT,
+        COMMIT,                                             # and the commit creates the table
     ]
+    assert "EVALSHA meta:leaf:doc:orders" not in trips, "no entry for an empty table"
     assert lake.read() == _expected(range(3))
-    assert lake.in_redis()["entry_version"] == 1
+    assert lake.in_redis()["entry_version"] == 1, "the entry a first commit always left"
 
 
 def test_a_write_still_reports_both_timings_of_its_commit(lake, monkeypatch):
@@ -476,10 +482,12 @@ def test_the_same_writes_both_ways_leave_the_same_everything(hermetic_fakeredis,
     assert by_step["a write that widens the schema"]["redis"]["schema"].get("note") == "String"
     assert by_step["a compaction"]["redis"]["files"] == 1
     assert now[-1]["rows"] == _expected([20, 21, 22])
-    # ten round trips fewer on a table that exists, eight on the write that
-    # creates it, six on a compaction (which opens its table as it did)
+    # ten round trips fewer on a table that exists, eleven on the write that
+    # creates it (three of them the entry of an empty table and the two
+    # reads of its snapshot, which a first write no longer makes), six on a
+    # compaction (which opens its table as it did)
     fewer = {after["step"]: before["trips"] - after["trips"] for before, after in zip(was, now)}
-    assert fewer.pop("the first write") == 8
+    assert fewer.pop("the first write") == 11
     assert fewer.pop("a compaction") == 6
     assert set(fewer.values()) == {10}
 

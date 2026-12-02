@@ -629,8 +629,163 @@ def test_a_compaction_published_without_the_lock_leaves_the_mirrors_too(lake, mo
 
 
 # ---------------------------------------------------------------------------
-# A table is created over nothing, and taken back only by the writer whose it is
+# A table comes into being with its first commit
 # ---------------------------------------------------------------------------
+#
+# A first write used to create its table before it wrote anything: an entry
+# of version 0 for an empty table, which the commit then replaced, and which
+# the writer took back when the write failed.  Now the commit is what creates
+# the table: it publishes over nothing, and only over nothing.  What became of
+# such a commit is told the same way as of any other.
+
+def _table_files(lake, folder: str) -> list:
+    import os
+    path = os.path.join(os.environ["SUPERTABLE_HOME"], ORG, lake.sup, "tables", TABLE, folder)
+    return sorted(os.listdir(path)) if os.path.isdir(path) else []
+
+
+@pytest.fixture
+def new_lake(lake):
+    """A lake no table was written to, whose Redis knows the commit script.
+
+    The client sends a script by its hash and, to a Redis that has not seen
+    it, sends it again in full: a sending that ran nothing.  Every other test
+    here has written to its table before the write it watches, so the script
+    is known by then; the write watched here is the lake's first."""
+    lake.quietly(lambda: lake.client.script_load(RedisCatalog._LUA_LEAF_COMMIT_FENCED))
+    return lake
+
+
+def test_a_first_commit_whose_answer_was_lost_is_in_once(new_lake):
+    lake = new_lake
+    lake.state["on_commit"] = _in_turn(_runs_and_its_answer_is_lost, None)
+
+    result = lake.write(_rows(0))
+
+    lake.state["on_commit"] = None
+    assert result[2:] == (3, 0) and lake.state["sent"] == 2
+    assert lake.read() == _expected(0), "once"
+    assert lake.entry()["version"] == 1, "the second sending found the table there and wrote nothing"
+    assert lake.lock() is None
+
+
+def test_a_first_commit_lost_on_the_way_is_sent_again_and_creates_the_table(new_lake):
+    lake = new_lake
+    lake.state["on_commit"] = _in_turn(_lost_on_the_way, _lost_on_the_way, None)
+
+    result = lake.write(_rows(0))
+
+    lake.state["on_commit"] = None
+    assert result[2:] == (3, 0) and lake.state["sent"] == 3
+    assert lake.read() == _expected(0) and lake.entry()["version"] == 1
+
+
+def test_a_first_commit_that_never_gets_through_leaves_no_table(new_lake):
+    """It left the empty table the write had created, where the lock had
+    been given up before the writer learned that nothing was published."""
+    lake = new_lake
+    lake.state["on_commit"] = _lost_on_the_way
+
+    with pytest.raises(redis.exceptions.TimeoutError):
+        lake.write(_rows(0))
+
+    lake.state["on_commit"] = None
+    assert lake.state["sent"] == DataWriter._COMMIT_ATTEMPTS
+    assert lake.entry() is None and lake.lock() is None
+    assert lake.write(_rows(0))[2:] == (3, 0)
+    assert lake.read() == _expected(0), "once"
+
+
+def test_a_first_commit_that_ran_and_was_never_answered_is_a_write_that_succeeded(new_lake):
+    lake = new_lake
+    lake.state["on_commit"] = _runs_and_its_answer_is_lost
+
+    result = lake.write(_rows(0))
+
+    lake.state["on_commit"] = None
+    assert result[2:] == (3, 0)
+    assert lake.read() == _expected(0) and lake.entry()["version"] == 1
+
+
+def test_a_first_commit_that_another_writer_built_on_is_a_write_that_succeeded(new_lake):
+    """The commit created the table and its answer was lost; the lock ran
+    out, and another writer read the new table and committed on top.  The
+    table's entry then names that writer's snapshot.  This write's snapshot
+    was built from no snapshot, so there is none to stop at on the way back:
+    the table's snapshots are followed to the first, which is this one."""
+    lake = new_lake
+    other = lake.another_writer()
+
+    def on_commit(number, send):
+        if number == 1:
+            send()                                        # the table is created, and nobody is told
+
+            def the_other_writes():
+                lake.client.delete(lake.lock_key)         # the lock ran out
+                lake.write(_rows(100), other)
+                lake.write(_rows(200), other)
+            lake.quietly(the_other_writes)
+            raise NO_ANSWER
+        return send()
+
+    lake.state["on_commit"] = on_commit
+    result = lake.write(_rows(0))
+    lake.state["on_commit"] = None
+
+    assert result[2:] == (3, 0), "a write that succeeded"
+    assert lake.read() == _expected(0, 100, 200), "its rows once, and the other writer's"
+
+
+def test_a_first_commit_that_was_not_in_when_another_writer_created_the_table_is_a_lost_lock(new_lake):
+    """The same, with the first sending lost on the way: the table the entry
+    names was created by the other writer, and nothing of this write is in
+    it."""
+    lake = new_lake
+    other = lake.another_writer()
+
+    def on_commit(number, send):
+        if number == 1:
+            def the_other_writes():
+                lake.client.delete(lake.lock_key)
+                lake.write(_rows(100), other)
+                lake.write(_rows(200), other)
+            lake.quietly(the_other_writes)
+            raise NO_ANSWER
+        return send()
+
+    lake.state["on_commit"] = on_commit
+    with pytest.raises(LockLostError):
+        lake.write(_rows(0))
+    lake.state["on_commit"] = None
+
+    assert lake.read() == _expected(100, 200)
+    assert lake.entry()["version"] == 2
+
+
+def test_a_first_commit_is_refused_over_a_table_that_appeared_under_its_lock(new_lake):
+    """The lock is still this writer's, and an entry is there that was not
+    when it began (stored by something that takes no lock: a table made by
+    hand, a restore).  The commit publishes over nothing only, so it writes
+    nothing; the write made again is built from the table that is there."""
+    lake = new_lake
+    from supertable.simple_table import SimpleTable
+
+    def on_commit(number, send):
+        if number == 1:
+            lake.quietly(lambda: SimpleTable(lake.writer.super_table, TABLE))   # an empty table, as it was made
+            lake.state["appeared"] = lake.entry()
+        return send()
+
+    lake.state["on_commit"] = on_commit
+    with pytest.raises(SnapshotSupersededError) as refused:
+        lake.write(_rows(0))
+    lake.state["on_commit"] = None
+
+    assert "built from no table, found an entry of version 0" in str(refused.value)
+    assert lake.state["appeared"]["version"] == 0 and lake.entry() == lake.state["appeared"], "untouched"
+    assert lake.write(_rows(0))[2:] == (3, 0)
+    assert lake.read() == _expected(0) and lake.entry()["version"] == 1
+
 
 def _fail_the_data_write(monkeypatch):
     from supertable.storage.local_storage import LocalStorage
@@ -644,10 +799,26 @@ def _fail_the_data_write(monkeypatch):
     monkeypatch.setattr(LocalStorage, "write_bytes", fail)
 
 
-def test_a_first_writer_that_lost_its_lock_does_not_remove_the_table(lake, monkeypatch):
-    """Its first write fails after the lock went to another writer, who has
-    read the empty table and is writing to it.  The entry was removed under
-    that writer, whose commit then found no table."""
+def test_a_first_write_that_fails_has_stored_nothing_for_its_table(lake, monkeypatch):
+    """No entry, and no snapshot of an empty table either: there was one,
+    written before the write had done anything, and it stayed with the entry
+    whenever the entry could not be taken back."""
+    _fail_the_data_write(monkeypatch)
+    with pytest.raises(OSError):
+        lake.write(_rows(0))
+    monkeypatch.undo()
+
+    assert lake.entry() is None and lake.lock() is None
+    assert _table_files(lake, "snapshots") == []
+    assert lake.write(_rows(0))[2:] == (3, 0) and lake.read() == _expected(0)
+    assert len(_table_files(lake, "snapshots")) == 1
+
+
+def test_a_first_writer_that_lost_its_lock_leaves_nothing_under_the_writer_that_took_it(lake, monkeypatch):
+    """Its first write fails after the lock went to another writer.  It used
+    to have an empty table there by then, which the other writer was reading
+    and which this one must not remove under it.  Now it has nothing there,
+    before or after."""
     from supertable.storage.local_storage import LocalStorage
     other = lake.another_writer()
     real = LocalStorage.write_bytes
@@ -666,47 +837,44 @@ def test_a_first_writer_that_lost_its_lock_does_not_remove_the_table(lake, monke
         lake.write(_rows(0))
     monkeypatch.undo()
 
-    assert seen["entry"]["version"] == 0 and lake.entry() == seen["entry"], "the table is still there"
+    assert seen == {"entry": None} and lake.entry() is None
+    assert lake.lock() == b"another-writer" or lake.lock() == "another-writer", "the other writer's lock is not released"
     lake.client.delete(lake.lock_key)
     assert lake.write(_rows(100), other)[2:] == (3, 0)
     assert lake.read() == _expected(100)
 
 
-def test_a_first_writer_does_not_take_back_a_table_another_writer_created(lake, monkeypatch):
-    """Found no table, lost the lock, and by the time it creates the table
-    another writer has created it and written rows.  Its own write then
-    fails.  The table is the other writer's, rows and all."""
-    from supertable.simple_table import SimpleTable
+def test_a_first_writer_does_not_replace_a_table_another_writer_created(lake, monkeypatch):
+    """Found no table, lost the lock, and by the time it commits another
+    writer has created the table and written rows.  The commit is refused,
+    and the table is the other writer's, rows and all."""
     from supertable.storage.local_storage import LocalStorage
     other = lake.another_writer()
-    real_init, real_write = SimpleTable.init_simple_table, LocalStorage.write_bytes
+    real_write = LocalStorage.write_bytes
     done = {}
 
-    def init_after_the_other(table):
-        if not done:
+    def the_other_writes_first(storage, path, value):
+        if "/data/" in path and not done:
             done["once"] = True
-            lake.quietly(lambda: lake.client.delete(lake.lock_key))
-            lake.write(_rows(100), other)
-            done["the other has written"] = True
-        return real_init(table)
 
-    def fail_the_first_writers(storage, path, value):
-        if "/data/" in path and done.get("the other has written"):
-            raise OSError("no space left")
+            def the_other_writes():
+                lake.client.delete(lake.lock_key)
+                lake.write(_rows(100), other)
+            lake.quietly(the_other_writes)
         return real_write(storage, path, value)
 
-    monkeypatch.setattr(SimpleTable, "init_simple_table", init_after_the_other)
-    monkeypatch.setattr(LocalStorage, "write_bytes", fail_the_first_writers)
-    with pytest.raises(OSError):
+    monkeypatch.setattr(LocalStorage, "write_bytes", the_other_writes_first)
+    with pytest.raises(LockLostError):
         lake.write(_rows(0))
     monkeypatch.undo()
 
-    assert lake.entry()["version"] == 1, "the other writer's commit, not an empty table in its place"
+    assert lake.entry()["version"] == 1, "the other writer's commit"
     assert lake.read() == _expected(100)
 
 
 def test_a_table_is_not_created_over_one_that_is_there(lake):
-    """The entry of a new table is stored only over nothing."""
+    """The entry of a table made ahead of its first write (by a caller other
+    than the writer) is stored only over nothing."""
     from supertable.simple_table import SimpleTable
     lake.write(_rows(0))
     before = lake.entry()
@@ -719,18 +887,16 @@ def test_a_table_is_not_created_over_one_that_is_there(lake):
     assert lake.read() == _expected(0)
 
 
-def test_the_snapshot_file_stays_when_the_entry_does(lake, monkeypatch):
-    """Removed with the entry, and only with it: an entry that is left names
-    a file that is there."""
-    import os
-    monkeypatch.setattr(lake.writer.catalog, "remove_created_leaf",
-                        lambda *a, **k: (_ for _ in ()).throw(redis.exceptions.ConnectionError("gone")))
-    _fail_the_data_write(monkeypatch)
-    with pytest.raises(OSError):
-        lake.write(_rows(0))
-    monkeypatch.undo()
+def test_a_table_made_ahead_of_its_first_write_is_written_to_as_before(lake):
+    """An empty table that is there (made by an earlier release's first
+    write that failed, or by a caller that makes tables) is opened and
+    committed to as any table is."""
+    from supertable.simple_table import SimpleTable
+    lake.quietly(lambda: SimpleTable(lake.writer.super_table, TABLE))
+    assert lake.entry()["version"] == 0 and lake.entry()["payload"]["resources"] == []
 
-    entry = lake.entry()
-    assert entry is not None and entry["version"] == 0
-    assert os.path.exists(os.path.join(os.environ["SUPERTABLE_HOME"], entry["path"]))
-    assert lake.write(_rows(0))[2:] == (3, 0) and lake.read() == _expected(0)
+    assert lake.write(_rows(0))[2:] == (3, 0)
+
+    held = lake.entry()
+    assert held["version"] == 1 and isinstance(held["payload"]["previous_snapshot"], str)
+    assert lake.read() == _expected(0)

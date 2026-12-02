@@ -12,7 +12,7 @@ from supertable import DataWriter
 writer = DataWriter(super_name="warehouse", organization="acme")
 ```
 
-Construction creates the SuperTable if it is missing. The first write can also create a missing SimpleTable after access checks and lock acquisition.
+Construction creates the SuperTable if it is missing. The first write to a name that is no table creates the SimpleTable too: with its commit, and not before it.
 
 ```python
 writer.write(
@@ -156,7 +156,7 @@ A write to a table that exists makes 9 round trips to Redis, 8 with monitoring o
 
 The leaf update and the root increment are one script, together with the two comparisons. Storage writes, mirrors, and observability calls are outside it: publication as a whole is not one transaction. Errors before publication can leave unreferenced files. Mirror and observability failures are logged or suppressed after the native data update.
 
-A first write creates its table (an empty snapshot and the entry naming it) before it writes data. The entry is stored only over nothing (`RedisCatalog.create_leaf_if_absent`): a table another writer created in the meantime, perhaps with rows by now, is not replaced by an empty one. When the first write fails, the entry is removed again, by one script and only while this writer's token holds the table lock and the entry still names that empty snapshot (`remove_created_leaf`), so a name that was no table before a failed write is no table after it. A writer that no longer has the lock leaves the empty table in place: another writer may be building on it.
+A first write stores nothing for its table until it commits. It builds its snapshot from that of a table without files, which is in no file and was read from no entry, and publishes it over nothing (`RedisCatalog.commit_leaf_and_bump_root(over_nothing=True)`): the commit is what creates the table. The entry is stored only where the table has none, so a table another writer created in the meantime is not replaced; the commit is then refused (`SnapshotSupersededError`, or `LockLostError` when the lock went with it) and the write made again is built from the table that is there. The first snapshot has no previous one (`previous_snapshot` is null), is `snapshot_version` 1, and its entry is version 1: the numbers a table's first commit has always had. The table used to be created before the write wrote anything, as an entry of version 0 naming an empty snapshot, and taken back when the write failed.
 
 ### What a failed commit means
 
@@ -286,6 +286,6 @@ The returned dictionary contains query/actor/table identity, requested options, 
 
 `write` and `compact` propagate their main exceptions, including validation, authorization, catalog/storage, timeout, and explicit lock-loss failures. They always attempt to release an acquired lock. Post-operation monitoring, quality notification, and audit emission do not determine success of the data commit.
 
-A first write that fails takes back the table it created, so that the name is as unknown as it was. That holds whatever ended the write: an error, Ctrl-C or a panic of the frame library (neither is an `Exception`), a commit that got no answer (the writer has released the lock by then; the table is removed while nobody holds it, `RedisCatalog.remove_created_leaf_once_unlocked`), and a creating call that took effect in Redis and failed in the client. A table another writer holds the lock of, or has committed to, is never removed. A process that dies has no chance to take anything back: its empty table stays until the next write, which writes into it.
+A first write that fails leaves the name as unknown as it was, however it fails: an error, Ctrl-C or a panic of the frame library (neither is an `Exception`), a commit that got no answer, a Redis that stops answering at any point of the write and stays away, a process that dies. Nothing is taken back, because nothing was stored: the table comes into being with the commit, and a commit is in or it is not. (The empty table an earlier release left behind after such a failure is a table like any other: the next write opens it and commits to it.)
 
 These methods do not garbage-collect historic artifacts or provide multi-table transactions. Retry logic must account for uncertain outcomes after partial publication; the call has no caller-supplied idempotency key. For a complete example and handling the result tuple, see [Python SDK](15_python_sdk.md).

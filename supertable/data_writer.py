@@ -491,6 +491,11 @@ class DataWriter:
     #: snapshot file.
     _PUBLISHED_CHAIN_STEPS = 64
 
+    #: What ``_publish_snapshot`` is given as the snapshot a first write was
+    #: built from: there is none, the table did not exist.  (Not ``None``,
+    #: which says that the caller does not know what it was built from.)
+    BUILT_FROM_NO_TABLE = object()
+
     def _publish_snapshot(self, simple_name: str, token, snapshot: dict,
                           snapshot_path: str, lp, profiler=None, base_version=None,
                           base_path=None):
@@ -502,6 +507,11 @@ class DataWriter:
         root in one script, so nothing can take the lock, or publish, between
         the checks and the commit.  ``LockLostError`` means what it meant, and
         nothing was published.
+
+        The first snapshot of a table that does not exist (*base_path* is
+        ``BUILT_FROM_NO_TABLE``) has no entry it was built from.  The script
+        publishes it over nothing only, and that publication is what creates
+        the table: a first write has stored nothing for it until then.
 
         A commit that fails is never followed by the three calls it replaced
         (lock check, leaf, root, each by itself).  They were: after an error
@@ -604,7 +614,12 @@ class DataWriter:
         """
         org, sup = self.super_table.organization, self.super_table.super_name
         options = {"now_ms": now_ms, "lock_token": token}
-        if type(base_version) is int:
+        if base_path is self.BUILT_FROM_NO_TABLE:
+            # The first snapshot of a table that does not exist: published
+            # only where the table has no entry, and that publication is what
+            # creates it.
+            options["over_nothing"] = True
+        elif type(base_version) is int:
             options["expected_version"] = base_version
         unanswered = None           # the last error that was no answer
         attempt = 0
@@ -703,13 +718,7 @@ class DataWriter:
             return self.PUBLISHED_WITHOUT_THE_LOCK
         if published is None:
             raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from error
-        # Nothing was published, and the lock is released: whoever takes a
-        # created table back for this failure is told so
-        # (``_take_back_created_table``).
-        try:
-            error.supertable_lock_given_up = True
-        except Exception:   # noqa: BLE001 - an error that takes no attribute
-            pass
+        # Nothing was published, and the lock is released.
         raise error
 
     def _was_published(self, simple_name: str, snapshot_path: str, base_path, lp):
@@ -730,6 +739,11 @@ class DataWriter:
         was published) or *base_path*, the one this write was built from, is
         (it was not: the table moved on from there without it).  Without a
         *base_path* only the entry itself is looked at.
+
+        ``BUILT_FROM_NO_TABLE`` as *base_path*: the snapshot is the first of
+        a table that did not exist.  No snapshot is the one it was built
+        from, so the table's snapshots are followed back to the first of
+        them: this one is among them, or it was not published.
         """
         org, sup = self.super_table.organization, self.super_table.super_name
         read = getattr(self.catalog, "get_own_leaf", None)
@@ -764,96 +778,6 @@ class DataWriter:
                 return False
             path, held = previous, None
         return None
-
-    def _take_back_created_table(self, simple_name: str, created_snapshot_path: str,
-                                 token, lp, lock_given_up: bool = False) -> None:
-        """Remove the table a first write created, when that write has failed.
-
-        A write to a name that is no table creates the table first: an empty
-        snapshot and the catalog entry that names it.  When the write then
-        failed, the entry stayed: a table nobody had written a row to could
-        be read (as empty), where the name was unknown before the write and
-        the write had raised.
-
-        *created_snapshot_path* is the snapshot this writer created the table
-        with (``SimpleTable.created_snapshot_path``: set only by the object
-        that stored the entry).  The entry is removed by one script, only
-        while this writer's token holds the table's lock and the entry still
-        names that snapshot (``RedisCatalog.remove_created_leaf``).  So a
-        table another writer has since written to is never removed, nor one
-        this writer no longer has the lock of: there the empty table stays,
-        as it always did.  Never raises: the failure being reported is the
-        write's.
-
-        *lock_given_up*: this writer released the lock itself before it knew
-        that the write had failed (a commit that got no answer,
-        ``_settle_unanswered_commit``).  The script above then finds no lock
-        of this writer's and leaves the entry, and the empty table stayed.
-        It is removed while nobody holds the table's lock
-        (``RedisCatalog.remove_created_leaf_once_unlocked``).
-        """
-        org, sup = self.super_table.organization, self.super_table.super_name
-        try:
-            remove = getattr(self.catalog, "remove_created_leaf", None)
-            if not callable(remove) or not token:
-                return
-            removed = remove(org, sup, simple_name, created_snapshot_path, token) is True
-            if not removed and lock_given_up:
-                unlocked = getattr(self.catalog, "remove_created_leaf_once_unlocked", None)
-                removed = callable(unlocked) and unlocked(org, sup, simple_name, created_snapshot_path) is True
-            if not removed:
-                return
-            logger.info(lp("the table this write created is removed again: the write failed"))
-            try:
-                self.super_table.storage.delete(created_snapshot_path)
-            except Exception:
-                pass                  # an unreferenced file, as any failed write leaves
-        except Exception as e:   # noqa: BLE001 - the write's own failure is what is raised
-            logger.warning(lp(f"the table this write created could not be removed: {e!s}"))
-
-    def _take_back_a_table_whose_creation_got_no_answer(self, simple_name: str, token, lp) -> None:
-        """Remove the table this write created when the creating call itself
-        failed.
-
-        The call that stores a new table's entry can take effect in Redis
-        and fail here (its reply lost on the way).  The writer then does not
-        know that it created a table, or with which snapshot, and the table
-        stayed: empty, never written to, under a name that was unknown before
-        the write and whose write had raised.
-
-        This writer holds the table's lock and found no table when it
-        began, so an entry that is there now and names a snapshot nothing was
-        ever written to came from that call.  It is read and removed by the
-        script that removes a created table (the lock and the path are
-        compared there).  Never raises.
-        """
-        org, sup = self.super_table.organization, self.super_table.super_name
-        try:
-            read = getattr(self.catalog, "get_own_leaf", None)
-            remove = getattr(self.catalog, "remove_created_leaf", None)
-            if not callable(read) or not callable(remove) or not token:
-                return
-            entry = read(org, sup, simple_name)
-            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
-                return
-            held = entry.get("payload")
-            if not isinstance(held, dict):
-                held = self.super_table.storage.read_json(entry["path"])
-            never_written_to = (
-                isinstance(held, dict) and not held.get("resources")
-                and not held.get("previous_snapshot") and not held.get("tombstone")
-                and int(held.get("snapshot_version") or 0) == 0 and int(entry.get("version") or 0) == 0)
-            if not never_written_to:
-                return
-            if remove(org, sup, simple_name, entry["path"], token) is not True:
-                return
-            logger.info(lp("the table this write created is removed again: its creation got no answer"))
-            try:
-                self.super_table.storage.delete(entry["path"])
-            except Exception:
-                pass                  # an unreferenced file, as any failed write leaves
-        except Exception as e:   # noqa: BLE001 - the write's own failure is what is raised
-            logger.warning(lp(f"the table this write may have created could not be looked for: {e!s}"))
 
     @staticmethod
     def _files_that_stay(snapshot: dict, removed) -> list:
@@ -1453,12 +1377,6 @@ class DataWriter:
         token = None
         result_tuple = None
         stats_payload = None
-        # The empty snapshot of a table this write creates: taken back should
-        # the write fail (``_take_back_created_table``).
-        created_snapshot_path = None
-        # Set while the table is being created, and until it is known whether
-        # this write created it.
-        creating = False
 
         try:
             logger.debug(lp(f"➡️ Starting write(overwrite_cols={overwrite_columns}, compression={compression_level}, newer_than={newer_than}, delete_only={delete_only})"))
@@ -1593,16 +1511,23 @@ class DataWriter:
                     # schema") where the name had been unknown.
                     logger.info(lp("table does not exist: a delete has nothing to delete, and creates none"))
                     return (incoming_columns, 0, 0, 0)
-                logger.info(lp("table does not exist → creating it (first write)"))
-                creating = True
+                # The table comes into being with this write's commit, and
+                # not before it.  It used to be created here, empty, and
+                # taken back when the write failed: which a write cannot do
+                # that has died, or that Redis has stopped answering, and the
+                # empty table then stayed.  Nothing is stored for it now
+                # until the snapshot is published (``at_first_commit``), so a
+                # first write that fails, however it fails, leaves the name
+                # as unknown as it found it.
+                logger.info(lp("table does not exist → this write creates it with its commit (first write)"))
                 simple_table = SimpleTable(
                     self.super_table, simple_name, create_if_missing=True,
+                    at_first_commit=True,
                 )
-                # The snapshot the table was created with, when it was this
-                # object that created it (and not another writer meanwhile).
-                created = getattr(simple_table, "created_snapshot_path", None)
-                created_snapshot_path = created if isinstance(created, str) else None
-                creating = False
+            # For a table that is to be created: the snapshot of a table
+            # without files, and no path: it is in no file and was read from
+            # no entry.  The commit then publishes over nothing only.
+            built_from_no_table = getattr(simple_table, "to_be_created", False) is True
             last_simple_table, last_simple_table_path = simple_table.get_simple_table_snapshot()
             # Whether the table's deletion vector is one this writer vouches
             # for (``processing.vector_is_vouched_for``): asked now, of the
@@ -2562,8 +2487,12 @@ class DataWriter:
                 without_the_lock = self._publish_snapshot(
                     simple_name, token, new_snapshot_dict, new_snapshot_path, lp,
                     profiler=profiler, base_version=base_entry_version,
-                    base_path=last_simple_table_path,
+                    base_path=(self.BUILT_FROM_NO_TABLE if built_from_no_table
+                               else last_simple_table_path),
                 ) is self.PUBLISHED_WITHOUT_THE_LOCK
+                # The table is there from here on, whoever asks this object.
+                if built_from_no_table:
+                    simple_table.to_be_created = False
                 mark("bump_root")
 
                 # --- Store schema + table name in Redis (permanent, not cache) ---
@@ -2685,17 +2614,11 @@ class DataWriter:
                 result_tuple = (total_columns, total_rows, inserted, deleted)
 
         except BaseException as e:
-            # Whatever ended the write.  This caught ``Exception`` only: a
-            # first write ended by Ctrl-C, or by a panic of the frame library
-            # (which reaches Python as a ``BaseException``), left the empty
-            # table it had created.
+            # Whatever ended the write: an error, Ctrl-C, a panic of the frame
+            # library (which reaches Python as a ``BaseException``).  Nothing
+            # is taken back here: a first write stores nothing for its table
+            # before its commit, so there is nothing of it to remove.
             logger.error(lp(f"write() failed: {e!s}"))
-            if created_snapshot_path:
-                self._take_back_created_table(
-                    simple_name, created_snapshot_path, token, lp,
-                    lock_given_up=getattr(e, "supertable_lock_given_up", False) is True)
-            elif creating:
-                self._take_back_a_table_whose_creation_got_no_answer(simple_name, token, lp)
             raise
         finally:
             # Release per-simple lock first
