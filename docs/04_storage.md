@@ -18,7 +18,7 @@ assert storage.read_json("examples/run.json")["state"] == "ready"
 
 | Kind | Implementation | Optional dependency extra | Construction from settings |
 | --- | --- | --- | --- |
-| `LOCAL` | `LocalStorage` | None specific to this backend | Uses filesystem paths and the application working directory |
+| `LOCAL` | `LocalStorage` | None specific to this backend | Resolves relative keys under the application home |
 | `S3` | `S3Storage` | `supertable[s3]` | Bucket, endpoint, region, access key, secret key, session token, addressing style, prefix |
 | `MINIO` | `MinioStorage` | `supertable[minio]` | Bucket, required HTTP(S) endpoint and access/secret keys, region, prefix |
 | `AZURE` | `AzureBlobStorage` | `supertable[azure]` | Blob endpoint/account, container, credentials, prefix |
@@ -48,7 +48,7 @@ Table code constructs relative logical paths:
 
 Object backends prepend `SUPERTABLE_PREFIX`, if set, to the logical path. For example, prefix `warehouse` and path `acme/sales/tables/orders/data/part.parquet` address object key `warehouse/acme/sales/tables/orders/data/part.parquet` in the configured bucket or container. Supply paths without that prefix to ordinary read/write methods: `_with_base()` prepends it and does not detect an already-prefixed key.
 
-Local storage uses the supplied path directly, so absolute paths remain absolute. Importing [homedir](../supertable/config/homedir.py) resolves a writable application home and changes the process working directory to it. Relative local paths consequently resolve there. Local storage does not apply `SUPERTABLE_PREFIX` and does not restrict callers to the application home.
+LOCAL storage resolves relative paths under the application home regardless of the process working directory. Absolute paths are used as supplied. Every process that uses a LOCAL lake should configure the same `SUPERTABLE_HOME`. Tools that need a separate root can pass `LocalStorage(root=...)`. If a process falls back to the system temporary directory because its configured home is unwritable, it refuses relative LOCAL mutations. Restore files misplaced by an older process to the relative paths named in its snapshot under the intended root.
 
 ## Common operations
 

@@ -1,6 +1,6 @@
 # Format mirroring
 
-Mirroring writes alternate representations of a table's current physical Parquet resources. Configuration applies to a whole SuperTable; the enabled names are `DELTA`, `ICEBERG`, and `PARQUET`. All are disabled when no Redis mirror configuration exists.
+Mirroring publishes alternate representations of a table's Parquet resources. Configuration applies to a whole SuperTable. Available formats are `DELTA`, `ICEBERG`, `PARQUET`, and `PARQUET_MANIFEST`. All are disabled when no Redis mirror configuration exists.
 
 Implementation: [mirror_formats.py](../supertable/mirroring/mirror_formats.py), [mirror_delta.py](../supertable/mirroring/mirror_delta.py), [mirror_iceberg.py](../supertable/mirroring/mirror_iceberg.py), [mirror_parquet.py](../supertable/mirroring/mirror_parquet.py), [mirror_live.py](../supertable/mirroring/mirror_live.py), [mirror_common.py](../supertable/mirroring/mirror_common.py), [mirror_schema.py](../supertable/mirroring/mirror_schema.py), and [DataWriter](../supertable/data_writer.py).
 
@@ -27,17 +27,17 @@ The catalog stores `{"formats": [...], "ts": <milliseconds>}` at the lake's mirr
 
 Setting a format only changes configuration. It does not copy existing tables immediately, schedule a background job, or remove files belonging to formats that have been disabled.
 
-`SimpleTable.delete` removes the native `tables/<name>` tree; it does not remove the sibling `parquet/<name>`, `delta/<name>`, or `iceberg/<name>` mirror directories, which go on showing the dropped table until a table of that name is written again. The mirrors then follow the new table: its first mirrored write removes every file of the old one from them, the Delta log goes on with its next commit and the Iceberg mirror with its next version. Deleting the entire SuperTable removes its enclosing storage tree, including those mirrors.
+`SimpleTable.delete` removes the table's mirror trees and the native `tables/<name>` tree under the table lock. It retires the manifest pointer before removing versioned Parquet storage. Deleting the entire SuperTable retires all of its manifest pointers through the namespace deletion intent and removes the enclosing storage tree.
 
 ## 2. Publication order
 
-A successful `DataWriter.write` publishes the native snapshot and catalog pointers, then calls `MirrorFormats.mirror_if_enabled` with the formats it read from the catalog in the same round trip as its schema and table-name update. When that round trip failed it passes none, and `mirror_if_enabled` reads the configured formats itself. `DataWriter.compact` also mirrors when it publishes a changed snapshot; a compaction with nothing to change does not rebuild a mirror.
+A successful `DataWriter.write` publishes the native snapshot and catalog pointers, then calls `MirrorFormats.mirror_if_enabled` with the formats it read with the schema and table-name update. It retries an unavailable formats read. On a recovered commit that lost its lock, it acquires a new lock and refreshes outputs from the current snapshot. `DataWriter.compact` mirrors when it publishes a changed snapshot. Mirror failures are logged after the primary snapshot is published.
 
-The calls execute synchronously before the table write lock is released. Enabled writers run in the fixed order Delta, Iceberg, then Parquet, and each is run whether or not the one before it raised (the first that raised used to end the sequence, so a table whose Delta mirror was refused lost its Parquet mirror too). What a writer raised is logged with its format, and the first of them is raised when all have run; `DataWriter` logs the mirroring error and continues returning the native write result. The catalog commit is not rolled back and there is no retry queue or transaction spanning all formats. A Delta or Iceberg mirror that was not written is brought up to date by the next write that mirrors the table: each writes the difference between its own record and the snapshot it is handed (section 3).
+The calls execute synchronously before the table write lock is released. The format writers run in the order Delta, Iceberg, Parquet, and versioned Parquet. Each configured writer is attempted after a format-specific failure. `DataWriter` logs the failure and continues returning the native write result. The next viable refresh uses the current native snapshot. Delta and Iceberg write the difference between their records and the snapshot, as described in section 3.
 
 `DataWriter` hands `mirror_if_enabled` the Parquet footers of the files it wrote (`footers`), and `mirror_live` adds those of the files of live rows it makes. The Delta and the Iceberg mirror take a new file's columns from there; a file that comes without a footer (a snapshot handed over by an administrator, a file written by an earlier write that was not mirrored) is read for it.
 
-An administrator with a current snapshot dictionary can explicitly rebuild its enabled representations:
+An administrator with a current snapshot dictionary can explicitly rebuild the legacy representations with the following call. Use `refresh_parquet_manifest` for versioned Parquet.
 
 ```python
 MirrorFormats.mirror_if_enabled(
@@ -106,13 +106,30 @@ A timestamp without a zone is a Delta `timestamp_ntz`, a type a table may hold o
 
 ## 4. Parquet behavior
 
-The Parquet writer copies each current resource into `files/`, reusing an existing destination path when present. It lists the directory to identify files no longer referenced, and deletes obsolete files after copying current ones.
+The Parquet writer copies current resources into `files/`. It checks the size of an existing copy before reusing it. LOCAL storage exposes each finished copy atomically, including when a direct copy falls back to writing bytes. If a copy fails, the writer rolls back the newly created destinations and keeps the copies that were already present. The writer removes obsolete files after the copy phase succeeds.
 
-A folder that cannot be listed is not written to: the last mirror stays as it is and the mirror step fails (the write itself stands). The failure used to be taken for an empty folder, and the new snapshot's files were copied in beside every file of the last one. An obsolete file that cannot be removed is the mirror step's failure as well, where it was a warning under a mirror reported as written; the next write removes it.
+An unavailable directory listing prevents the mirror from being written. The writer retries a failed removal once and reports a mirror error if an obsolete file remains. A successful mirror step leaves the directory at the mirrored snapshot. Read the primary table if the mirror reports a persistent failure.
 
 Dropping a table (`SimpleTable.delete`) removes its mirrors of every format first (`MirrorFormats.remove_table`), enabled now or not; a mirror that cannot be removed fails the drop with the table still in place. The folder of a dropped table used to keep every row the table had.
 
-This is a directory of physical data files with no transaction log, and a reader of it is anything that lists the folder. A write that only adds files (an append to a table without a deletion vector) is safe for such a reader: each file appears whole or not at all, and every listing is the table as some write left it. A write that replaces files is not, and cannot be made so without a log: the new files and the old ones change places one file at a time, and no backend removes several files and adds several others in one step. Between the first copy and the last delete a listing shows rows twice (a compaction that merges three files into one: every row of them twice; a delete: the rows the file keeps twice and the deleted row still there), because the new files are copied in before the old ones are removed. Removing first would show rows missing instead, which is no better. A reader that needs the table as of one write reads the Delta or the Iceberg mirror, which name their files in a log. No historical snapshot index is maintained.
+Directory listings can see copies as they appear during an append. A refresh that replaces files adds the new copies before removing obsolete ones. A listing during that interval can include deleted rows or two copies of rows a rewrite kept. Use a resolved versioned Parquet manifest to pin a complete set of files.
+
+### Versioned Parquet reads
+
+Enable `PARQUET_MANIFEST` alongside `PARQUET` during migration. The versioned format publishes a complete file list under `parquet_manifest/<table>/`. It applies the deletion vector even when `SUPERTABLE_MIRROR_LIVE_ROWS` is disabled.
+
+```python
+from posixpath import join
+
+MirrorFormats.enable_with_lock(lake, "PARQUET_MANIFEST")
+MirrorFormats.refresh_parquet_manifest(lake, "orders", role_name="superadmin")
+manifest = MirrorFormats.resolve_parquet_manifest(lake, "orders", role_name="superadmin")
+keys = [join(manifest["base_path"], entry["file"]) for entry in manifest["files"]]
+```
+
+Refresh seeds the mirror from the current native snapshot under the table lock. Resolve once per read and scan exactly those keys using the configured storage backend. The manifest contains the schema, live row count, native snapshot path and version, and per-file sizes and SHA-256 checksums. An empty table has an empty list. Both methods require CONTROL for the table. Use `DataReader` for role-specific row and column policies.
+
+A writer verifies the staged objects and manifest before switching the pointer. A failed stage leaves the previous complete generation available. Compare the manifest's native snapshot identity with the table when freshness matters. Readers can finish with an earlier generation after a new publication. Retained generations and failed stages remain in storage until coordinated cleanup or an explicit drop. Drop ends access to those generations. If managed removal fails after retirement, the deletion intent stays in place and a retry finishes the drop.
 
 ## 5. Delta behavior
 
@@ -162,6 +179,8 @@ All mirror writers consume snapshot `resources`. Before they do, `mirror_live.li
 
 Mirrors used to copy the files as they are: after an upsert a mirror held both the row that was replaced and the one that replaced it, and after a delete the deleted row, with row counts to match, until a compaction happened to drain the vector (by default once it holds a million rows).
 
-The mirror writers still do not run row filters, project allowed columns, or remove the internal physical columns (`__rowid__`, `__timestamp__`), which the Delta and the Iceberg schema name like any other column. A pair of the vector that names no file of the table hides its row in every file, as it does for a read; a pair that names another live file than the one its row is in (which the writer does not produce) is applied to the file it names only. The Parquet mirror is a folder without a log: a reader that lists it while a write replaces files can see rows twice (section 4).
+Mirror files contain the physical columns, including `__rowid__` and `__timestamp__`. Apply access policy in the service that exposes them. For a legacy or unvouched deletion vector, each ID hides its row in any file, even when the pair names another live file. The set of deleted IDs identifies the cached live copies. Current vouched vectors retain per-file processing.
+
+Delta and Iceberg record the latest native snapshot they processed, including successful no-op mirror steps. A version gap or an older mirror record triggers a log and copy reconciliation on the next mirrored mutation. See [upgrading mixed-version lakes](17_releases_of_two_ages.md).
 
 Mirrors also do not enforce SuperTable RBAC when an external engine reads the files directly. Storage access and external-engine permissions must be configured independently. These representations are derived artifacts; the native snapshot and catalog remain the publication point for SuperTable reads. See [writing and compaction](06_data_writer.md) and [RBAC](11_rbac.md) for those behaviors.

@@ -37,20 +37,28 @@ import hashlib
 import io
 import os
 import re
+from collections import OrderedDict
+from threading import Lock
 from typing import Any, Dict, List, Optional, Set, Tuple
+from weakref import WeakKeyDictionary
 
 import polars
 
 from supertable.config.defaults import logger
+from supertable.mirroring.mirror_common import put_whole, sha256_object
 
 #: The folder, beside a table's ``data``, of the files made for its mirrors.
 LIVE_DIR = "mirror_live"
 
-_LIVE_NAME = re.compile(r"^(?P<state>[0-9a-f]{16})_r(?P<rows>\d+)_s(?P<size>\d+)_")
+_LIVE_NAME = re.compile(r"^(?P<state>[0-9a-f]{16}|[0-9a-f]{64})_r(?P<rows>\d+)_s(?P<size>\d+)_")
+_VERIFIED_NAME = re.compile(r"^[0-9a-f]{64}_r\d+_s\d+_(?P<sha256>[0-9a-f]{64})_")
 
 #: The level the files made here are compressed at.  They are copies for
 #: other readers; what is written fast is what matters under the table's lock.
 _COMPRESSION_LEVEL = 1
+_UNTOUCHED_STATES = WeakKeyDictionary()
+_UNTOUCHED_LOCK = Lock()
+_UNTOUCHED_MAX = 4096
 
 
 def live_dir(super_table, table_name: str) -> str:
@@ -89,8 +97,13 @@ def _state(path: str, named: int, elsewhere: int) -> str:
     return hashlib.md5(f"{path}\x1f{named}\x1f{elsewhere}".encode("utf-8")).hexdigest()[:16]
 
 
+def _row_id_digest(frame, column):
+    values = frame.get_column(column).sort().to_numpy().astype("<i8", copy=False)
+    return hashlib.sha256(values.tobytes()).hexdigest()
+
+
 def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
-                  footers: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                  footers: Optional[Dict[str, Any]] = None, *, verified: bool = False) -> Dict[str, Any]:
     """*simple_snapshot* as a mirror is to copy it: every file of it holds
     live rows only.
 
@@ -128,14 +141,30 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
         polars.col(file_col).cast(polars.Utf8).fill_null(processing.TOMBSTONE_NO_FILE),
         polars.col(rowid_col).cast(polars.Int64),
     ).drop_nulls(rowid_col).unique()
-    of_the_table = polars.col(file_col).is_in(files)
-    elsewhere = pairs.filter(~of_the_table).select(rowid_col).unique()
-    by_file: Dict[str, polars.DataFrame] = {
-        (key[0] if isinstance(key, tuple) else key): part
-        for key, part in pairs.filter(of_the_table).partition_by(
-            file_col, as_dict=True, include_key=False).items()
-    }
+    global_identity = None
+    untouched = None
+    by_file: Dict[str, polars.DataFrame] = {}
+    if processing.vector_is_vouched_for(simple_snapshot):
+        of_the_table = polars.col(file_col).is_in(files)
+        elsewhere = pairs.filter(~of_the_table).select(rowid_col).unique()
+        by_file = {
+            (key[0] if isinstance(key, tuple) else key): part
+            for key, part in pairs.filter(of_the_table).partition_by(
+                file_col, as_dict=True, include_key=False).items()
+        }
+    else:
+        # Older vectors can name the wrong file even while it is still live.
+        # The reader uses the row ID globally, as must each mirror.
+        elsewhere = pairs.select(rowid_col).unique()
+        global_identity = _row_id_digest(elsewhere, rowid_col)
+        try:
+            with _UNTOUCHED_LOCK:
+                untouched = _UNTOUCHED_STATES.setdefault(storage, OrderedDict())
+        except TypeError:
+            # A custom storage need not support weak references or hashing.
+            pass
 
+    outside = (_row_id_digest(elsewhere, rowid_col) if global_identity is None else global_identity) if verified else None
     out: List[Dict[str, Any]] = []
     needed: Set[str] = set()
     for resource in resources:
@@ -144,21 +173,48 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
         if not path or (named is None and elsewhere.height == 0):
             out.append(resource)                      # no row of it is taken out
             continue
-        state = _state(path, named.height if named is not None else 0, elsewhere.height)
+        if verified:
+            inside = _row_id_digest(named, rowid_col) if named is not None else ""
+            state = hashlib.sha256(f"v1\x1f{path}\x1f{inside}\x1f{outside}".encode()).hexdigest()
+        elif global_identity is None:
+            state = _state(path, named.height if named is not None else 0, elsewhere.height)
+        else:
+            state = hashlib.sha256(f"{path}\x1f{global_identity}".encode()).hexdigest()[:16]
+        if untouched is not None:
+            with _UNTOUCHED_LOCK:
+                if state in untouched:
+                    untouched.move_to_end(state)
+                    out.append(resource)
+                    continue
         needed.add(state)
         found = made.get(state)
+        if found is not None and verified:
+            live_path, _, _ = found
+            match = _VERIFIED_NAME.match(os.path.basename(live_path))
+            try:
+                if match is None or sha256_object(storage, live_path) != match["sha256"]:
+                    found = None
+            except FileNotFoundError:
+                found = None
         if found is None:
             found = _make(processing, storage, directory, state, path, resource, named, elsewhere, rowid_col,
-                          footers=footers)
+                          footers=footers, verified=verified)
             if found is None:
-                # A file from before row ids: the vector names none of its
-                # rows, and it is copied as it is.
+                # The vector removes nothing from this file.
                 needed.discard(state)
                 out.append(resource)
+                if untouched is not None:
+                    with _UNTOUCHED_LOCK:
+                        untouched[state] = None
+                        if len(untouched) > _UNTOUCHED_MAX:
+                            untouched.popitem(last=False)
                 continue
         live_path, rows, size = found
         if rows > 0:
-            out.append({**resource, "file": live_path, "file_size": size, "rows": rows})
+            live = {**resource, "file": live_path, "file_size": size, "rows": rows}
+            if verified:
+                live["mirror_live_sha256"] = _VERIFIED_NAME.match(os.path.basename(live_path))["sha256"]
+            out.append(live)
 
     _remove(storage, made, keep=needed)
     logger.info(
@@ -184,9 +240,10 @@ def forget_live_files(super_table, table_name: str) -> int:
 
 def _make(processing, storage, directory: str, state: str, path: str, resource: Dict[str, Any],
           named: Optional[polars.DataFrame], elsewhere: polars.DataFrame,
-          rowid_col: str, footers: Optional[Dict[str, Any]] = None) -> Optional[Tuple[str, int, int]]:
+          rowid_col: str, footers: Optional[Dict[str, Any]] = None,
+          *, verified: bool = False) -> Optional[Tuple[str, int, int]]:
     """Write the live rows of the data file *path* and return ``(path, rows,
-    bytes)`` of what was written; ``None`` for a file without row ids.  The
+    bytes)`` of what was written, or ``None`` if it can be reused as it is. The
     footer of what was written is put into *footers*, when one is given."""
     try:
         frame = processing._read_parquet_safe(
@@ -219,6 +276,8 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
     # is named by no pair and stays.
     dead_ids = dead.get_column(rowid_col).cast(frame.schema[rowid_col])
     live = frame.filter((~polars.col(rowid_col).is_in(dead_ids.implode())).fill_null(True))
+    if live.height == frame.height:
+        return None
     data = b""
     if live.height:
         buffer = io.BytesIO()
@@ -228,10 +287,14 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
         data = buffer.getvalue()
     # A file with no row left is written too, empty: its name is what tells
     # the next mirror, without a read, that nothing of the data file is left.
-    name = f"{state}_r{live.height}_s{len(data)}_{path.rstrip('/').split('/')[-1]}"
+    suffix = f"{hashlib.sha256(data).hexdigest()}_data.parquet" if verified else os.path.basename(path)
+    name = f"{state}_r{live.height}_s{len(data)}_{suffix}"
     live_path = os.path.join(directory, name)
     storage.makedirs(directory)
-    storage.write_bytes(live_path, data)
+    if verified:
+        put_whole(storage, live_path, data)
+    else:
+        storage.write_bytes(live_path, data)
     if footers is not None and data:
         try:
             import pyarrow.parquet as pq

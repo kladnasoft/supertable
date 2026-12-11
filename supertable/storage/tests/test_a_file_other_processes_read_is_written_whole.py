@@ -101,12 +101,31 @@ def test_the_file_has_the_permissions_any_new_file_has(storage, tmp_path):
     assert stat.S_IMODE(os.stat(whole).st_mode) == stat.S_IMODE(os.stat(ordinary).st_mode)
 
 
-def test_a_name_in_the_current_folder(storage, tmp_path, monkeypatch):
+def test_a_name_without_a_directory_uses_the_storage_root(tmp_path, monkeypatch):
+    root = tmp_path / "store"
     monkeypatch.chdir(tmp_path)
 
-    storage.write_bytes_atomic("plain", b"x")
+    LocalStorage(root=root).write_bytes_atomic("plain", b"x")
 
-    assert open(tmp_path / "plain", "rb").read() == b"x"
+    assert (root / "plain").read_bytes() == b"x"
+    assert not (tmp_path / "plain").exists()
+
+
+def test_a_fallback_app_home_cannot_receive_a_relative_mutation(tmp_path, monkeypatch):
+    from supertable.config import homedir
+
+    monkeypatch.setattr(homedir, "_resolved_home", str(tmp_path))
+    monkeypatch.setattr(homedir, "_unwritable_home", str(tmp_path / "unavailable"))
+    storage = LocalStorage()
+    (tmp_path / "present").write_bytes(b"old")
+    assert storage.read_bytes("present") == b"old"
+    with pytest.raises(RuntimeError, match="writable SUPERTABLE_HOME"):
+        storage.write_bytes("new", b"new")
+    with pytest.raises(RuntimeError, match="writable SUPERTABLE_HOME"):
+        storage.delete("present")
+    assert storage.read_bytes("present") == b"old"
+    LocalStorage(root=tmp_path).write_bytes("new", b"new")
+    assert storage.read_bytes("new") == b"new"
 
 
 # ---------------------------------------------------------------------------

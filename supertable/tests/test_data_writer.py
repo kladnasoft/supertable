@@ -1543,7 +1543,7 @@ class TestWriteUpdateIntegration:
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
         mock_cat = MagicMock()
-        mock_cat.reserve_rowids.return_value = 0
+        mock_cat.reserve_rowids.return_value = 10
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.set_leaf_payload_cas.return_value = 1
@@ -1552,7 +1552,8 @@ class TestWriteUpdateIntegration:
         df = _polars_df({"id": [1]})
         mock_from_arrow.return_value = df
 
-        snap = {"resources": [{"file": "existing.parquet"}], "snapshot_version": 5}
+        snap = {"resources": [{"file": "existing.parquet"}], "snapshot_version": 5,
+                "rowid_high_watermark": 9}
         snap_path = "/org/s/tables/tbl/snapshots/snap5.json"
 
         mock_simple = MagicMock(data_dir="/d")
@@ -1895,11 +1896,12 @@ class TestWriteAutoCompaction:
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
         MockCat.return_value = _mk_compaction_catalog()
+        MockCat.return_value.reserve_rowids.return_value = 20_001
 
         df = _polars_df({"id": [1], "ts": [100]})
         mock_from_arrow.return_value = df
 
-        snap = {"resources": _small_resources(100)}
+        snap = {"resources": _small_resources(100), "rowid_high_watermark": 20_000}
         mock_simple = MagicMock(data_dir="/d")
         mock_simple.get_simple_table_snapshot.return_value = (snap, "/p")
         mock_simple.update.return_value = ({}, "/np")
@@ -1979,11 +1981,12 @@ class TestWriteAutoCompaction:
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
         MockCat.return_value = _mk_compaction_catalog()
+        MockCat.return_value.reserve_rowids.return_value = 1_001
 
         df = _polars_df({"id": [1], "ts": [100]})
         mock_from_arrow.return_value = df
 
-        snap = {"resources": _small_resources(5)}
+        snap = {"resources": _small_resources(5), "rowid_high_watermark": 1_000}
         mock_simple = MagicMock(data_dir="/d")
         mock_simple.get_simple_table_snapshot.return_value = (snap, "/p")
         mock_simple.update.return_value = ({}, "/np")
@@ -2050,6 +2053,7 @@ class TestWriteAutoCompaction:
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
         MockCat.return_value = _mk_compaction_catalog()
+        MockCat.return_value.reserve_rowids.return_value = 5_001
 
         df = _polars_df({"id": [1], "ts": [100]})
         mock_from_arrow.return_value = df

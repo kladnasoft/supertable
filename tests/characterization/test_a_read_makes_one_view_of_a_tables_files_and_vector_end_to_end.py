@@ -33,6 +33,7 @@ from supertable.config.settings import settings
 from supertable.data_reader import DataReader, Status
 from supertable.data_writer import DataWriter
 from supertable.engine import duckdb as engine_duckdb
+from supertable.engine.engine_common import _is_one_of
 from supertable.engine.engine_enum import Engine
 from supertable.rbac.role_manager import RoleManager
 from supertable.super_table import SuperTable
@@ -136,7 +137,8 @@ def test_a_read_sends_one_view_and_drops_it(lake):
     assert ONE_VIEW.fullmatch(view) and view in dropped[0]
     # every file of the table, once, and the system columns stripped in the same view
     assert created[0].count(".parquet'") == FILES
-    assert "COLUMNS(c -> c NOT IN ('__rowid__', '__timestamp__'))" in created[0]
+    hidden = _is_one_of(["__rowid__", "__timestamp__"], negate=True)
+    assert f"COLUMNS(c -> {hidden})" in created[0]
     assert _views(con) == []
 
     con.forget()
@@ -176,7 +178,7 @@ def test_deleted_rows_stay_deleted_through_the_one_view(lake):
     assert _views(con) == []
 
 
-def test_a_restricted_role_reads_through_its_own_view_over_the_one_view(lake):
+def test_a_row_filtered_role_reads_its_own_table_over_the_one_view(lake):
     con = _recorded(lake)
     lake.delete("orders", [0, 3])                             # an eu row and another eu row
     eu = [i for i in range(ROWS) if _region(i) == "eu" and i not in (0, 3)]
@@ -185,10 +187,13 @@ def test_a_restricted_role_reads_through_its_own_view_over_the_one_view(lake):
     frame = lake.read("SELECT id, amount FROM orders ORDER BY id", role=EU_READER)
     assert frame["id"].to_list() == eu and frame["amount"].to_list() == [i * 10 for i in eu]
     created = con.sent("CREATE OR REPLACE VIEW")
-    assert len(created) == 2 and len(con.sent("DROP VIEW")) == 2
-    below, role_view = created[0].split()[4], created[1].split()[4]
-    assert ONE_VIEW.fullmatch(below) and role_view.startswith(f"rbac_{below}_")
-    assert f"FROM {below} WHERE" in created[1] and "parquet_scan(" not in created[1]
+    assert len(created) == 1 and len(con.sent("DROP VIEW")) == 1
+    below = created[0].split()[4]
+    assert ONE_VIEW.fullmatch(below)
+    policy_sql = con.sent(f"CREATE TABLE rbac_{below}_")
+    assert len(policy_sql) == 1
+    assert f"FROM {below} WHERE" in policy_sql[0] and "parquet_scan(" not in policy_sql[0]
+    assert con.sent(f"DROP TABLE IF EXISTS {policy_sql[0].split()[2]}")
 
     assert lake.read("SELECT COUNT(*) AS n FROM orders", role=EU_READER)["n"][0] == len(eu)
     assert lake.read("SELECT * FROM orders ORDER BY id LIMIT 1", role=EU_READER).to_dicts() == [

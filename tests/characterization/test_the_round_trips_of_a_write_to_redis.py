@@ -77,7 +77,8 @@ ADMIN = "superadmin"
 TABLE = "orders"
 
 # The commit: is the lock still ours, the entry, the root, in one script.
-COMMIT = "EVALSHA meta:leaf:doc:orders meta:root lock:leaf:doc:orders"
+COMMIT = ("EVALSHA meta:leaf:doc:orders meta:root lock:leaf:doc:orders "
+          "meta:deletion-intent:table:orders meta:deletion-intent")
 # The commit in three steps, as it was, and as it still is when the one script
 # is not to be had.
 THREE_STEPS = ["GET lock:leaf:doc:orders", "EVALSHA meta:leaf:doc:orders", "EVALSHA meta:root"]

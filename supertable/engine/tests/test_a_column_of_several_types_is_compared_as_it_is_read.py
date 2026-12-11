@@ -340,6 +340,7 @@ def test_a_footer_without_bounds_for_a_column_does_not_make_it_one(tmp_path):
 
 SCAN = "parquet_scan(['/d/a.parquet', '/d/b.parquet'], union_by_name=TRUE, HIVE_PARTITIONING=FALSE)"
 FILES = ["/d/a.parquet", "/d/b.parquet"]
+SYSTEM_COLUMNS = f"COLUMNS(c -> {engine_common._is_one_of(['__rowid__', '__timestamp__'])})"
 
 
 def test_without_such_a_column_the_select_is_what_it_was():
@@ -347,7 +348,7 @@ def test_without_such_a_column_the_select_is_what_it_was():
     assert reflection_view_select("v", FILES) == f"SELECT * FROM {SCAN}"
     assert reflection_view_select("v", FILES, several=()) == f"SELECT * FROM {SCAN}"
     assert reflection_view_select("v", FILES, ["k", "__rowid__"]) == (
-        f"SELECT \"k\", COLUMNS(c -> c IN ('__rowid__', '__timestamp__')) FROM {SCAN}")
+        f'SELECT "k", {SYSTEM_COLUMNS} FROM {SCAN}')
 
 
 def test_such_a_column_is_shown_through_an_expression_of_its_own_value():
@@ -357,7 +358,7 @@ def test_such_a_column_is_shown_through_an_expression_of_its_own_value():
         f"SELECT * FROM (SELECT * REPLACE ({replaced}) FROM {SCAN})")
     # whatever the query reads of the table, the files are read the same way
     assert reflection_view_select("v", FILES, ["k", "__rowid__"], several=["n"]) == (
-        f"SELECT \"k\", COLUMNS(c -> c IN ('__rowid__', '__timestamp__')) "
+        f'SELECT "k", {SYSTEM_COLUMNS} '
         f"FROM (SELECT * REPLACE ({replaced}) FROM {SCAN})")
 
 

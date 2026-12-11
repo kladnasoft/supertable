@@ -37,6 +37,7 @@ from typing import Any, Dict, Iterable, List, NamedTuple, Optional
 
 from supertable.config.defaults import logger
 from supertable.mirroring import mirror_schema
+from supertable.storage.local_storage import LocalStorage
 
 #: The key under which ``MirrorFormats.mirror_if_enabled`` hands the writers
 #: what the write already knows, in the snapshot it hands them (a copy of the
@@ -148,6 +149,21 @@ def write_state(storage, base: str, state: Dict[str, Any]) -> None:
 
 def new_state(fmt: str) -> Dict[str, Any]:
     return {"layout": LAYOUT, "format": fmt, "version": -1, "shapes": [], "files": {}, "left_out": {}}
+
+
+def record_follows(state: Dict[str, Any], snapshot_version: int) -> bool:
+    """Whether the record covers this or the immediately preceding snapshot."""
+    recorded = state.get("snapshot_version")
+    return (type(recorded) is int and recorded in (snapshot_version, snapshot_version - 1)
+            and state.get("counted_at") == state["version"])
+
+
+def record_snapshot(state: Dict[str, Any], snapshot_version: int) -> bool:
+    """Record the mirror's coverage and report whether it changed."""
+    changed = (state.get("snapshot_version") != snapshot_version
+               or state.get("counted_at") != state["version"])
+    state.update(snapshot_version=snapshot_version, counted_at=state["version"])
+    return changed
 
 
 class Shapes:
@@ -277,6 +293,16 @@ def names_in(storage, directory: str) -> List[str]:
     except FileNotFoundError:
         return []
     return [name for name in (str(entry).rstrip("/").split("/")[-1] for entry in entries) if name]
+
+
+def sha256_object(storage, path: str) -> str:
+    if isinstance(storage, LocalStorage):
+        digest = hashlib.sha256()
+        with open(storage.absolute_path(path), "rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    return hashlib.sha256(storage.read_bytes(path)).hexdigest()
 
 
 def put_whole(storage, path: str, data: bytes) -> None:

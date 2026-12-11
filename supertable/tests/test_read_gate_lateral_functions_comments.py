@@ -182,6 +182,9 @@ def test_the_tables_of_a_lateral_subquery_reach_the_parser():
 
 @pytest.mark.parametrize("sql", [
     "SELECT current_setting('threads') FROM orders",
+    "SELECT stats(1) FROM orders",
+    "SELECT current_query() FROM orders",
+    "SELECT json_serialize_plan('SELECT 1') FROM orders",
     "SELECT current_setting('s3_secret_access_key') AS s FROM orders",
     # However it is spelt: quoted, qualified, upper case.
     'SELECT "current_setting"(\'threads\') FROM orders',

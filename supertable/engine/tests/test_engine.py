@@ -153,8 +153,8 @@ class TestQuoteIfNeeded:
     def test_column_with_embedded_quotes(self):
         assert quote_if_needed('col"x') == '"col""x"'
 
-    def test_strips_whitespace(self):
-        assert quote_if_needed("  age  ") == '"age"'
+    def test_preserves_whitespace_in_identifier(self):
+        assert quote_if_needed("  age  ") == '"  age  "'
 
     def test_numeric_column(self):
         """Bare, ``SELECT 123`` is the number and not the column."""
@@ -1320,14 +1320,15 @@ class TestDataEstimator:
         assert len(result) == 1
         assert result[0]["table_name"] == "t1"
 
-    def test_filter_snapshots_wildcard_excludes_dunder(self):
+    def test_filter_snapshots_for_a_table_named_like_its_lake(self):
         snapshots = [
             {"table_name": "t1", "path": "p1"},
             {"table_name": "__meta__", "path": "p2"},
+            {"table_name": "super", "path": "p3"},
         ]
         result = _make_estimator([])._filter_snapshots("super", "super", snapshots)
         assert len(result) == 1
-        assert result[0]["table_name"] == "t1"
+        assert result[0]["table_name"] == "super"
 
     def test_estimate_no_snapshots_raises(self):
         est = _make_estimator([TableDefinition("s", "t", "a", columns=["x"])])
@@ -1417,18 +1418,20 @@ class TestDataEstimator:
         assert _make_estimator([])._to_duckdb_path("s3://bucket/key") == "s3://bucket/key"
 
     def test_to_duckdb_path_presign(self, monkeypatch):
-        monkeypatch.setenv("SUPERTABLE_DUCKDB_PRESIGNED", "1")
-        storage = MagicMock()
+        _patch_settings(monkeypatch, SUPERTABLE_DUCKDB_PRESIGNED=True)
+        storage = MagicMock(spec=["presign"])
         storage.presign.return_value = "https://presigned/key"
         assert _make_estimator([], storage)._to_duckdb_path("some/key") == "https://presigned/key"
+        storage.presign.assert_called_once_with("some/key")
 
     def test_to_duckdb_path_presign_failure_falls_back(self, monkeypatch):
-        monkeypatch.setenv("SUPERTABLE_DUCKDB_PRESIGNED", "1")
-        storage = MagicMock()
+        _patch_settings(monkeypatch, SUPERTABLE_DUCKDB_PRESIGNED=True)
+        storage = MagicMock(spec=["presign", "to_duckdb_path"])
         storage.presign.side_effect = Exception("fail")
-        # Falls through to further resolution attempts
-        result = _make_estimator([], storage)._to_duckdb_path("some/key")
-        assert isinstance(result, str)
+        storage.to_duckdb_path.return_value = "s3://resolved/key"
+        assert _make_estimator([], storage)._to_duckdb_path("some/key") == "s3://resolved/key"
+        storage.presign.assert_called_once_with("some/key")
+        storage.to_duckdb_path.assert_called_once_with("some/key")
 
     def test_to_duckdb_path_storage_helper(self):
         storage = MagicMock(spec=["to_duckdb_path"])

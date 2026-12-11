@@ -31,6 +31,7 @@ os.environ.setdefault("SUPERTABLE_SUPERUSER_TOKEN", "test_token")
 
 from supertable.data_classes import RbacViewDef  # noqa: E402
 from supertable.engine.engine_common import (  # noqa: E402
+    _is_one_of,
     _reflection_select_cols,
     create_rbac_view,
     create_reflection_view,
@@ -92,25 +93,24 @@ class TestTheNameAsItIsWritten:
         ("age", '"age"'), ("first_name", '"first_name"'), ("order", '"order"'), ("null", '"null"'),
         ("2024", '"2024"'), ("1st", '"1st"'), ("Mixed", '"Mixed"'), ("é", '"é"'),
         ("first name", '"first name"'), ("my-col", '"my-col"'), ('col"x', '"col""x"'),
-        ('"quoted"', '"""quoted"""'), ("  age  ", '"age"'),
+        ('"quoted"', '"""quoted"""'), ("  age  ", '"  age  "'), ("   ", '"   "'),
     ])
     def test_in_double_quotes(self, name, written):
         assert quote_if_needed(name) == written
 
     def test_a_star_is_a_star(self):
-        assert quote_if_needed("*") == "*" and quote_if_needed(" * ") == "*"
+        assert quote_if_needed("*") == "*" and quote_if_needed(" * ") == '" * "'
 
-    @pytest.mark.parametrize("name", ["", "   "])
-    def test_no_name_is_no_name(self, name):
-        assert quote_if_needed(name) == ""
+    def test_no_name_is_no_name(self):
+        assert quote_if_needed("") == ""
 
     def test_the_columns_of_a_reflection(self):
         assert _reflection_select_cols(["order", "k", "2024"]) == '"order", "k", "2024"'
 
-    def test_the_system_columns_are_asked_for_as_they_were(self):
-        """By a pattern, so that a file without them is read as well."""
-        assert _reflection_select_cols(["order", "__rowid__", "__timestamp__"]) == (
-            "\"order\", COLUMNS(c -> c IN ('__rowid__', '__timestamp__'))")
+    def test_system_column_projection_matches_identifier_bytes(self):
+        system = ["__rowid__", "__timestamp__"]
+        assert _reflection_select_cols(["order", *system]) == (
+            f'"order", COLUMNS(c -> {_is_one_of(system)})')
 
     def test_every_column_is_every_column(self):
         assert _reflection_select_cols(None) == "*" and _reflection_select_cols([]) == "*"

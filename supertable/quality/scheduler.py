@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from supertable.engine.arrow_result import as_python
+
 logger = logging.getLogger(__name__)
 
 
@@ -609,7 +611,7 @@ def _run_quick_check(r, org: str, sup: str, table_name: str, dqc) -> None:
         raise RuntimeError(f"Quick SQL failed for {table_name}: {message}")
     if result_df.is_empty():
         raise RuntimeError(f"Quick SQL returned no row for {table_name}")
-    row = result_df.row(0, named=True)
+    row = as_python(result_df, lambda frame: frame.row(0, named=True))
 
     parsed = parse_quick_result(row, columns)
 
@@ -735,7 +737,7 @@ def _run_deep_check(r, org: str, sup: str, table_name: str, dqc) -> None:
                 raise RuntimeError(f"Deep SQL failed: {message}")
             if result_df.is_empty():
                 raise RuntimeError("Deep SQL returned no row")
-            deep_result = result_df.row(0, named=True)
+            deep_result = as_python(result_df, lambda frame: frame.row(0, named=True))
             deep_result["check_type"] = "deep"
             deep_result["checked_at"] = _now_iso()
             deep_result["column_name"] = col_name
@@ -853,7 +855,7 @@ def _run_custom_check(r, org: str, sup: str, table_name: str, dqc) -> None:
             r_df, status, message = dr.execute(role_name=rule_role)
             if status != Status.OK:
                 raise RuntimeError(message)
-            r_result = r_df.to_dicts()
+            r_result = as_python(r_df, type(r_df).to_dicts)
             eval_result = evaluate_custom_rule(rule, r_result)
             rule_results.append({
                 "rule_id": rule["rule_id"],

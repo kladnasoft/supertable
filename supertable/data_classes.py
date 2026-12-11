@@ -97,6 +97,12 @@ class SuperSnapshot:
     #: in UTC, and are empty otherwise.
     columns_of_dates: Optional[Tuple[str, ...]] = ()
     columns_with_a_zone: Optional[Tuple[str, ...]] = ()
+    #: Resolved scan path -> storage key for files with uncertain physical names.
+    files_to_check_names: Dict[str, str] = field(default_factory=dict)
+    #: Resolved scan path -> (storage key, recorded leaves) for possible decimal coercion.
+    decimal_scan_metadata: Dict[str, Tuple[str, Optional[tuple]]] = field(default_factory=dict)
+    #: Columns whose Parquet bounds may omit NaNs. None means unknown columns.
+    unsafe_float_columns: Optional[Tuple[str, ...]] = ()
 
 
 @dataclass
@@ -111,6 +117,7 @@ class RbacViewDef:
     """
     allowed_columns: List[str] = field(default_factory=lambda: ["*"])
     where_clause: str = ""
+    excluded_columns: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -159,3 +166,11 @@ class Reflection:
     rbac_views: Dict[str, RbacViewDef] = field(default_factory=dict)
     # alias -> TombstoneDef.  Empty dict means no tombstone filtering.
     tombstone_views: Dict[str, TombstoneDef] = field(default_factory=dict)
+
+
+def has_row_filter_or_exclusions(reflection: Reflection) -> bool:
+    views = getattr(reflection, "rbac_views", None) or {}
+    return any(
+        view.where_clause or getattr(view, "excluded_columns", None)
+        for view in views.values()
+    )

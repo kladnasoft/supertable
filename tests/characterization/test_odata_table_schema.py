@@ -45,7 +45,7 @@ ROLES = {
 
 
 @pytest.fixture
-def reader():
+def reader(hermetic_fakeredis):
     SuperTable(SUPER, ORG)  # bootstrap super table + default superadmin role/user
     dw = DataWriter(super_name=SUPER, organization=ORG)
     dw.write(role_name=ROLE, simple_name="orders", overwrite_columns=[],
@@ -55,7 +55,11 @@ def reader():
              data=pl.DataFrame({"id": [2], "name": ["b2"], "secret": [6]}))
     roles = RoleManager(super_name=SUPER, organization=ORG, actor_role_name=ROLE)
     for role_name, tables in ROLES.items():
-        roles.create_role({"role": "reader", "role_name": role_name, "tables": tables})
+        if role_name == "string_exclusion":
+            role_id = roles.create_role({"role": "reader", "role_name": role_name, "tables": {"orders": {}}})
+            hermetic_fakeredis.hset(rbac_role_doc(ORG, SUPER, role_id), "tables", json.dumps(tables))
+        else:
+            roles.create_role({"role": "reader", "role_name": role_name, "tables": tables})
     return MetaReader(SUPER, ORG)
 
 
@@ -188,8 +192,8 @@ def test_a_linked_share_marker_on_the_leaf_itself_is_not_keyed(reader, hermetic_
     assert reader.get_odata_table_schema("orders", ROLE) is None
 
 
-def test_a_denied_table_is_left_out_though_get_tables_lists_it(reader):
-    assert "orders" in reader.get_tables("denied")
+def test_a_denied_table_is_left_out_of_metadata(reader):
+    assert "orders" not in reader.get_tables("denied")
     assert reader.get_odata_table_schema("orders", "denied") is None
 
 

@@ -11,7 +11,7 @@ from sqlglot.errors import ParseError
 from sqlglot.optimizer.scope import traverse_scope
 from supertable.data_classes import PredInterval, TableDefinition
 from supertable.utils import engine_reading as _engine_reading
-from supertable.utils.sql_compat import table_reading_keys, written_table
+from supertable.utils.sql_compat import normalize_and_parse, table_reading_keys, written_table
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +575,11 @@ class SQLParser:
     @staticmethod
     def _parse_query(query: str, dialect: str) -> exp.Expression:
         try:
+            if dialect == "duckdb":
+                _, statements = normalize_and_parse(query, dialect)
+                if len(statements) != 1:
+                    raise ValueError("the query must contain one executable statement")
+                return statements[0]
             return sqlglot.parse_one(query, read=dialect)
         except ParseError as e:
             message = SQLParser._build_parse_error_message(e)
@@ -772,33 +777,48 @@ class SQLParser:
                 possible |= reading.names_for(name)
             self._alias_to_possible_columns[alias] = sorted(possible - carried)
 
-    def _engine_reads(self, conditions: List[exp.Expression]) -> List[bool]:
-        """For each of *conditions*, whether DuckDB reads it in the query as
-        it is read here.
-
-        A file is ruled out by a condition of a WHERE, and the statement that
-        runs is DuckDB's reading of the query, not SQLGlot's (see
-        ``utils.engine_reading``).  The two do not read every condition
-        alike: ``s = E'a\\tb'`` compares with a tab in one and with a
-        backslash and a ``t`` in the other.  Ruled out by the reading that
-        does not run, a file with a row the statement would return is not
-        read.  So a condition counts only when DuckDB reads SQLGlot's writing
-        of it as it reads a condition of the query itself; any other rules
-        nothing out, and the file is read.
-        """
+    def _engine_reads(self, scopes, found) -> List[bool]:
+        """Accept only bounds that collectively cover each executed SELECT."""
         if self._dialect != "duckdb":
-            return [True] * len(conditions)
-        reading = self._reading
-        if reading is None or not conditions:
-            return [False] * len(conditions)
-        written: List[str] = []
-        for condition in conditions:
-            try:
-                written.append(condition.sql(dialect="duckdb", comments=False))
-            except Exception:
-                written.append("")
-        return [read is not None and read in reading.conditions
-                for read in _engine_reading.conditions_as_read(written)]
+            return [True] * len(found)
+        if self._reading is None or not found:
+            return [False] * len(found)
+        written = [condition.sql(dialect="duckdb", comments=False)
+                   for _, _, _, _, condition, _ in found]
+        digests = _engine_reading.conditions_as_read(written)
+        by_tables = {}
+        for select in self._reading.selects:
+            by_tables.setdefault(select.tables, []).append(select)
+
+        def bears_out(select, index: int) -> bool:
+            return digests[index] in select.conditions and found[index][-1] in select.bounded
+
+        accepted = [False] * len(found)
+        glot_scopes = {}
+        for tables, alone, start, end in scopes:
+            kept = []
+            for index in range(start, end):
+                if any(bears_out(select, index) for select in by_tables.get(tables, ())):
+                    accepted[index] = True
+                    kept.append(index)
+            glot_scopes.setdefault(tables, []).append((alone, kept))
+
+        for tables, selects in by_tables.items():
+            candidates = glot_scopes.get(tables)
+            if not candidates:
+                # The engine has a read occurrence the pruning plan cannot cover.
+                return [False] * len(found)
+            for select in selects:
+                if any((select.alone or not alone)
+                       and all(bears_out(select, index) for index in indices)
+                       for alone, indices in candidates):
+                    continue
+                # An occurrence whose rows are not covered must be unbounded.
+                for _, indices in candidates:
+                    for index in indices:
+                        accepted[index] = False
+                break
+        return accepted
 
     # ---------------- CTE detection ────────────────────────────────── #
 
@@ -1432,6 +1452,10 @@ class SQLParser:
         reading = getattr(self, "_reading", None)
         return True if reading is None else bool(getattr(reading, "may_hold_a_zone", True))
 
+    def makes_date(self) -> bool:
+        """Whether DuckDB's query tree produces a DATE expression."""
+        return bool(getattr(getattr(self, "_reading", None), "makes_date", False))
+
     # ---------------- Predicate extraction (read-path pruning) ----------------
 
     def _conjunct_to_constraint(
@@ -1586,18 +1610,20 @@ class SQLParser:
         # (the scan it constrains, the column, the bound, the condition it
         # was read from), in the order the query gives them: held against
         # DuckDB's reading together, below.
-        found: List[Tuple[Dict[str, PredInterval], str, PredInterval, exp.Expression]] = []
+        found = []
+        scope_bounds = []
 
         for scope in scopes:
             select = scope.expression
             if not isinstance(select, exp.Select):
                 continue
 
-            alias_to_phys: Dict[str, Tuple[str, str]] = {}
-            for name, src in scope.sources.items():
-                if isinstance(src, exp.Table):
-                    db = self._get_db_name(src) or self.default_super_name
-                    alias_to_phys[name] = (db, src.name)
+            base_tables = {name: src for name, src in scope.sources.items()
+                           if isinstance(src, exp.Table) and src.name}
+            alias_to_phys = {
+                name: (self._get_db_name(src) or self.default_super_name, src.name)
+                for name, src in base_tables.items()
+            }
             if not alias_to_phys:
                 continue
 
@@ -1608,6 +1634,7 @@ class SQLParser:
             )
 
             per_alias: Dict[str, Dict[str, PredInterval]] = {a: {} for a in alias_to_phys}
+            start = len(found)
             where = select.args.get("where")
             # A WHERE condition rules out a file only when it is a condition
             # on that table's rows one by one.  It is not where the rows a
@@ -1630,14 +1657,21 @@ class SQLParser:
                     alias, col, interval = parsed
                     if alias in renamed:
                         continue
-                    found.append((per_alias[alias], col, interval, conj))
+                    found.append((per_alias[alias], col, interval, alias, conj,
+                                  written_table(base_tables[alias])))
+
+            scope_bounds.append((tuple(sorted(written_table(src) for src in base_tables.values())),
+                                 single_alias is not None, start, len(found)))
 
             for alias, (db, tbl) in alias_to_phys.items():
                 key = (db.lower(), tbl.lower())
                 result.setdefault(key, []).append(per_alias[alias])
 
-        read_alike = self._engine_reads([conj for _d, _col, _interval, conj in found])
-        for (d, col, interval, _conj), alike in zip(found, read_alike):
+        try:
+            read_alike = self._engine_reads(scope_bounds, found)
+        except Exception:
+            return result
+        for (d, col, interval, _alias, _conj, _table), alike in zip(found, read_alike):
             if not alike:
                 continue
             if col in d:

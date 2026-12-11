@@ -286,7 +286,7 @@ def test_writes_and_reads_in_turns_are_each_right(lake):
     assert len(_held()) == 3 and all(entry["ref_count"] == 0 for entry in _held())
 
 
-def test_each_role_reads_its_rows_through_its_own_kept_view(lake):
+def test_each_role_reads_its_rows_through_its_own_materialized_policy(lake):
     con = _recorded(lake)
     lake.delete("orders", [0, 1])                             # an eu row and a us row
     eu = [i for i in range(ROWS) if _region(i) == "eu" and i != 0]
@@ -299,8 +299,9 @@ def test_each_role_reads_its_rows_through_its_own_kept_view(lake):
         assert frame["id"].to_list() == eu and frame["amount"].to_list() == [i * 10 for i in eu]
         assert lake.read(query, role=US_READER)["id"].to_list() == us
         assert lake.read(query)["id"].to_list() == [i for i in range(ROWS) if i not in (0, 1)]
-    created = con.created()
-    assert sum("WHERE" in sql and "parquet_scan(" not in sql for sql in created) == 2
+    policies = con.sent("CREATE TABLE rbac_")
+    assert len(policies) == 6 and all("WHERE" in sql for sql in policies)
+    assert len(con.sent("DROP TABLE IF EXISTS rbac_")) == 6
     assert con.sent("DROP VIEW") == []
 
     # what a role may not read it still cannot, kept view or not
@@ -388,7 +389,9 @@ def test_with_no_place_for_a_view_every_read_makes_its_own_and_drops_it(lake):
         assert lake.read(COUNT)["n"][0] == ROWS
         assert lake.read(COUNT, role=EU_READER)["n"][0] == sum(
             _region(i) == "eu" for i in range(ROWS))
-    assert len(con.created()) == 9 and len(con.sent("DROP VIEW")) == 9
+    assert len(con.created()) == 6 and len(con.sent("DROP VIEW")) == 6
+    assert len(con.sent("CREATE TABLE rbac_")) == 3
+    assert len(con.sent("DROP TABLE IF EXISTS rbac_")) == 3
     assert _views(con) == [] and _held() == []
 
 

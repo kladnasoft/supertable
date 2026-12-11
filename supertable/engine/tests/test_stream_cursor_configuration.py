@@ -19,9 +19,9 @@ admitted until 3.5.4, returned them.
 with the database's configuration, needs none of its own, and no setting holds
 a credential.
 
-These tests run the engine's real stream. The reflection view itself is a local
-one-row relation rather than a scan of the S3 paths, so nothing here opens a
-connection to any store; the endpoint is a closed local port regardless.
+These tests run the engine's real stream over a local one-row relation.
+The test inspects engine settings through its own cursor after consuming the
+caller's result.
 """
 
 from __future__ import annotations
@@ -148,10 +148,10 @@ def _rows(handle):
     ).to_pylist()
 
 
-def _settings_query():
-    return "SELECT " + ", ".join(
-        f"current_setting('{name}') AS {name}" for name in SETTINGS
-    ) + " FROM invoices"
+def _stream_settings(engine, tmp_path, engine_config):
+    with _stream(engine, tmp_path, "SELECT amount FROM invoices", engine_config) as handle:
+        assert handle.reader.read_all().to_pylist() == [{"amount": 1}]
+        return _current_settings(handle._cursor, SETTINGS)
 
 
 def _current_settings(con, names):
@@ -194,19 +194,16 @@ def test_the_cursor_reads_with_the_connections_configuration(
     reads with has to be the database's, not something given to one cursor.
     """
     for _ in range(2):
-        handle = _stream(engine, tmp_path, _settings_query(), engine_config)
-        try:
+        with _stream(engine, tmp_path, "SELECT amount FROM invoices", engine_config) as handle:
             assert handle._cursor is not handle._con
-            on_cursor = handle.reader.read_all().to_pylist()
-            assert len(on_cursor) == 1
+            assert handle.reader.read_all().to_pylist() == [{"amount": 1}]
+            on_cursor = _current_settings(handle._cursor, SETTINGS)
             assert _signing_secret(handle._cursor, S3_FILES[0]) == SECRET
-        finally:
-            handle.close()
 
         con = engine_duckdb._shared_state()["con"]
         on_connection = _current_settings(con, SETTINGS)
         assert on_connection["http_timeout"] == http_timeout
-        assert on_cursor[0] == on_connection
+        assert on_cursor == on_connection
         assert _query_views(con) == 0
 
 
@@ -220,42 +217,30 @@ def test_runtime_pragmas_reach_the_cursor(engine, tmp_path):
     finally:
         reference.close()
 
-    on_cursor = _rows(_stream(engine, tmp_path, _settings_query(), RUNTIME))[0]
+    on_cursor = _stream_settings(engine, tmp_path, RUNTIME)
     assert on_cursor["memory_limit"] == memory_limit
     assert on_cursor["threads"] == 2
     assert on_cursor["http_timeout"] == 7
     assert on_cursor["enable_external_file_cache"] is False
 
 
-@pytest.mark.parametrize("query, expected", [
-    ("SELECT current_setting('s3_access_key_id') AS k, "
-     "current_setting('s3_secret_access_key') AS s, "
-     "current_setting('s3_session_token') AS t FROM invoices",
-     [{"k": None, "s": None, "t": None}]),
-    # No row has to be readable: the projection is evaluated regardless.
-    ("SELECT current_setting('s3_secret_access_key') AS s, count(*) AS n "
-     "FROM invoices WHERE 1 = 0",
-     [{"s": None, "n": 0}]),
+@pytest.mark.parametrize("query", [
+    "SELECT current_setting('threads') FROM invoices",
+    "SELECT current_setting('threads'), count(*) FROM invoices WHERE 1 = 0",
 ])
-def test_a_query_cannot_read_the_stores_credentials(
-        engine, tmp_path, query, expected):
-    """No setting holds a credential, on the cursor or on its connection.
-
-    Two things keep these queries from a credential, and each is checked
-    alone. The read gate refuses ``current_setting`` (since 3.5.4; until then
-    it admitted these, their one source being a named table). And the engine,
-    run here without the gate, has nothing to return: on 3.5.2's first build
-    the cursor returned the store's key, secret and token, which for a
-    deployment that hands its object store's root credentials to the engine
-    is write and delete on the whole store.
-    """
+def test_caller_sql_cannot_inspect_engine_settings(engine, tmp_path, query):
     with pytest.raises(ValueError, match="engine's own state"):
         assert_read_only(query)
-    assert _rows(_stream(engine, tmp_path, query, RUNTIME)) == expected
+    with pytest.raises(ValueError, match="engine's own state"):
+        _stream(engine, tmp_path, query, RUNTIME)
 
-    con = engine_duckdb._shared_state()["con"]
-    assert _current_settings(con, CREDENTIAL_SETTINGS) == dict.fromkeys(
-        CREDENTIAL_SETTINGS)
+
+def test_the_storage_secret_does_not_populate_session_settings(engine, tmp_path):
+    with _stream(engine, tmp_path, "SELECT amount FROM invoices", RUNTIME) as handle:
+        assert handle.reader.read_all().to_pylist() == [{"amount": 1}]
+        for connection in (handle._con, handle._cursor):
+            assert _current_settings(connection, CREDENTIAL_SETTINGS) == dict.fromkeys(
+                CREDENTIAL_SETTINGS)
 
 
 @pytest.mark.parametrize("query", [
@@ -366,13 +351,13 @@ def test_a_second_stream_sends_no_engine_setting(engine, tmp_path):
     it sends them when the configuration differs from what is in force."""
     con = _recorded(engine, tmp_path)
 
-    assert _rows(_stream(engine, tmp_path, _settings_query(), RUNTIME))
+    _stream_settings(engine, tmp_path, RUNTIME)
     first = con.settings_sent()
     # after whatever configuring the store took, the runtime config has the last word
     assert first[-len(RUNTIME_STATEMENTS):] == RUNTIME_STATEMENTS
 
     for _ in range(3):
-        on_cursor = _rows(_stream(engine, tmp_path, _settings_query(), RUNTIME))[0]
+        on_cursor = _stream_settings(engine, tmp_path, RUNTIME)
         assert con.settings_sent() == []
         assert on_cursor["http_timeout"] == 7
         assert on_cursor["threads"] == 2
@@ -382,15 +367,15 @@ def test_a_second_stream_sends_no_engine_setting(engine, tmp_path):
 
 def test_a_changed_engine_configuration_is_what_the_next_stream_reads_with(engine, tmp_path):
     con = _recorded(engine, tmp_path)
-    _rows(_stream(engine, tmp_path, _settings_query(), RUNTIME))
+    _stream_settings(engine, tmp_path, RUNTIME)
     con.settings_sent()
 
     changed = dataclasses.replace(RUNTIME, duckdb_threads=4, duckdb_http_timeout=11)
-    on_cursor = _rows(_stream(engine, tmp_path, _settings_query(), changed))[0]
+    on_cursor = _stream_settings(engine, tmp_path, changed)
     assert con.settings_sent() == ["SET threads=4;", "SET GLOBAL http_timeout=11;"]
     assert (on_cursor["threads"], on_cursor["http_timeout"]) == (4, 11)
 
-    on_cursor = _rows(_stream(engine, tmp_path, _settings_query(), RUNTIME))[0]
+    on_cursor = _stream_settings(engine, tmp_path, RUNTIME)
     assert con.settings_sent() == ["SET threads=2;", "SET GLOBAL http_timeout=7;"]
     assert (on_cursor["threads"], on_cursor["http_timeout"]) == (2, 7)
 
@@ -402,7 +387,7 @@ def test_a_reconfigured_store_does_not_leave_its_own_timeout_in_force(
     ``SUPERTABLE_DUCKDB_HTTP_TIMEOUT`` (3 here).  The engine configuration (7)
     is unchanged, but it has to be sent again, or the stream reads at 3."""
     con = _recorded(engine, tmp_path)
-    assert _rows(_stream(engine, tmp_path, _settings_query(), RUNTIME))[0]["http_timeout"] == 7
+    assert _stream_settings(engine, tmp_path, RUNTIME)["http_timeout"] == 7
 
     monkeypatch.setattr(ec, "settings", dataclasses.replace(
         ec.settings, STORAGE_REGION="eu-west-1"))
@@ -411,10 +396,10 @@ def test_a_reconfigured_store_does_not_leave_its_own_timeout_in_force(
     assert _current_settings(con, ["http_timeout"]) == {"http_timeout": 3}
     con.settings_sent()
 
-    on_cursor = _rows(_stream(engine, tmp_path, _settings_query(), RUNTIME))[0]
+    on_cursor = _stream_settings(engine, tmp_path, RUNTIME)
     assert con.settings_sent() == RUNTIME_STATEMENTS
     assert on_cursor["http_timeout"] == 7
     assert _signing_secret(con, S3_FILES[0])["region"] == "eu-west-1"
 
-    _rows(_stream(engine, tmp_path, _settings_query(), RUNTIME))    # and then nothing again
+    _stream_settings(engine, tmp_path, RUNTIME)
     assert con.settings_sent() == []

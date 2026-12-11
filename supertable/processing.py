@@ -17,7 +17,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutureTimeout
 from datetime import datetime, date, timedelta, timezone
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Set, Tuple, Optional
+from typing import Any, Callable, Collection, Dict, List, Set, Tuple, Optional
 
 import polars
 import pyarrow as pa
@@ -122,6 +122,19 @@ def _union_schema(a: polars.DataFrame, b: polars.DataFrame) -> Dict[str, polars.
     return _union_schema_many([a, b])
 
 
+def _is_column_pattern(name: str) -> bool:
+    """Whether Polars expression selection interprets this name as a pattern."""
+    return name == "*" or (name.startswith("^") and name.endswith("$"))
+
+
+def _literal_columns(names):
+    if any(_is_column_pattern(name) for name in names):
+        from polars import selectors
+
+        return selectors.by_name(*names)
+    return names
+
+
 def _align_to_schema(df: polars.DataFrame, target_schema: Dict[str, polars.DataType]) -> polars.DataFrame:
     """Project *df* into *target_schema*: same column names, same order, same dtypes.
 
@@ -148,13 +161,13 @@ def _align_to_schema(df: polars.DataFrame, target_schema: Dict[str, polars.DataT
     # with the target schema instead.
     if df.height == 0:
         return polars.DataFrame(schema=target_schema)
-    exprs: List[polars.Expr] = []
+    exprs: List[polars.Expr | polars.Series] = []
     for col, dtype in target_schema.items():
         if col in df.columns:
+            held = df.get_column(col) if _is_column_pattern(col) else polars.col(col)
             if df.schema[col] != dtype:
-                exprs.append(polars.col(col).cast(dtype, strict=False))
-            else:
-                exprs.append(polars.col(col))
+                held = held.cast(dtype, strict=False)
+            exprs.append(held)
         else:
             exprs.append(polars.lit(None, dtype=dtype).alias(col))
     return df.select(exprs)
@@ -1604,6 +1617,7 @@ def compact_resources(
         must_read: bool = False,
         kinds: Optional[Dict[str, Dict[str, str]]] = None,
         placed: Optional[Dict[str, List[str]]] = None,
+        include_files: Collection[str] = (),
 ) -> Tuple[int, int, List[Dict], Set[str]]:
     """Compact small parquet files in a snapshot's resources list.
 
@@ -1734,10 +1748,17 @@ def compact_resources(
             (resource["file"], int(resource.get("file_size") or 0))
             for resource in resources if resource.get("file")
         ]
+    only_for_names = set(include_files).difference(file for file, _ in candidates) if include_files else set()
+    if only_for_names:
+        candidates.extend((resource["file"], int(resource.get("file_size") or 0))
+                          for resource in resources if resource.get("file") in only_for_names)
 
     if not candidates:
         return 0, 0, [], set()
 
+    from supertable.simple_table import _columns_recorded
+
+    schema_names = _columns_recorded(snapshot.get("schema"))
     new_resources: List[Dict] = []
     sunset_files: Set[str] = set()
     total_rows = 0
@@ -1797,7 +1818,8 @@ def compact_resources(
         table; or leave them, when that would change nothing or cannot be
         done."""
         nonlocal total_rows
-        if disagreed and len(chunk.files) == 1 and not chunk.changed and not must_read:
+        if (len(chunk.files) == 1 and not chunk.changed and not must_read
+                and (disagreed or chunk.files[0] in only_for_names)):
             # A file that found no other of its like among the candidates.
             # Written again by itself it would be the file it is.
             p.add("compact_files_left_alone", 1)
@@ -1852,7 +1874,7 @@ def compact_resources(
             for number, group in enumerate(groups):
                 for file in group:
                     group_of[file] = number
-                if len(group) == 1 and not must_read:
+                if len(group) == 1 and not must_read and group[0] not in include_files:
                     alone.add(group[0])
             sizes = dict(candidates)
             candidates = [(file, sizes[file]) for group in groups for file in group]
@@ -1901,7 +1923,8 @@ def compact_resources(
                     stored_ahead = 0
             chunk = open_chunks[-1] if open_chunks else None
         else:
-            chunk = next((c for c in open_chunks if c.takes(existing_df)), None)
+            named = _normalise_legacy_columns(existing_df, schema_names)
+            chunk = next((c for c in open_chunks if c.takes(named)), None)
             if chunk is None:
                 if open_chunks:
                     disagreed = True
@@ -1909,8 +1932,8 @@ def compact_resources(
                 chunk = _MergeChunk()
                 chunk.stored, stored_ahead = stored_ahead, 0
                 open_chunks.append(chunk)
-            chunk.add(file_path, existing_df, int(file_size or 0),
-                      changed=existing_df.height != rows_read)
+            chunk.add(file_path, named, int(file_size or 0),
+                      changed=existing_df.height != rows_read or named is not existing_df)
 
         # Flush when the buffered chunk reaches the per-table cap, in stored
         # bytes or in estimated decoded bytes, whichever comes first.  A chunk
@@ -2184,6 +2207,9 @@ def _rows_already_in_order(write_df: polars.DataFrame, sort_cols: List[str]) -> 
         return False
 
 
+SAFE_FLOAT_STATISTICS = "nan_safe_v1"
+
+
 def _write_single_parquet_file(
         write_df, overwrite_columns, target_dir, new_resources, compression_level=10,
         profiler: Optional[Profiler] = None,
@@ -2220,7 +2246,7 @@ def _write_single_parquet_file(
     )
     if sort_cols and write_df.height > 0 and not _rows_already_in_order(write_df, sort_cols):
         with p.span("write.sort"):
-            write_df = write_df.sort(sort_cols)
+            write_df = write_df.sort(_literal_columns(sort_cols))
 
     # Write to the active storage backend.
     #
@@ -2238,6 +2264,7 @@ def _write_single_parquet_file(
     # ``parquet_metadata()`` view only surfaces the deprecated ``min``/``max``
     # columns and reports NULL for them.  Do not "fix" that NULL by reverting
     # this; check pruning, not the metadata view.
+    polars_encoded = False
     try:
         with p.span("write.parquet_encode"):
             buf = io.BytesIO()
@@ -2253,6 +2280,7 @@ def _write_single_parquet_file(
         if hasattr(_get_storage(), "write_bytes"):
             with p.span("write.upload_bytes"):
                 _get_storage().write_bytes(new_parquet_path, data)
+            polars_encoded = True
             # The uploaded bytes ARE ``data`` here, so parse the footer in memory
             # (footer-only, no decode, no network round-trip) for stats reuse.
             # ONLY on this path: the write_parquet / polars fallbacks below
@@ -2280,6 +2308,7 @@ def _write_single_parquet_file(
                     statistics=True,
                     row_group_size=_PARQUET_ROW_GROUP_SIZE,
                 )
+            polars_encoded = True
     except Exception:
         # Fall back to polars' own encoder (it accepts dtype shapes pyarrow's
         # writer can reject) but keep the destination on the ACTIVE storage
@@ -2310,6 +2339,8 @@ def _write_single_parquet_file(
                     row_group_size=_PARQUET_ROW_GROUP_SIZE,
                 )
 
+        polars_encoded = True
+
     # Determine file size
     try:
         with p.span("write.size_lookup"):
@@ -2327,14 +2358,10 @@ def _write_single_parquet_file(
     p.add("rows_written", int(rows))
     p.add("bytes_written", int(file_size))
 
-    new_resources.append(
-        {
-            "file": new_parquet_path,
-            "file_size": int(file_size),
-            "rows": rows,
-            "columns": columns,
-        }
-    )
+    resource = {"file": new_parquet_path, "file_size": int(file_size), "rows": rows, "columns": columns}
+    if polars_encoded:
+        resource["float_statistics"] = SAFE_FLOAT_STATISTICS
+    new_resources.append(resource)
 
     # The file is written and holds exactly the rows of write_df (sorting
     # moved rows, not values), under the size the snapshot will list it with.
@@ -2426,8 +2453,18 @@ def filter_stale_incoming_rows(
         return incoming_df
 
     # Columns we need from existing files: overwrite keys + the newer_than column
-    overwrite_columns = list(overwrite_columns)
-    needed_cols = list(dict.fromkeys(overwrite_columns + [newer_than_col]))
+    original_keys = list(overwrite_columns)
+    original_version = newer_than_col
+    original_names = list(dict.fromkeys(original_keys + [original_version]))
+    aliases = _comparison_aliases(incoming_df.columns, original_names)
+    original_df = incoming_df
+    overwrite_columns = original_keys
+    needed_cols = original_names
+    if aliases:
+        incoming_df = incoming_df.rename(aliases)
+        overwrite_columns = [aliases.get(name, name) for name in original_keys]
+        needed_cols = [aliases.get(name, name) for name in original_names]
+        newer_than_col = aliases.get(newer_than_col, newer_than_col)
     # The incoming keys, made when a file turns out to lack a key column.
     incoming_keys: Optional[polars.DataFrame] = None
     lacking_asked: Dict[tuple, bool] = {}
@@ -2443,14 +2480,16 @@ def filter_stale_incoming_rows(
                 continue
             if type(part) is polars.DataFrame:
                 # A key or version column the file spells in another case.
-                part = _columns_bound_by_name(part, needed_cols)
+                part = _columns_bound_by_name(part, original_names, file_path)
             # A small file that had to be read is known from here on (see "the key
             # values of small files"): the matching that follows finds it in
             # file_cache and reads nothing, so this is where it is met.
-            remember_file_key_values(file_path, file_size, part, overwrite_columns)
+            remember_file_key_values(file_path, file_size, part, original_keys)
             # Cache the full DataFrame for downstream reuse (avoids double-read)
             if file_cache is not None:
                 file_cache[file_path] = part
+            if aliases:
+                part = _alias_comparison_frame(part, original_names, aliases)
             # If the file doesn't have the newer_than column, skip it (legacy data → allow overwrite)
             if newer_than_col not in part.columns:
                 continue
@@ -2482,7 +2521,7 @@ def filter_stale_incoming_rows(
 
     if not existing_parts:
         # No existing data with the newer_than column → all incoming rows proceed
-        return incoming_df
+        return original_df
 
     # The files are taken by the types their key and version columns have:
     # the rows of files that agree are put end to end, and each such group is
@@ -2511,6 +2550,12 @@ def filter_stale_incoming_rows(
     numbered = incoming_df.select(
         [polars.col(c) for c in dict.fromkeys(overwrite_columns + [newer_than_col])]
     ).with_row_index(position)
+    incoming_type = incoming_df.schema[newer_than_col]
+    invalid_version = None
+    if isinstance(incoming_type, polars.Enum):
+        invalid_version = _unused_column_name(
+            [*incoming_df.columns, position, greatest], "__version_without_category__",
+        )
     stale: List[polars.Series] = []
     # The keys of every group are matched before any version is compared: a
     # key the join refuses is what such a write is refused for, whichever
@@ -2523,10 +2568,13 @@ def filter_stale_incoming_rows(
             existing = parts[0] if len(parts) == 1 else polars.concat(parts, how="vertical")
         # Get max(newer_than_col) per key group from existing data
         with p.span("newer_than.group_agg"):
-            existing_max = existing.group_by(overwrite_columns).agg(
-                _greatest_version(newer_than_col, existing.schema[newer_than_col])
-                .alias(greatest)
-            )
+            stored_type = existing.schema[newer_than_col]
+            aggregates = [_greatest_version(newer_than_col, stored_type, incoming_type).alias(greatest)]
+            if invalid_version is not None and _is_lexical_version(stored_type):
+                version = polars.col(newer_than_col)
+                ordered = version.cast(polars.String).cast(incoming_type, strict=False)
+                aggregates.append((version.is_not_null() & ordered.is_null()).any().alias(invalid_version))
+            existing_max = existing.group_by(overwrite_columns).agg(aggregates)
         # Inner join: only the incoming rows this group holds the key of are
         # compared with it.  nulls_equal=True so a NULL key compares against
         # the existing NULL group's max, consistent with the null-safe delete
@@ -2540,30 +2588,44 @@ def filter_stale_incoming_rows(
             )
         if joined.height:
             matched.append(joined)
+        for shown, keys in _read_equivalent_keys(existing_max, numbered, overwrite_columns):
+            keys, shown = _untyped_keys_typed(keys, shown, overwrite_columns)
+            joined = keys.join(shown, on=overwrite_columns, how="inner", nulls_equal=True)
+            if joined.height:
+                matched.append(joined)
     for joined in matched:
         with p.span("newer_than.join_filter"):
+            if invalid_version is not None and invalid_version in joined.columns and joined.get_column(invalid_version).any():
+                raise VersionNotComparable(
+                    f"newer_than: a live version in column {original_version!r} is outside the incoming "
+                    "Enum's category list. Add the category or use a text version consistently."
+                )
             # An incoming row is kept where the group has no version for its
             # key (every one of them NULL), or an older one.
             newer = _is_newer(
                 polars.col(newer_than_col), polars.col(greatest),
                 joined.schema[newer_than_col], joined.schema[greatest],
-                column=newer_than_col)
+                column=original_version)
             kept = (polars.col(greatest).is_null() | newer).fill_null(False)
             stale.append(joined.filter(~kept).get_column(position))
 
     if not stale:
-        return incoming_df
+        return original_df
     stale_rows = polars.concat(stale).unique()
     if stale_rows.len() == 0:
-        return incoming_df
+        return original_df
     return (
-        incoming_df.with_row_index(position)
+        original_df.with_row_index(position)
         .filter(~polars.col(position).is_in(stale_rows.implode()))
         .drop(position)
     )
 
 
-def _greatest_version(column: str, dtype) -> "polars.Expr":
+def _is_lexical_version(dtype) -> bool:
+    return dtype == polars.String or dtype is polars.Categorical or isinstance(dtype, polars.Categorical)
+
+
+def _greatest_version(column: str, dtype, incoming_type) -> "polars.Expr":
     """The greatest value of the version column *column* in a group of rows,
     in the order versions are compared in (``_is_newer``).
 
@@ -2575,9 +2637,19 @@ def _greatest_version(column: str, dtype) -> "polars.Expr":
     got in with the write probe on, whose rows arrive as one chunk.  A group
     that holds a NaN has NaN for its greatest, wherever its rows lie.
     """
-    greatest = polars.col(column).max()
-    if dtype in _FRACTIONS:
-        return (polars.when(polars.col(column).is_nan().any())
+    value = polars.col(column)
+    if dtype != incoming_type:
+        if isinstance(incoming_type, polars.Enum) and _is_lexical_version(dtype):
+            return value.cast(polars.String).cast(incoming_type, strict=False).max()
+        if isinstance(dtype, polars.Enum) and _is_lexical_version(incoming_type):
+            lexical = polars.Enum(sorted(dtype.categories))
+            return value.cast(lexical).max().cast(polars.String)
+    if isinstance(dtype, polars.Categorical) and (
+            dtype != incoming_type or getattr(dtype, "ordering", None) == "physical"):
+        return value.cast(polars.String).max()
+    greatest = value.max()
+    if dtype.is_float():
+        return (polars.when(value.is_nan().any())
                 .then(polars.lit(float("nan"), dtype=dtype)).otherwise(greatest))
     return greatest
 
@@ -2611,7 +2683,6 @@ _WHOLE_SPAN = {
     polars.UInt8: (0.0, 2.0 ** 8, 3), polars.UInt16: (0.0, 2.0 ** 16, 5),
     polars.UInt32: (0.0, 2.0 ** 32, 10), polars.UInt64: (0.0, 2.0 ** 64, 20),
 }
-_FRACTIONS = (polars.Float32, polars.Float64)
 _DECIMAL_DIGITS = 38
 
 
@@ -2713,6 +2784,8 @@ def _is_newer(incoming: "polars.Expr", existing: "polars.Expr", incoming_type, e
         raise VersionNotComparable(
             f"newer_than: the version column {column!r} is {a} in the incoming rows and {b} in a file "
             f"of the table; a list, an array or a struct is no version, and cannot be compared")
+    if a == b and isinstance(a, polars.Categorical) and getattr(a, "ordering", None) == "physical":
+        return incoming.cast(polars.String) > existing.cast(polars.String)
     if a == b or _is_untyped(a) or _is_untyped(b):
         return incoming > existing
 
@@ -2761,11 +2834,11 @@ def _is_newer(incoming: "polars.Expr", existing: "polars.Expr", incoming_type, e
         return _none_where_either_is_null(incoming, existing, (
             (existing < 0)
             | (incoming.cast(polars.UInt64) > existing.cast(polars.UInt64, strict=False))))
-    if whole_a is not None and b in _FRACTIONS:
+    if whole_a is not None and b.is_float():
         return _whole_newer_than_fraction(incoming, existing, whole_a)
-    if a in _FRACTIONS and whole_b is not None:
+    if a.is_float() and whole_b is not None:
         return _fraction_newer_than_whole(incoming, existing, whole_b)
-    if a in _FRACTIONS and b in _FRACTIONS:
+    if a.is_float() and b.is_float():
         return incoming > existing                      # a FLOAT is a DOUBLE, exactly
 
     decimal_a, decimal_b = isinstance(a, polars.Decimal), isinstance(b, polars.Decimal)
@@ -2776,13 +2849,11 @@ def _is_newer(incoming: "polars.Expr", existing: "polars.Expr", incoming_type, e
         if x is not None and y is not None:
             return x > y
 
-    # Text, and text stored as numbered categories, is what its file holds:
-    # text.  That goes for an Enum beside text as for a Categorical.  An
-    # Enum beside text was refused here, while the scan, which reads the
-    # file's text, compared the two as texts: the same write was refused or
-    # carried out by whether the scan was on.  (Two Enums of one type are
-    # compared above, in the order of their categories; two Enums of two
-    # types have two orders, and stay refused.)
+    # The incoming representation determines the order. Text requests use
+    # lexical order. Enum requests use their declared order for stored text,
+    # with out-of-category values rejected by the caller before comparison.
+    if isinstance(a, polars.Enum) and _is_lexical_version(b):
+        return incoming > existing.cast(polars.String).cast(a)
     text_a, text_b = a == polars.Utf8 or _is_text_by_category(a), b == polars.Utf8 or _is_text_by_category(b)
     if text_a and text_b and not (isinstance(a, polars.Enum) and isinstance(b, polars.Enum)):
         return incoming.cast(polars.Utf8) > existing.cast(polars.Utf8)
@@ -2997,6 +3068,27 @@ def _unused_column_name(taken, base: str = "__st_row_position__") -> str:
     return name
 
 
+def _comparison_aliases(columns, names):
+    """Names used in joins and grouping where Polars expands selectors."""
+    literal = [name for name in names if _is_column_pattern(name)]
+    if not literal:
+        return {}
+    taken = set(columns) | set(names) | {ROWID_COL, TOMBSTONE_FILE_COL}
+    aliases = {}
+    for name in dict.fromkeys(literal):
+        alias = _unused_column_name(taken, "__st_literal__")
+        aliases[name] = alias
+        taken.add(alias)
+    return aliases
+
+
+def _alias_comparison_frame(frame, names, aliases):
+    requested = dict.fromkeys([*names, ROWID_COL])
+    return frame.select(_literal_columns([name for name in requested if name in frame.columns])).rename(
+        {name: alias for name, alias in aliases.items() if name in frame.columns}
+    )
+
+
 # ---------------------------------------------------------------------------
 # A key column a file does not have, or has without a type
 # ---------------------------------------------------------------------------
@@ -3015,38 +3107,83 @@ def _unused_column_name(taken, base: str = "__st_row_position__") -> str:
 # it has on the other before the two are compared; the join refused the two
 # as columns of different types, and the write failed.
 
-def _columns_bound_by_name(frame: polars.DataFrame, wanted: List[str]) -> polars.DataFrame:
-    """*frame*, the rows of one file, with every column of *wanted* that the
-    file spells in another case named as it is wanted.
+def _coalesce_physical_columns(frame: polars.DataFrame, names: List[str]):
+    """An expression for disjoint spellings of the same type, or None."""
+    from polars import selectors as cs
 
-    To a read ``ID`` in one file and ``id`` in another are one column
-    (``fold_column_name``).  A keyed write took a column by its exact name:
-    an upsert of ``id = 2`` left the row ``ID = 2`` of an older file in the
-    table beside the one it wrote, and a version column spelled another way
-    was no version, so a stale row replaced a newer one.  Once a key column a
-    file does not have counted as NULL in it (``_with_keys_it_lacks``), a
-    delete of the rows whose ``id`` is NULL deleted every row of a file that
-    spells the column ``ID``.
+    if len({frame.schema[name] for name in names}) != 1:
+        return None
+    columns = [cs.by_name(name) for name in names]
+    simultaneous = frame.select(
+        (polars.sum_horizontal([col.is_not_null().cast(polars.UInt32) for col in columns]) > 1).any()
+    ).item()
+    return None if simultaneous else polars.coalesce(columns)
 
-    A column the file has under the wanted name is that column.  Otherwise it
-    is the first column of the file that is the same name without case, as it
-    is for a read, unless that one is wanted under its own name.
-    """
+
+def _columns_bound_by_name(frame: polars.DataFrame, wanted: List[str], path: str = "") -> polars.DataFrame:
+    """Bind requested columns as the reader does, with exact system names."""
+    if not wanted:
+        return frame
+    from supertable.legacy_columns import ColumnNamedTwice, SYSTEM_COLUMNS
+
     columns = frame.columns
     there = set(columns)
-    missing = [name for name in wanted if name not in there]
-    if not missing:
-        return frame
-    kept = set(wanted)
-    first: Dict[str, str] = {}
+    asked = set(wanted)
+    groups: Dict[str, List[str]] = {}
     for name in columns:
-        first.setdefault(fold_column_name(name), name)
-    renamed: Dict[str, str] = {}
-    for name in missing:
-        other = first.get(fold_column_name(name))
-        if other is not None and other not in kept and other not in renamed:
-            renamed[other] = name
+        folded = fold_column_name(name)
+        if folded not in SYSTEM_COLUMNS:
+            groups.setdefault(folded, []).append(name)
+    renamed = {}
+    for name in dict.fromkeys(wanted):
+        folded = fold_column_name(name)
+        if folded in SYSTEM_COLUMNS:
+            continue
+        matches = [other for other in groups.get(folded, ())
+                   if other == name or (other not in asked and other not in renamed)]
+        if len(matches) == 1 and name not in there:
+            renamed[matches[0]] = name
+        elif len(matches) > 1:
+            expression = _coalesce_physical_columns(frame, matches)
+            if expression is None:
+                raise ColumnNamedTwice(
+                    f"Legacy file {path!r} has multiple physical columns {matches!r} for {name!r}. "
+                    "Rewrite those columns under distinct names before matching rows by this column."
+                )
+            frame = frame.with_columns(expression.alias(name)).drop(
+                _literal_columns([other for other in matches if other != name])
+            )
     return frame.rename(renamed) if renamed else frame
+
+
+def _normalise_legacy_columns(frame: polars.DataFrame, schema_names) -> polars.DataFrame:
+    """Repair unambiguous duplicate spellings in a file being rewritten."""
+    from supertable.legacy_columns import SYSTEM_COLUMNS, names_need_attention, unused_spelling
+
+    columns = frame.columns
+    if not names_need_attention(columns):
+        return frame
+    from polars import selectors as cs
+
+    groups: Dict[str, List[str]] = {}
+    for name in columns:
+        groups.setdefault(fold_column_name(name), []).append(name)
+    taken = set(groups) | {fold_column_name(name) for name in schema_names}
+    replaced = {}
+    dropped = set()
+    for folded, group in groups.items():
+        if folded in SYSTEM_COLUMNS:
+            for name in group:
+                if name != folded:
+                    replaced[name] = cs.by_name(name).alias(unused_spelling(name, taken))
+        elif len(group) > 1:
+            expression = _coalesce_physical_columns(frame, group)
+            if expression is not None:
+                replaced[group[0]] = expression.alias(group[0])
+                dropped.update(group[1:])
+    if not replaced:
+        return frame
+    return frame.select([replaced.get(name, cs.by_name(name)) for name in columns if name not in dropped])
 
 
 def _incoming_null_keys(incoming_keys: polars.DataFrame, columns: tuple) -> bool:
@@ -3322,6 +3459,109 @@ def _timestamps_the_join_compares(one: str, other: str) -> bool:
     return kinds != {"date", "nanoseconds"}
 
 
+def _key_as_read(expr: polars.Expr, dtype) -> Optional[polars.Expr]:
+    """Return a key expression truncated to the precision DuckDB reads."""
+    zoned_ns = isinstance(dtype, polars.Datetime) and dtype.time_unit == "ns" and dtype.time_zone
+    if dtype == polars.Time or zoned_ns:
+        physical = expr.to_physical()
+        remainder = physical % 1_000
+        # DuckDB truncates toward zero, including timestamps before 1970.
+        delta = polars.when((physical < 0) & (remainder != 0)).then(remainder - 1_000).otherwise(remainder)
+        cut = physical - delta
+        if zoned_ns:
+            edge = 2 ** 63 - 1
+            # Keep historical infinity sentinels out of the finite key range.
+            cut = polars.when(physical.is_in([-edge, edge])).then(physical).otherwise(cut)
+        return cut.cast(dtype)
+    if isinstance(dtype, polars.Struct):
+        fields = []
+        for field in dtype.fields:
+            cut = _key_as_read(polars.field(field.name), field.dtype)
+            if cut is not None:
+                fields.append(cut.alias(field.name))
+        return expr.struct.with_fields(fields) if fields else None
+    if isinstance(dtype, (polars.List, polars.Array)):
+        cut = _key_as_read(polars.element(), dtype.inner)
+        if cut is None:
+            return None
+        if isinstance(dtype, polars.Array):
+            return expr.cast(polars.List(dtype.inner)).list.eval(cut).cast(dtype)
+        return expr.list.eval(cut)
+    return None
+
+
+def _read_equivalent_keys(existing, incoming, on):
+    """Yield match inputs for the precision choices present in the incoming keys.
+
+    An off-grid component uses the stored value exactly. Another component
+    of the same key can still use the value shown by a read.
+    """
+    cuts = []
+    schema = existing.schema
+    for name in on:
+        dtype = schema[name]
+        if dtype != polars.Time and not isinstance(dtype, (polars.Datetime, polars.Struct, polars.List, polars.Array)):
+            continue
+        expr = _key_as_read(polars.col(name), dtype)
+        if expr is not None:
+            cuts.append((name, expr))
+    if not cuts:
+        return
+    shown = existing.with_columns(expr.alias(name) for name, expr in cuts)
+    changed = [name for name, _ in cuts
+               if not shown.get_column(name).equals(existing.get_column(name))]
+    if not changed:
+        return
+    comparisons = []
+    for name in changed:
+        column = polars.col(name)
+        cut = _key_as_read(column, incoming.schema[name])
+        comparisons.append(column.eq_missing(cut) if cut is not None else polars.lit(True))
+    if len(changed) == 1:
+        keys = incoming.filter(comparisons[0])
+        if keys.height:
+            yield shown, keys
+        return
+
+    taken = set(incoming.columns)
+    masks = {}
+    for expr in comparisons:
+        name = _unused_column_name(taken, "__st_time_precision__")
+        taken.add(name)
+        masks[name] = expr
+    choices = incoming.with_columns(**masks).partition_by(list(masks), as_dict=True, include_key=False)
+    for aligned, keys in choices.items():
+        if not any(aligned):
+            continue
+        frame = shown if all(aligned) else existing.with_columns(
+            shown.get_column(name) for name, use_visible in zip(changed, aligned) if use_visible
+        )
+        yield frame, keys
+
+
+def _matching_key_rows(existing, incoming, on):
+    """Match original row identities by exact and read-equivalent keys."""
+    if type(existing) is not polars.DataFrame:
+        return existing.join(incoming, on=on, how="semi", nulls_equal=True)
+    alternatives = _read_equivalent_keys(existing, incoming, on)
+    first = next(alternatives, None)
+    if first is None:
+        left, right = _untyped_keys_typed(existing, incoming, on)
+        return left.join(right, on=on, how="semi", nulls_equal=True, maintain_order="left")
+
+    position = _unused_column_name(existing.columns)
+    numbered = existing.with_row_index(position)
+    left, right = _untyped_keys_typed(numbered, incoming, on)
+    positions = left.join(right, on=on, how="semi", nulls_equal=True).get_column(position)
+    while first is not None:
+        shown, keys = first
+        left, right = _untyped_keys_typed(shown.with_row_index(position), keys, on)
+        extra = left.join(right, on=on, how="semi", nulls_equal=True).get_column(position)
+        positions = polars.concat([positions, extra]).unique()
+        first = next(alternatives, None)
+    return numbered.filter(polars.col(position).is_in(positions.implode())).drop(position)
+
+
 def _delete_pairs_of_one_file(
         existing_df,
         file: str,
@@ -3336,14 +3576,8 @@ def _delete_pairs_of_one_file(
     Kept for whatever is handed over in place of a polars frame (a subclass, a
     stand-in): it is asked exactly what it was always asked.
     """
-    if type(existing_df) is polars.DataFrame:
-        existing_df, incoming_keys = _untyped_keys_typed(existing_df, incoming_keys, overwrite_columns)
     with p.span("delete.semi_join"):
-        # nulls_equal=True so a NULL in an overwrite key matches an existing
-        # NULL (null-safe overwrite/delete), unlike SQL's NULL != NULL.
-        matched = existing_df.join(
-            incoming_keys, on=overwrite_columns, how="semi", nulls_equal=True
-        )
+        matched = _matching_key_rows(existing_df, incoming_keys, overwrite_columns)
     if matched.height == 0:
         return None
     if without_rowid is not None:
@@ -3385,16 +3619,8 @@ def _delete_pairs_of_batch(
     else:
         position = _unused_column_name(frames[0].columns)
         batch = polars.concat(frames, how="vertical").with_row_index(position)
-    batch, incoming_keys = _untyped_keys_typed(batch, incoming_keys, overwrite_columns)
-
     with p.span("delete.semi_join"):
-        # nulls_equal=True so a NULL in an overwrite key matches an existing
-        # NULL (null-safe overwrite/delete), unlike SQL's NULL != NULL.
-        # maintain_order: the rows keep the order the files had them in.
-        matched = batch.join(
-            incoming_keys, on=overwrite_columns, how="semi", nulls_equal=True,
-            maintain_order="left",
-        )
+        matched = _matching_key_rows(batch, incoming_keys, overwrite_columns)
     if matched.height == 0:
         return None
 
@@ -3474,11 +3700,18 @@ def identify_deleted_rowids(
         # Not all predicate columns present in the incoming df — nothing to match.
         return empty_delete_pairs()
     with p.span("delete.incoming_keys"):
-        incoming_keys = df.select(overwrite_columns).unique()
+        incoming_keys = df.select(_literal_columns(overwrite_columns)).unique()
 
     # The columns a file is matched on and read from; the row id once, also
     # when it is itself a key.
-    needed = list(dict.fromkeys(list(overwrite_columns) + [ROWID_COL]))
+    original_keys = overwrite_columns
+    original_names = list(dict.fromkeys(list(overwrite_columns) + [ROWID_COL]))
+    aliases = _comparison_aliases(df.columns, original_keys)
+    needed = original_names
+    if aliases:
+        incoming_keys = incoming_keys.rename(aliases)
+        overwrite_columns = [aliases.get(name, name) for name in original_keys]
+        needed = [aliases.get(name, name) for name in original_names]
 
     # Whether a row of the incoming keys is NULL in a set of key columns:
     # asked once for the columns a file lacks (``_with_keys_it_lacks``).
@@ -3545,22 +3778,24 @@ def identify_deleted_rowids(
             if file_cache is not None and file in file_cache:
                 existing_df = file_cache.get(file)
                 if type(existing_df) is polars.DataFrame:
-                    existing_df = _columns_bound_by_name(existing_df, needed)
+                    existing_df = _columns_bound_by_name(existing_df, original_names, file)
             else:
                 existing_df = reads.read(file, file_size)
                 # A key column the file spells in another case is that column
                 # (``_columns_bound_by_name``).
                 if type(existing_df) is polars.DataFrame:
-                    existing_df = _columns_bound_by_name(existing_df, needed)
+                    existing_df = _columns_bound_by_name(existing_df, original_names, file)
                 # A small file that had to be read is known from here on: the next
                 # write of this process whose keys it does not hold will not read
                 # it (see "the key values of small files").  Only a frame read
                 # here is taken for the file: what a caller put in file_cache is
                 # the caller's, and may be less than the file.
                 if existing_df is not None:
-                    remember_file_key_values(file, file_size, existing_df, overwrite_columns)
+                    remember_file_key_values(file, file_size, existing_df, original_keys)
             if existing_df is None:
                 continue
+            if aliases:
+                existing_df = _alias_comparison_frame(existing_df, original_names, aliases)
             if type(existing_df) is polars.DataFrame:
                 # A key column the file does not have is NULL in every row of
                 # it (see the note above ``_with_keys_it_lacks``).
@@ -3573,12 +3808,7 @@ def identify_deleted_rowids(
                 # so those that match are counted for the caller to refuse.
                 if without_rowid is not None and all(
                         c in existing_df.columns for c in overwrite_columns):
-                    counted, keys = existing_df, incoming_keys
-                    if type(counted) is polars.DataFrame:
-                        counted, keys = _untyped_keys_typed(counted, keys, overwrite_columns)
-                    nameless = counted.join(
-                        keys, on=overwrite_columns, how="semi", nulls_equal=True,
-                    ).height
+                    nameless = _matching_key_rows(existing_df, incoming_keys, overwrite_columns).height
                     if nameless:
                         without_rowid.append((file, int(nameless)))
                 continue
@@ -3776,7 +4006,7 @@ def _duckdb_probe_overlap_matches(
             get_pooled_duckdb_connection,
             configure_httpfs_and_s3,
             escape_parquet_path,
-            quote_if_needed,
+            quote_identifier,
         )
     except Exception as e:
         logging.info(f"[write-probe] duckdb unavailable, using polars path: {e}")
@@ -3811,14 +4041,15 @@ def _duckdb_probe_overlap_matches(
     # the order of a set, so with both spellings among them the name was one
     # or the other from run to run.
     def as_asked(column: str) -> str:
-        return f"src.{quote_if_needed(column)} AS {quote_if_needed(column)}"
+        quoted = quote_identifier(column)
+        return f"src.{quoted} AS {quoted}"
 
     select_cols = ["filename", as_asked(ROWID_COL)]
-    select_cols += [as_asked(c) for c in overwrite_columns]
-    if newer_than_col and newer_than_col not in overwrite_columns:
+    select_cols += [as_asked(c) for c in overwrite_columns if c != ROWID_COL]
+    if newer_than_col and newer_than_col != ROWID_COL and newer_than_col not in overwrite_columns:
         select_cols.append(as_asked(newer_than_col))
     join_cond = " AND ".join(
-        f"src.{quote_if_needed(c)} IS NOT DISTINCT FROM k.{quote_if_needed(c)}"
+        f"src.{quote_identifier(c)} IS NOT DISTINCT FROM k.{quote_identifier(c)}"
         for c in overwrite_columns
     )
     ik_name = f"__st_ik_{uuid.uuid4().hex}"
@@ -3918,9 +4149,13 @@ def _align_keys_to_incoming(
     for c in overwrite_columns:
         if c in matched.columns and c in incoming_df.columns:
             if matched.schema[c] != incoming_df.schema[c]:
+                if c in (ROWID_COL, TIMESTAMP_COL):
+                    raise TypeError(f"The scan cannot cast the system column {c!r} to a key type.")
                 casts.append(polars.col(c).cast(incoming_df.schema[c]))
     if newer_than_col and newer_than_col in matched.columns and newer_than_col in incoming_df.columns:
         if matched.schema[newer_than_col] != incoming_df.schema[newer_than_col]:
+            if newer_than_col in (ROWID_COL, TIMESTAMP_COL):
+                raise TypeError(f"The scan cannot cast the system column {newer_than_col!r} to a version type.")
             casts.append(polars.col(newer_than_col).cast(incoming_df.schema[newer_than_col]))
     return matched.with_columns(casts) if casts else matched
 
@@ -3968,7 +4203,9 @@ def _derive_stale_and_deletes(
         greatest = _unused_column_name(incoming_df.columns, "__existing_max__")
         with p.span("newer_than.group_agg"):
             existing_max = live.group_by(overwrite_columns).agg(
-                _greatest_version(newer_than_col, live.schema[newer_than_col])
+                _greatest_version(
+                    newer_than_col, live.schema[newer_than_col], incoming_df.schema[newer_than_col],
+                )
                 .alias(greatest)
             )
         with p.span("newer_than.join_filter"):
@@ -3979,7 +4216,10 @@ def _derive_stale_and_deletes(
             )
             filtered = joined.filter(
                 polars.col(greatest).is_null()
-                | (polars.col(newer_than_col) > polars.col(greatest))
+                | _is_newer(
+                    polars.col(newer_than_col), polars.col(greatest),
+                    joined.schema[newer_than_col], joined.schema[greatest], column=newer_than_col,
+                )
             ).drop(greatest)
     else:
         filtered = incoming_df
@@ -4568,6 +4808,9 @@ def _the_scan_compares_as_the_join(
         # column: such a write is left to it.
         if any(fold_column_name(str(c)) == TOMBSTONE_FILE_COL for c in columns):
             return False
+        if TIMESTAMP_COL in columns or (
+                ROWID_COL in columns and incoming_df.schema[ROWID_COL] != polars.Int64):
+            return False
         if stored_stats_df is None or stored_stats_df.height == 0:
             return False
         described = stats_derived(
@@ -4586,7 +4829,8 @@ def _the_scan_compares_as_the_join(
         # (text where the frame has whole numbers, another scale).  The join
         # binds the name file by file and is the reference: it is left the
         # write.
-        if _spelled_another_way(stored_stats_df, columns, candidates):
+        bound_columns = columns if ROWID_COL in columns else [*columns, ROWID_COL]
+        if _spelled_another_way(stored_stats_df, bound_columns, candidates):
             return False
         # A file that holds one of these columns as a nested one (a struct,
         # a list).  The statistics name a nested column by its leaves, each
@@ -4723,6 +4967,7 @@ def resolve_overwrite_writes(
         without_rowid: Optional[List[Tuple[str, int]]] = None,
         statistics: Any = _STATISTICS_NOT_GIVEN,
         kinds_seen: Optional[Dict[str, Set[tuple]]] = None,
+        never_ruled_out: Collection[str] = (),
 ) -> Tuple[polars.DataFrame, List[Tuple[str, int]]]:
     """Single-pass overwrite resolution: stale filtering + delete-vector pairs.
 
@@ -4762,7 +5007,7 @@ def resolve_overwrite_writes(
         # polars path, which returns no pairs and filters nothing).
         return incoming_df, empty_delete_pairs()
 
-    incoming_keys = incoming_df.select(overwrite_columns).unique()
+    incoming_keys = incoming_df.select(_literal_columns(overwrite_columns)).unique()
 
     # The small files this process knows to hold none of these keys are not
     # candidates: neither the probe, nor the stale filter, nor the matching
@@ -4771,6 +5016,7 @@ def resolve_overwrite_writes(
     every_overlap_true = overlap_true
     overlapping_files = drop_files_without_incoming_keys(
         overlapping_files, incoming_keys, overwrite_columns, profiler=p,
+        never_ruled_out=never_ruled_out,
     )
     overlap_true = [(f, sz) for f, has_overlap, sz in overlapping_files if has_overlap]
     dropped = len(every_overlap_true) - len(overlap_true)
@@ -4792,10 +5038,21 @@ def resolve_overwrite_writes(
     # which reads only the projected key columns via the storage SDK and needs no
     # httpfs extension — the safe path for environments without one.
     matched = None
-    use_the_scan = bool(settings.SUPERTABLE_DUCKDB_WRITE_PROBE)
+    compared = list(overwrite_columns) + (
+        [newer_than_col] if newer_than_col and newer_than_col not in overwrite_columns else [])
+    use_the_scan = bool(settings.SUPERTABLE_DUCKDB_WRITE_PROBE) and not any(
+        _is_column_pattern(name) for name in compared
+    )
+    if use_the_scan and any(
+        _probe_lane_for_dtype(incoming_keys.schema[name]) == "double"
+        and incoming_keys.get_column(name).is_nan().any()
+        for name in overwrite_columns
+    ):
+        # A scan can trust old finite Parquet bounds that omit a NaN.
+        use_the_scan = False
+    if use_the_scan and never_ruled_out:
+        use_the_scan = not any(file in never_ruled_out for file, _ in overlap_true)
     if use_the_scan and statistics is not _STATISTICS_NOT_GIVEN:
-        compared = list(overwrite_columns) + (
-            [newer_than_col] if newer_than_col and newer_than_col not in overwrite_columns else [])
         use_the_scan = (
             all(c in incoming_df.columns for c in compared)
             and _the_scan_compares_as_the_join(
@@ -4898,11 +5155,14 @@ def tombstone_parts(pointer) -> List[str]:
     string, which is simply a one-part vector — accepted here so existing
     tables keep reading without migration.
     """
-    if not pointer:
+    if pointer is None:
         return []
-    if isinstance(pointer, str):
+    if isinstance(pointer, str) and pointer:
         return [pointer]
-    return [x for x in pointer if x]
+    if isinstance(pointer, (list, tuple)) and all(isinstance(part, str) and part for part in pointer):
+        return list(pointer)
+    raise ValueError("Invalid deletion-vector pointer. Restore the snapshot's vector metadata "
+                     "before reading or modifying the table.")
 
 
 # ---------------------------------------------------------------------------
@@ -6284,7 +6544,7 @@ def probe_ranges_from_df(
         if lane is None:
             out[name] = None
             continue
-        if col.null_count() > 0:
+        if col.null_count() > 0 or (lane == "double" and col.is_nan().any()):
             out[name] = None
             continue
         # A value no Python object holds has no range here, and the column
@@ -6351,6 +6611,43 @@ def _stored_lane(row: dict) -> Optional[Tuple[str, object, object]]:
     return None
 
 
+def _record_group_rows(groups: Dict[int, Optional[int]], group: int, rows: Optional[int]) -> None:
+    if groups.setdefault(group, rows) != rows:
+        groups[group] = None
+
+
+def _described_row_count(groups: Dict[int, Optional[int]]) -> Optional[int]:
+    """Return the number of rows described by a consecutive run of groups."""
+    group_count = len(groups)
+    if not group_count:
+        return None
+    total = 0
+    for group, rows in groups.items():
+        if type(group) is not int or not 0 <= group < group_count or type(rows) is not int or rows <= 0:
+            return None
+        total += rows
+    return total
+
+
+def _row_group_sizes_by_file(stats: polars.DataFrame) -> Dict[str, Dict[int, Optional[int]]]:
+    groups: Dict[str, Dict[int, Optional[int]]] = {}
+    if "row_group_rows" in stats.columns:
+        # A footer records the same size for every column of a row group.
+        # Collapse consecutive repeats while retaining conflicting counts.
+        fields = [STATS_FILE_PATH_COL, "row_group_id", "row_group_rows"]
+        sizes = stats.select(
+            polars.struct(fields).rle().struct.field("value").alias("group")
+        ).unnest("group")
+        for path, group, rows in sizes.iter_rows():
+            _record_group_rows(groups.setdefault(path, {}), group, rows)
+    return groups
+
+
+def _has_full_group_coverage(bounds, sizes, total_rows) -> bool:
+    return (type(total_rows) is int and bounds.keys() == sizes.keys()
+            and total_rows == _described_row_count(sizes))
+
+
 def prune_overlapping_files_by_stats(
         overlapping_files: Set[Tuple[str, bool, int]],
         stored_stats_df: Optional[polars.DataFrame],
@@ -6360,6 +6657,8 @@ def prune_overlapping_files_by_stats(
         incoming_types: Optional[Dict[str, Any]] = None,
         also_walk: Optional[List[str]] = None,
         kinds_out: Optional[Dict[str, Set[tuple]]] = None,
+        rows_of: Optional[Dict[str, int]] = None,
+        never_ruled_out: Collection[str] = (),
 ) -> Set[Tuple[str, bool, int]]:
     """Narrow the overwrite/delete candidate set using the stored stats.
 
@@ -6400,6 +6699,10 @@ def prune_overlapping_files_by_stats(
     that follows asks the same of the same rows
     (``_the_scan_compares_as_the_join``) and need not filter them again.
     Nothing is told when this returns before the rows are walked.
+
+    With snapshot counts in *rows_of*, the bounds must cover every recorded
+    group and the recorded group sizes must agree and add up to the file's
+    row count.
     """
     p = profiler or get_null_profiler()
     probe_kinds = probe_kinds or {}
@@ -6415,7 +6718,11 @@ def prune_overlapping_files_by_stats(
     incoming_types = incoming_types or {}
     walked_cols = constrained_cols + [c for c in incoming_types if c not in constraints]
     walked_cols += [c for c in (also_walk or ()) if c not in walked_cols]
-    needed = stored_stats_df.filter(polars.col("column_name").is_in(walked_cols))
+    # The Python walk consumes bounds and type metadata.
+    needed = stored_stats_df.select(
+        col for col in stored_stats_df.columns
+        if col not in ("row_group_rows", "null_count", "compressed_bytes", "min_is_exact", "max_is_exact")
+    ).filter(polars.col("column_name").is_in(walked_cols))
     must_be_met: Set[str] = set()
     asked: Dict[tuple, bool] = {}
     met_kinds: Dict[str, Set[tuple]] = {c: set() for c in walked_cols}
@@ -6467,13 +6774,21 @@ def prune_overlapping_files_by_stats(
             wanted = probe_kinds.get(col)
             if wanted and not _timestamps_the_join_compares(wanted, there):
                 stored = None
+        if (stored is not None and stored[0] == "timestamp" and not there
+                and isinstance(incoming_types.get(col), polars.Datetime)
+                and incoming_types[col].time_zone):
+            # Old artifacts inferred a microsecond upper bound by flooring
+            # the stored ns value. A pre-epoch zoned value reads rounded
+            # toward zero, which can be one microsecond above that bound.
+            stored = _upper_bound_made_safe(stored, row.get("logical_type"))
         of_group[col] = stored
 
     kept: Set[Tuple[str, bool, int]] = set()
+    groups_by_file = None
     pruned = 0
     for entry in overlapping_files:
         file_path, has_overlap, _file_size = entry
-        if not has_overlap or file_path in must_be_met:
+        if not has_overlap or file_path in must_be_met or file_path in never_ruled_out:
             kept.add(entry)
             continue
         rgs = index.get(file_path)
@@ -6490,6 +6805,8 @@ def prune_overlapping_files_by_stats(
                 s_lane, s_min, s_max = stored
                 if s_lane != lane:
                     continue  # lane mismatch → can't compare → assume overlap
+                if lane == "double" and (s_min != s_min or s_max != s_max):
+                    continue
                 if not _intervals_overlap(lo, hi, s_min, s_max):
                     rg_matches = False
                     break
@@ -6498,8 +6815,21 @@ def prune_overlapping_files_by_stats(
                 break
         if file_can_match:
             kept.add(entry)
-        else:
-            pruned += 1
+            continue
+        if rows_of is not None:
+            if groups_by_file is None:
+                # A non-key column may still describe a group missing from
+                # the key statistics, or disagree about its row count.
+                groups_by_file = stats_derived(
+                    stored_stats_df, ("row group sizes",),
+                    lambda: _row_group_sizes_by_file(stored_stats_df),
+                )
+            groups = groups_by_file.get(file_path, {})
+            total_rows = rows_of.get(file_path)
+            if not _has_full_group_coverage(rgs, groups, total_rows):
+                kept.add(entry)
+                continue
+        pruned += 1
     p.add("stats_pruned_files", pruned)
     if kinds_out is not None:
         kinds_out.update(met_kinds)
@@ -6879,6 +7209,7 @@ def drop_files_without_incoming_keys(
         incoming_keys: polars.DataFrame,
         overwrite_columns: List[str],
         profiler: Optional[Profiler] = None,
+        never_ruled_out: Collection[str] = (),
 ):
     """Drop the candidates this process knows to hold none of the incoming keys.
 
@@ -6904,7 +7235,7 @@ def drop_files_without_incoming_keys(
         dropped = 0
         for entry in overlapping_files:
             file, has_overlap, file_size = entry
-            if has_overlap:
+            if has_overlap and file not in never_ruled_out:
                 known = _FILE_KEY_VALUES.get(file, file_size)
                 if known and _known_file_cannot_match(
                         known, incoming_keys, overwrite_columns, incoming,
@@ -7105,49 +7436,28 @@ def reset_session_timezone() -> None:
         _session_timezone_conflict = False
 
 
+@lru_cache(maxsize=256)
+def _zone_offsets_of_year(name: str, year: int):
+    from supertable.utils.engine_reading import offsets_of_zone
+
+    return offsets_of_zone(name, year)
+
+
 @lru_cache(maxsize=512)
 def _offset_span_for_day(name: str, year: int, month: int, day: int):
-    """The (min, max) UTC offset *name* uses around that calendar day.
-
-    Cached: this is called once per predicate bound, and a filtered read can
-    evaluate thousands. Offsets only change at DST transitions, so the answer
-    depends on the day and not the time — a few hundred entries cover any
-    realistic query mix, and the tz database does not change under a running
-    process.
-
-    Probes several instants rather than just the day: a transition can fall
-    inside the padding window itself, and the padding is what this is sizing.
-    The literal's day, a day either side, and midwinter/midsummer of that year
-    cover both DST states and any transition adjacent to the bound.
-    """
+    """DuckDB's offsets near the bound and at the year's seasonal extremes."""
+    if name.lower() in _UTC_ZONE_NAMES:
+        return timedelta(0), timedelta(0)
     try:
-        from zoneinfo import ZoneInfo
-
-        zone = ZoneInfo(name)
+        first, offsets = _zone_offsets_of_year(name, year)
     except Exception:
-        return None   # unknown zone name, or no tz database on this host
-
-    at = datetime(year, month, day)
-    probes = []
-    for moved in (timedelta(0), timedelta(days=-1), timedelta(days=1)):
-        try:
-            # the first and the last day there is have no day before or after
-            candidate = at + moved
-            offset = zone.utcoffset(candidate)
-        except Exception:
-            continue
-        if offset is not None:
-            probes.append(offset)
-    for candidate in (at.replace(month=1, day=15), at.replace(month=7, day=15)):
-        try:
-            offset = zone.utcoffset(candidate)
-        except Exception:
-            continue
-        if offset is not None:
-            probes.append(offset)
-    if not probes:
         return None
-    return min(probes), max(probes)
+    at = (date(year, month, day) - first).days
+    january = (date(year, 1, 15) - first).days
+    july = (date(year, 7, 15) - first).days
+    probes = [offsets[day] for day in (at - 1, at, at + 1, january, july)
+              if 0 <= day < len(offsets)]
+    return (min(probes), max(probes)) if probes else None
 
 
 def _session_offset_span(at: datetime):
@@ -7679,6 +7989,7 @@ def _pred_overlaps_stored(pred: PredInterval, stored: Tuple[str, object, object]
 def _occurrence_excludes_file(
         occ: Dict[str, PredInterval],
         rgs: Dict[int, Dict[str, Optional[Tuple[str, object, object]]]],
+        unsafe_floats: bool = False,
 ) -> bool:
     """True if *every* row group of a file fails at least one of this
     occurrence's column predicates (so the file cannot contribute any row).
@@ -7692,6 +8003,8 @@ def _occurrence_excludes_file(
             stored = cols.get(col)
             if stored is None:
                 continue  # missing / unavailable stat → can't exclude
+            if unsafe_floats and stored[0] == "double":
+                continue
             if not _pred_overlaps_stored(pred, stored):
                 rg_matches = False
                 break
@@ -7704,15 +8017,17 @@ def _bounds_index(
         stored_stats_df: polars.DataFrame,
         constrained_cols: List[str],
 ) -> Dict[str, Dict[int, Dict[str, Optional[Tuple[str, object, object]]]]]:
-    """``file_path -> row_group_id -> column_name -> (lane, min, max) | None``
-    for *constrained_cols*, read from a statistics frame."""
+    """Index usable bounds by file and row group."""
     needed = stored_stats_df.filter(polars.col("column_name").is_in(constrained_cols))
     index: Dict[str, Dict[int, Dict[str, Optional[Tuple[str, object, object]]]]] = {}
     for row in needed.iter_rows(named=True):
+        if _EXACT_TYPE_IN in (row.get("exact_type") or ""):
+            continue
         fp = row["file_path"]
         rg = row["row_group_id"]
         col = row["column_name"]
-        index.setdefault(fp, {}).setdefault(rg, {})[col] = _upper_bound_made_safe(
+        bounds = index.setdefault(fp, {}).setdefault(rg, {})
+        bounds[col] = None if col in bounds else _upper_bound_made_safe(
             _stored_lane(row), row.get("logical_type"))
     return index
 
@@ -7748,6 +8063,9 @@ def prune_files_by_predicates(
         stored_stats_df: Optional[polars.DataFrame],
         occurrences: List[Dict[str, PredInterval]],
         profiler: Optional[Profiler] = None,
+        rows_of: Optional[Dict[str, int]] = None,
+        never_ruled_out: Collection[str] = (),
+        unsafe_float_files: Collection[str] = (),
 ) -> List[str]:
     """Return the subset of *file_keys* that could satisfy the query predicates.
 
@@ -7765,6 +8083,10 @@ def prune_files_by_predicates(
     Files absent from the stats are always retained.  ``file_keys`` are matched
     against the stats ``file_path`` column, so callers must pass the raw storage
     keys (not resolved/presigned URLs).
+
+    With snapshot counts in *rows_of*, each exclusion also requires the
+    recorded group sizes to account for every row of the file. Files in
+    *never_ruled_out* are retained even if their bounds would exclude them.
 
     The files returned show a reader the columns that all of *file_keys* show
     it: the same names in the same order, of the same kinds
@@ -7812,16 +8134,25 @@ def prune_files_by_predicates(
     )
 
     kept: List[str] = []
+    groups_by_file = None
     pruned = 0
     for fk in file_keys:
         rgs = index.get(fk)
-        if not rgs:
+        if not rgs or fk in never_ruled_out:
             kept.append(fk)  # no stats for this file → cannot prove absence
             continue
-        if all(_occurrence_excludes_file(occ, rgs) for occ in occurrences):
-            pruned += 1
-        else:
+        unsafe_floats = fk in unsafe_float_files
+        if not all(_occurrence_excludes_file(occ, rgs, unsafe_floats) for occ in occurrences):
             kept.append(fk)
+            continue
+        if rows_of is not None:
+            if groups_by_file is None:
+                groups_by_file = stats_derived(stored_stats_df, ("row group sizes",),
+                                               lambda: _row_group_sizes_by_file(stored_stats_df))
+            if not _has_full_group_coverage(rgs, groups_by_file.get(fk, {}), rows_of.get(fk)):
+                kept.append(fk)
+                continue
+        pruned += 1
 
     # Pruning proved no file can match.  The reflection scan cannot be built
     # from an empty list (``create_reflection_view`` raises), so SOMETHING has
@@ -8022,6 +8353,8 @@ def _columns_of_several_kinds(
 def columns_of_several_types(
         file_keys: List[str],
         stored_stats_df: Optional[polars.DataFrame],
+        *,
+        decimal_metadata: Optional[dict] = None,
 ) -> Optional[Tuple[str, ...]]:
     """The columns the files *file_keys* do not all hold as one type, named
     as a reader of the files in that order names them; ``None`` when the
@@ -8068,6 +8401,8 @@ def columns_of_several_types(
     if len(file_keys) < 2:
         return ()                        # one file has one type for a column
     if stored_stats_df is None or stored_stats_df.height == 0:
+        if decimal_metadata is not None:
+            decimal_metadata.update(dict.fromkeys(file_keys))
         return None
     try:
         of_file, kinds = stats_derived(
@@ -8075,10 +8410,24 @@ def columns_of_several_types(
         met: Set[int] = set()
         in_turn: List[int] = []          # the numbers, as the files meet them
         for fk in file_keys:
-            n = of_file[fk]
+            n = of_file.get(fk)
             if n not in met:
                 met.add(n)
                 in_turn.append(n)
+        if decimal_metadata is not None:
+            # Only heterogeneous decimal schemas and old or unrecorded
+            # schemas need a plan. Exact current metadata requires no footer.
+            has_decimal, needs_footer = stats_derived(
+                stored_stats_df, ("decimal scan types",),
+                lambda: _decimal_kinds(kinds),
+            )
+            if (None in met or met & needs_footer
+                    or (len(in_turn) > 1 and met & has_decimal)):
+                for key in file_keys:
+                    number = of_file.get(key)
+                    decimal_metadata[key] = kinds[number] if number is not None else None
+        if None in met:
+            return None
         if len(in_turn) == 1 and not any(
                 not exact and _is_decimal(logical)
                 for _name, _physical, logical, exact in kinds[in_turn[0]]):
@@ -8090,7 +8439,22 @@ def columns_of_several_types(
         # (``stats_derived``) is few, and costs more to make again.
         return _columns_of_several_types(kinds, in_turn)
     except Exception:
+        if decimal_metadata is not None:
+            decimal_metadata.update(dict.fromkeys(file_keys))
         return None                      # a file the statistics do not describe
+
+
+def _decimal_kinds(kinds) -> Tuple[Set[int], Set[int]]:
+    has_decimal = set()
+    needs_footer = set()
+    for number, columns in enumerate(kinds):
+        for _name, physical, logical, exact in columns:
+            decimal = _is_decimal(logical) or " DECIMAL(" in exact
+            if decimal:
+                has_decimal.add(number)
+            if not exact and (decimal or physical == "FIXED_LEN_BYTE_ARRAY"):
+                needs_footer.add(number)
+    return has_decimal, needs_footer
 
 
 def _is_decimal(logical: str) -> bool:
@@ -8138,6 +8502,73 @@ def _column_of_leaf(name: str, exact: str) -> Optional[str]:
     if "." in name and not exact:
         return None
     return name
+
+
+def uncertified_float_columns(stored_stats_df, resources) -> Optional[Tuple[str, ...]]:
+    """Names with potentially incomplete float bounds, or None for unknown layouts."""
+    from supertable.legacy_columns import SYSTEM_COLUMNS
+
+    if not resources:
+        return ()
+    if stored_stats_df is None or not stored_stats_df.height:
+        return None
+    try:
+        layouts, kinds = stats_derived(
+            stored_stats_df, ("column kinds",), lambda: _column_kinds(stored_stats_df))
+        floats = set()
+        checked = set()
+        for path, column_count in resources.items():
+            layout = layouts[path]
+            if (layout, column_count) in checked:
+                continue
+            checked.add((layout, column_count))
+            names = set()
+            for name, physical, logical, exact in kinds[layout]:
+                top = _column_of_leaf(name, exact)
+                if top is None or not physical:
+                    return None
+                names.add(top)
+                if physical in {"FLOAT", "DOUBLE"} or logical == "FLOAT16" or _EXACT_TYPE_IN in exact:
+                    floats.add(fold_column_name(top))
+            if column_count != len(names) + len(SYSTEM_COLUMNS):
+                return None
+        return tuple(sorted(floats))
+    except (ValueError, KeyError, TypeError, IndexError, polars.exceptions.PolarsError):
+        return None
+
+
+def legacy_file_candidates(snapshot: Optional[Dict], stored_stats_df) -> frozenset[str]:
+    """Files whose physical names may need to be read separately."""
+    from supertable.legacy_columns import (
+        SYSTEM_COLUMNS, UNCHECKED_FILES_KEY, names_checked, names_need_attention,
+    )
+
+    if not snapshot:
+        return frozenset()
+    if names_checked(snapshot):
+        return frozenset(snapshot.get(UNCHECKED_FILES_KEY) or ())
+    columns_of = {resource["file"]: resource.get("columns")
+                  for resource in snapshot.get("resources", ())
+                  if isinstance(resource, dict) and resource.get("file")}
+    if not columns_of or stored_stats_df is None or not stored_stats_df.height:
+        return frozenset(columns_of)
+
+    def layouts_to_check():
+        by_file, layouts = stats_derived(stored_stats_df, ("column kinds",),
+                                         lambda: _column_kinds(stored_stats_df))
+        counts = {}
+        for position, layout in enumerate(layouts):
+            names = tuple(dict.fromkeys(_column_of_leaf(name, exact) for name, _, _, exact in layout))
+            if None not in names and not names_need_attention(names):
+                counts[position] = len(names) + len(SYSTEM_COLUMNS)
+        return by_file, counts
+
+    try:
+        by_file, counts = stats_derived(stored_stats_df, ("legacy column layouts",), layouts_to_check)
+    except (ValueError, KeyError, TypeError, IndexError, polars.exceptions.PolarsError):
+        return frozenset(columns_of)
+    return frozenset(file for file, count in columns_of.items()
+                     if count is None or counts.get(by_file.get(file)) != count)
 
 
 def _columns_as_first_spelled(
@@ -9008,12 +9439,9 @@ def load_tombstone(
     that version is what gets memoised; time-travel/older reads must pass
     ``allow_cache=False``.
 
-    *required* is forwarded to the reader: when ``True`` a genuine read failure
-    of an object that EXISTS re-raises rather than being swallowed to ``None``
-    (a truncated carried-forward deletion-vector would resurrect deleted rows).
-    Absence still returns ``None``.  A cache hit returns the exact in-memory
-    frame that was previously read/built for this immutable path — never stale,
-    and never an empty truncation — so it satisfies the ``required`` contract.
+    A required load raises if any named part cannot be read. Only complete
+    loads enter the cache, so a lenient caller can never seed a truncated
+    vector for a later writer. An empty pointer needs no read.
     """
     parts = tombstone_parts(tombstone_path)
     if not parts:
@@ -9029,7 +9457,7 @@ def load_tombstone(
         return cached
     p.add("tombstone_cache_miss", 1)
     df = load_tombstone_parts(parts, profiler=p, required=required)
-    if df is not None and allow_cache:
+    if df is not None and allow_cache and required:
         _TOMBSTONE_CACHE.put(cache_key, df)
     return df
 
@@ -9148,6 +9576,9 @@ def compact_tombstones(
         return 0, [], set()
 
     resources = snapshot.get("resources") or []
+    from supertable.simple_table import _columns_recorded
+
+    schema_names = _columns_recorded(snapshot.get("schema"))
     by_path = {r.get("file"): r for r in resources if r.get("file")}
 
     removed = 0
@@ -9243,7 +9674,7 @@ def compact_tombstones(
             written_before = len(new_resources)
             with p.span("tombstone.write_kept"):
                 write_parquet_and_collect_resources(
-                    write_df=kept_df,
+                    write_df=_normalise_legacy_columns(kept_df, schema_names),
                     overwrite_columns=[],
                     data_dir=data_dir,
                     new_resources=new_resources,

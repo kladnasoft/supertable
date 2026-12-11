@@ -79,6 +79,8 @@ A typical resource entry is:
 
 `SimpleTable.update` merges retained and new resources, sets the predecessor path, writes a new JSON document, and returns `(snapshot_dict, snapshot_path)`. It does **not** publish the Redis pointer. `DataWriter` performs that later.
 
+Snapshots carry `written_by` with the writer version and the snapshot version it produced. `column_names_checked_at` covers physical-name checks for its own snapshot version. Any files listed in `files_with_unchecked_column_names` still need legacy name resolution. See [upgrading mixed-version lakes](17_releases_of_two_ages.md).
+
 Source: [snapshot construction and update](../supertable/simple_table.py).
 
 ## Row identity and deletion
@@ -96,6 +98,8 @@ This is the formula used by the metadata summary and the row-identity helper. It
 `rowid_high_watermark` is carried forward and raised to cover newly reserved ranges. It is also the floor for new row IDs: a write whose reserved range does not start above the mark of the snapshot it finds under the table lock gives the range up and reserves another; when that one does not start above the mark either the counter is behind it, and a range that reaches past the mark is reserved and its tail used, which leaves the counter above the mark (`DataWriter._reserve_rowids_above`, made of `reserve_rowids` alone). The deletion vector and every read know a row by its ID alone, so two rows with one ID are one row to a delete; a counter key that was lost, evicted, or restored from an older copy would otherwise hand out IDs the table's rows already have. A range can also be below the mark when another writer reserved later and committed first; it is given up the same way. A table whose snapshot has no watermark (written before the watermark existed) is not protected until its next insert records one. OData identity checks reject a missing or negative watermark and a live-row count larger than the watermark. This is a metadata consistency check; it does not scan all row IDs to prove uniqueness.
 
 A snapshot that records no mark (it was written before the mark existed, or a delete has since recorded 0 for it) says nothing of the ids its rows have. A write that brings rows to such a table asks the table's files and its deletion vector for the greatest row id they hold, once (`DataWriter._greatest_rowid_held`), and numbers its rows above that; the mark it records covers them. The counter used to be believed as it was, and with the counter lost as well an append numbered its rows from 1 again.
+
+Watermark recovery requires all referenced data and deletion-vector objects. Only the exact physical spelling `__rowid__` counts as identity. Legacy user columns that collide with system names are exposed with a numeric suffix. If the counter is reset during allocation, the writer checks the next returned range again before assigning IDs.
 
 Sources: [row allocation and mutations](../supertable/data_writer.py), [deletion-vector format](../supertable/processing.py), [identity checks](../supertable/odata/row_identity.py).
 

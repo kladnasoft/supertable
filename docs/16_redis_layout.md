@@ -38,6 +38,11 @@ The sentinel pattern `^_[a-z0-9][a-z0-9_-]*_$` is reserved. `is_reserved_org_nam
 | `meta_root` | `L:meta:root` | JSON string: version, timestamp, optional root flags |
 | `meta_mirrors` | `L:meta:mirrors` | JSON string: `formats`, `ts` |
 | `meta_namespace_deletion_intent` | `L:meta:deletion-intent` | JSON string: `intent_id`, `started_at_ms`; set by `SuperTable.delete()` before storage is removed, deleted with the root as its last step, no TTL |
+| `meta_table_deletion_intent` | `L:meta:deletion-intent:table:<simple>` | Owner token for managed table teardown |
+| `meta_parquet_manifest` | `L:meta:mirrors:parquet:<simple>` | Current verified manifest pointer |
+| `meta_parquet_generation` | `L:meta:mirrors:parquet:<simple>:generation:<generation>` | Retained record of a published manifest generation |
+| `meta_operation_generation` | `L:meta:root:operations:<simple>:generation` | Table incarnation for prepared operation IDs |
+| `meta_operation_receipt` | `L:meta:root:operations:<simple>:receipt:<operation_id>` | Expiring record of the role, request, attempt and result |
 | `meta_table_names` | `L:meta:table_names` | Set of simple-table names, populated by writer acceleration updates |
 | `meta_leaf` | `L:meta:leaf:doc:<simple>` | JSON string: version, timestamp, snapshot path, optional inline payload |
 | `meta_rowid_seq` | `L:meta:rowid_seq:doc:<simple>` | Integer string incremented with `INCRBY` |
@@ -191,4 +196,4 @@ These builders do not choose a Redis type, expiry, heartbeat interval, or payloa
 
 `system_scope()` and `lakes_scope()` return scope prefixes without a trailing wildcard. Query-job patterns cover job keys but not `Q:jobs:index`. Monitoring patterns can match drain keys; the parser is used to identify primary partitions.
 
-Deleting a lake namespace with `L:*` covers its metadata, locks, RBAC, staging/pipe metadata, linked shares, and quality state. It leaves organization system, query, monitor, service registry, and application keys. The catalog's simple-table delete is narrower: it deletes only the leaf and leaf lock. See [catalog deletion](05_redis_catalog.md) before relying on a cleanup operation to remove related indexes or configuration.
+Deleting a lake namespace with `L:*` covers its metadata, locks, RBAC, staging/pipe metadata, linked shares, and quality state. It leaves organization system, query, monitor, service registry, and application keys. Simple-table deletion removes the leaf, lock, deletion intent, active manifest pointer, and operation incarnation. See [catalog deletion](05_redis_catalog.md) for related indexes and configuration.

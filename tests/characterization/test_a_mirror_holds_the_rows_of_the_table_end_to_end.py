@@ -155,6 +155,74 @@ def test_the_audits_table(lake):
     assert lake.snapshot()["tombstone_rows"] == 2, "the vector is still there: the mirrors do not wait for a drain"
 
 
+def test_an_unvouched_vector_hides_rows_by_id_across_live_files(lake):
+    lake.write({"k": [1], "v": ["a"]})
+    lake.write({"k": [2], "v": ["b"]})
+    snapshot = lake.snapshot()
+    first, second = [resource["file"] for resource in snapshot["resources"]]
+    for name, file, rowid, expected in (
+            ("one", first, 2, [(1, "a")]),
+            ("two", second, 1, [(2, "b")])):
+        # A legacy pair can name a different live file from the one holding the row.
+        part = f"{ORG}/{lake.sup}/manual/{name}.parquet"
+        lake.storage.write_parquet(pl.DataFrame({"__file__": [file], "__rowid__": [rowid]}).to_arrow(), part)
+        MirrorFormats.mirror_if_enabled(lake.super_table, T, {**snapshot, "tombstone": [part]})
+        assert lake.parquet_mirror() == expected
+        assert lake.delta_mirror()[0] == expected
+        assert lake.iceberg_handed()[0] == expected
+
+
+@pytest.mark.parametrize("repair_existing", [False, True])
+def test_a_failed_copy_rolls_back_only_new_mirror_destinations(lake, monkeypatch, repair_existing):
+    from supertable.mirroring import mirror_parquet
+
+    lake.write({"k": [1], "v": ["a"]})
+    prior = lake.parquet_mirror()
+    if repair_existing:
+        source = lake.snapshot()["resources"][0]["file"]
+        existing = f"{ORG}/{lake.sup}/parquet/{T}/{mirror_parquet._mirror_path(source)}"
+        lake.storage.write_bytes(existing, b"incomplete old copy")
+    MirrorFormats.set_with_lock(lake.super_table, [])
+    lake.write({"k": [2], "v": ["b"]})
+    lake.write({"k": [3], "v": ["c"]})
+    copy = mirror_parquet._binary_copy_if_possible
+    written = []
+
+    def fail_last(storage, source, destination):
+        written.append(destination)
+        if len(written) == 2 + repair_existing:
+            storage.write_bytes(destination, b"partial")
+            return False
+        return copy(storage, source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(mirror_parquet, "_binary_copy_if_possible", fail_last)
+        with pytest.raises(RuntimeError, match="Failed to copy"):
+            mirror_parquet.write_parquet_table(lake.super_table, T, lake.snapshot())
+    assert len(written) == 2 + repair_existing
+    assert lake.parquet_mirror() == prior
+    mirror_parquet.write_parquet_table(lake.super_table, T, lake.snapshot())
+    assert lake.parquet_mirror() == [(1, "a"), (2, "b"), (3, "c")]
+
+
+def test_local_mirror_byte_copy_fallback_publishes_whole_file(tmp_path, monkeypatch):
+    from supertable.mirroring import mirror_parquet
+    from supertable.storage.local_storage import LocalStorage
+
+    storage = LocalStorage(tmp_path)
+    source = "source.parquet"
+    destination = "mirror/files/destination.parquet"
+    storage.write_bytes(source, b"whole file")
+
+    def unavailable(*_):
+        raise OSError("storage copy is unavailable")
+
+    monkeypatch.setattr(storage, "copy", unavailable)
+    monkeypatch.setattr(storage, "write_bytes", unavailable)
+    assert mirror_parquet._binary_copy_if_possible(storage, source, destination)
+    assert storage.read_bytes(destination) == b"whole file"
+
+
 def test_a_table_without_deletes_is_mirrored_from_its_own_files(lake):
     """Nothing is made for it: the writers are handed the table's snapshot."""
     lake.write({"k": [1, 2], "v": ["a", "b"]})

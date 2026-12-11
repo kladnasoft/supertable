@@ -292,7 +292,7 @@ def test_a_union_is_asked_about_its_members():
 
     with pytest.raises(ar.WholeNumberTooWide, match="'wide'"):
         list(handle_of(wide).batches())                      # -1
-    with pytest.raises(ar.WholeNumberTooWide, match="'wide'"):
+    with pytest.raises(ValueError, match="'wide'.*cannot be returned as a frame"):
         frame_of(wide)
     assert streamed("SELECT union_value(t := 'x')::UNION(t VARCHAR, u UHUGEINT) AS fine").num_rows == 1
     assert streamed(f"SELECT union_value(u := {MOST}::UHUGEINT)::UNION(t VARCHAR, u UHUGEINT) AS fine").num_rows == 1

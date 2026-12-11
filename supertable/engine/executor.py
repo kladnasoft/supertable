@@ -18,7 +18,7 @@ from supertable.engine.arrow_result import materialize
 from supertable.engine.engine_enum import Engine
 from supertable.engine.duckdb import DuckDBEngine
 from supertable.engine.engine_config import resolve_engine_configs, EngineRuntimeConfig
-from supertable.data_classes import Reflection
+from supertable.data_classes import Reflection, has_row_filter_or_exclusions
 from supertable.config.defaults import logger
 
 
@@ -152,6 +152,22 @@ class Executor:
             )
         return self.spark_exec
 
+    def _choose_engine(self, engine: Engine, reflection: Reflection, cfg: EngineRuntimeConfig,
+                       parser: Optional[SQLParser] = None) -> Engine:
+        if engine is not Engine.DUCKDB and has_row_filter_or_exclusions(reflection):
+            if engine is Engine.SPARK_SQL:
+                raise PermissionError("Use DuckDB for queries with row filters or column exclusions.")
+            return Engine.DUCKDB
+        chosen = engine if engine is not Engine.AUTO else self._auto_pick(reflection, cfg)
+        if chosen is Engine.SPARK_SQL:
+            from supertable.engine.float_scan import tables_needing_float_materialization
+
+            if tables_needing_float_materialization(reflection, parser):
+                if engine is Engine.SPARK_SQL:
+                    raise ValueError("Use DuckDB for this read or re-encode files with legacy float statistics.")
+                return Engine.DUCKDB
+        return chosen
+
     def stream(
         self,
         reflection: Reflection,
@@ -182,8 +198,7 @@ class Executor:
         """
         cfgs = resolve_engine_configs(self.organization, self._get_catalog())
         duck_cfg = cfgs["lite"]
-        chosen = engine if engine != Engine.AUTO else self._auto_pick(
-            reflection, duck_cfg)
+        chosen = self._choose_engine(engine, reflection, duck_cfg, parser)
 
         # Recorded before the handle is returned: AUTO has resolved by this
         # point, and the caller consumes batches long after this frame exits.
@@ -239,7 +254,7 @@ class Executor:
         cfgs = resolve_engine_configs(self.organization, self._get_catalog())
         duck_cfg = cfgs["lite"]
 
-        chosen = engine if engine != Engine.AUTO else self._auto_pick(reflection, duck_cfg)
+        chosen = self._choose_engine(engine, reflection, duck_cfg, parser)
 
         def timer_capture(evt: str):
             timer.capture_and_reset_timing(evt)

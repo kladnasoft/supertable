@@ -89,6 +89,16 @@ def _all_helpers() -> list[tuple[str, str, str]]:
         ("meta_root_pattern_for_org",    RK.meta_root_pattern_for_org(ORG),    f"supertable:{ORG}:lakes:*:meta:root"),
         ("meta_root_pattern_all_orgs",   RK.meta_root_pattern_all_orgs(),      f"supertable:*:lakes:*:meta:root"),
         ("meta_mirrors",                 RK.meta_mirrors(ORG, SUP),            f"{lake_pre}:meta:mirrors"),
+        ("meta_parquet_manifest",        RK.meta_parquet_manifest(ORG, SUP, SIMPLE),
+                                                                                f"{lake_pre}:meta:mirrors:parquet:{SIMPLE}"),
+        ("meta_parquet_generation",      RK.meta_parquet_generation(ORG, SUP, SIMPLE, "abcd"),
+                                                                                f"{lake_pre}:meta:mirrors:parquet:{SIMPLE}:generation:abcd"),
+        ("meta_table_deletion_intent",    RK.meta_table_deletion_intent(ORG, SUP, SIMPLE),
+                                                                                f"{lake_pre}:meta:deletion-intent:table:{SIMPLE}"),
+        ("meta_operation_generation",   RK.meta_operation_generation(ORG, SUP, SIMPLE),
+                                                                                f"{lake_pre}:meta:root:operations:{SIMPLE}:generation"),
+        ("meta_operation_receipt",       RK.meta_operation_receipt(ORG, SUP, SIMPLE, "abcd"),
+                                                                                f"{lake_pre}:meta:root:operations:{SIMPLE}:receipt:abcd"),
         ("meta_table_names",             RK.meta_table_names(ORG, SUP),        f"{lake_pre}:meta:table_names"),
         ("meta_leaf",                    RK.meta_leaf(ORG, SUP, SIMPLE),       f"{lake_pre}:meta:leaf:doc:{SIMPLE}"),
         ("meta_leaf_pattern",            RK.meta_leaf_pattern(ORG, SUP),       f"{lake_pre}:meta:leaf:doc:*"),
@@ -617,6 +627,7 @@ _ARG_BY_NAME = {
     "link_id": LINK, "role_type": "admin",
     "service_type": "api", "host": "host1", "pid": 1234,
     "incarnation": "ab" * 32,
+    "generation": "ab" * 16, "operation_id": "cd" * 16,
 }
 
 

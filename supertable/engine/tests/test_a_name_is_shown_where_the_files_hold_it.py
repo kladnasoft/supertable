@@ -112,8 +112,8 @@ def test_the_name_in_sql_is_the_name_in_python(con):
 # ---------------------------------------------------------------------------
 
 def test_a_reflection_without_such_names_is_written_as_it_was():
-    assert _reflection_select_cols(["k"] + SYSTEM) == \
-        "\"k\", COLUMNS(c -> c IN ('__rowid__', '__timestamp__'))"
+    assert _reflection_select_cols(["k"] + SYSTEM) == (
+        f'"k", COLUMNS(c -> {engine_common._is_one_of(SYSTEM)})')
     assert _reflection_select_cols(["k"] + SYSTEM, []) == _reflection_select_cols(["k"] + SYSTEM)
     assert _reflection_select_cols([], ["extra"]) == "*"           # read in full: all is shown
 

@@ -541,7 +541,8 @@ class TestRowColumnSecurity(unittest.TestCase):
         self.assertEqual(rcs.hash, rcs.content_hash)
 
     def test_to_json(self):
-        rcs = RowColumnSecurity(role="reader", tables={"t1": {"columns": ["a"], "filters": {"x": 1}}})
+        filters = {"x": {"operation": "=", "type": "value", "value": 1}}
+        rcs = RowColumnSecurity(role="reader", tables={"t1": {"columns": ["a"], "filters": filters}})
         rcs.prepare()
         j = rcs.to_json()
         self.assertEqual(j["role"], "reader")
@@ -1869,10 +1870,12 @@ class TestRoleTypeUpdate(unittest.TestCase):
         self.assertEqual(set(role["tables"].keys()), {"t1", "t2", "t3"})
 
     def test_update_role_filters(self):
-        rid = self.rm.create_role({"role": "reader", "tables": {"t1": {"filters": {"col": "val"}}}})
-        self.rm.update_role(rid, {"tables": {"t1": {"filters": {"col": "new_val"}}}})
+        filters = {"col": {"operation": "=", "type": "value", "value": "val"}}
+        new_filters = {"col": {"operation": "=", "type": "value", "value": "new_val"}}
+        rid = self.rm.create_role({"role": "reader", "tables": {"t1": {"filters": filters}}})
+        self.rm.update_role(rid, {"tables": {"t1": {"filters": new_filters}}})
         role = self.rm.get_role(rid)
-        self.assertEqual(role["tables"]["t1"]["filters"], {"col": "new_val"})
+        self.assertEqual(role["tables"]["t1"]["filters"], new_filters)
 
     def test_update_preserves_role_id(self):
         rid = self.rm.create_role({"role": "reader", "tables": {"t1": {}}})
@@ -1987,7 +1990,10 @@ class TestRowColumnSecurityAdvanced(unittest.TestCase):
             self.assertEqual(rcs.role.value, rtype)
 
     def test_filters_preserved(self):
-        f = {"region": "US", "status": "active"}
+        f = {
+            "region": {"operation": "=", "type": "value", "value": "US"},
+            "status": {"operation": "=", "type": "value", "value": "active"},
+        }
         rcs = RowColumnSecurity(role="reader", tables={"t1": {"filters": f}})
         rcs.prepare()
         self.assertEqual(rcs.tables["t1"]["filters"], f)

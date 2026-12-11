@@ -127,7 +127,7 @@ class TestUnreadableMetadataFailsClosed:
 
         from supertable.data_reader import DataReader as DR
 
-        source = inspect.getsource(DR.execute)
+        source = inspect.getsource(DR._run)
         resolver_at = source.index("_resolve_snapshot")
         raise_at = source.index("DeletionVectorUnavailable")
         assert resolver_at < raise_at, (

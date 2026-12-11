@@ -373,12 +373,9 @@ def _storage_path_to_uri(storage: Any, object_path: str) -> str:
     """
     if "://" in object_path:
         return object_path
-    try:
-        from supertable.storage.local_storage import LocalStorage
-        if isinstance(storage, LocalStorage):
-            return "file://" + os.path.abspath(object_path)
-    except Exception:                                # pragma: no cover - the local backend is always there
-        pass
+    from supertable.storage.local_storage import LocalStorage
+    if isinstance(storage, LocalStorage):
+        return "file://" + os.path.normpath(storage.absolute_path(object_path))
     # The object's key is the path under the storage's base prefix.
     key = object_path.lstrip("/")
     with_base = getattr(storage, "_with_base", None)
@@ -571,7 +568,8 @@ def _current_schema(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
     return schema if isinstance(schema, dict) else None
 
 
-def _the_mirror_as_it_is(storage, base: str, metadata_dir: str) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], bool]:
+def _the_mirror_as_it_is(storage, base: str, metadata_dir: str,
+                         snapshot_version: int = 0) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], bool]:
     """The record of the mirror in *base*, the metadata of its newest
     version, and whether its folders are to be looked through for what no
     version names.
@@ -595,6 +593,11 @@ def _the_mirror_as_it_is(storage, base: str, metadata_dir: str) -> Tuple[Dict[st
             newest = recorded
             while storage.exists(_metadata_path(metadata_dir, newest + 1)):
                 newest += 1
+            missed_snapshot = not mirror_common.record_follows(state, snapshot_version)
+            if missed_snapshot:
+                versions = (int(match.group(1)) for name in mirror_common.names_in(storage, metadata_dir)
+                            if (match := _METADATA_FILE.match(name)))
+                newest = max(newest, max(versions, default=0))
             if newest == recorded:
                 return state, before, False
             logger.warning(f"[mirror][iceberg] {base}: version {newest} is there and the record is of "
@@ -655,7 +658,8 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
     footers = options.get("footers")
     files = mirror_common.wanted(simple_snapshot)
 
-    state, before, look = _the_mirror_as_it_is(storage, base, metadata_dir)
+    snapshot_version = int(simple_snapshot.get("snapshot_version", 0) or 0)
+    state, before, look = _the_mirror_as_it_is(storage, base, metadata_dir, snapshot_version)
     if before is None and not files:
         logger.info(f"[mirror][iceberg] '{table_name}' has no files yet; nothing written")
         return
@@ -694,12 +698,12 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
     schema_id = int((before_schema or {}).get("schema-id") or 0)
     if before_schema is not None and fields != before_fields:
         schema_id += 1                               # another schema, to a reader that keeps them by number
-    tidy = bool(look or options.get("tidy"))
+    tidy = bool(look or options.get("tidy") or not mirror_common.record_follows(state, snapshot_version))
     kept: List[Any] = [entry for entry in (state.get("artifacts") or [])
                        if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], list)]
 
     if not (look or taken.new or taken.gone or fields != before_fields):
-        if taken.learned:
+        if mirror_common.record_snapshot(state, snapshot_version) or taken.learned:
             state.update(shapes=taken.shapes, files=taken.holds, left_out=left)
             mirror_common.write_state(storage, base, state)
         if tidy:
@@ -874,8 +878,8 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
         files=taken.holds,
         left_out=left,
         artifacts=still + [[version, artifacts]],
-        snapshot_version=int(simple_snapshot.get("snapshot_version", 0) or 0),
     )
+    mirror_common.record_snapshot(state, snapshot_version)
     mirror_common.write_state(storage, base, state)
 
     for name in taken.gone:

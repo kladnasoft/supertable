@@ -21,6 +21,8 @@ SuperTable lookup failure is a "key not found" at heart.
 """
 from __future__ import annotations
 
+from enum import Enum
+
 
 class SupertableLookupError(LookupError):
     """Base for catalog lookup failures on read paths.
@@ -141,16 +143,12 @@ class SnapshotSupersededError(LockLostError):
                              self.expected_version, self.found_version, self.built_from_no_table))
 
 
-class CommitOutcomeUnknownError(RuntimeError):
-    """Raised when a commit got no answer and Redis could not be asked what
-    became of it.
+class OperationReceiptError(RuntimeError):
+    """A prepared operation cannot be resumed with the supplied ID and intent."""
 
-    Every other failure of a write means that nothing was published.  This
-    one does not: the commit may be in.  It is raised only when the commit
-    got no answer, each time it was sent, and the table's catalog entry could
-    not be read afterwards either, so Redis was out of reach for the whole of
-    it.  (That includes a Redis that was never reached at all: the connection
-    does not tell a command that was not sent from one whose answer was lost.)
+
+class CommitOutcomeUnknownError(RuntimeError):
+    """A commit was attempted and its outcome could not be established.
 
     ``snapshot_path`` is the snapshot the write would have published.  The
     table has the write exactly when its current snapshot is that one, or was
@@ -207,6 +205,26 @@ class RowsWithoutRowIdError(RuntimeError):
         return (type(self), (self.organization, self.super_name, self.simple_name, self.rows))
 
 
+class RowIdCounterUnstableError(RuntimeError):
+    """Reservations repeatedly failed to yield a block above the watermark."""
+
+
+class CommitOutcome(str, Enum):
+    """Publication state of an interrupted write or compaction."""
+
+    PUBLISHED = "published"
+    NOT_PUBLISHED = "not_published"
+    UNKNOWN = "unknown"
+
+
+def commit_outcome(error: BaseException) -> CommitOutcome | None:
+    """Return the outcome attached to a failure that reached publication."""
+    if isinstance(error, CommitOutcomeUnknownError):
+        return CommitOutcome.UNKNOWN
+    outcome = getattr(error, "supertable_commit", None)
+    return outcome if isinstance(outcome, CommitOutcome) else None
+
+
 __all__ = [
     "SupertableLookupError",
     "SuperTableNotFoundError",
@@ -214,5 +232,9 @@ __all__ = [
     "LockLostError",
     "SnapshotSupersededError",
     "CommitOutcomeUnknownError",
+    "OperationReceiptError",
+    "CommitOutcome",
+    "commit_outcome",
+    "RowIdCounterUnstableError",
     "RowsWithoutRowIdError",
 ]

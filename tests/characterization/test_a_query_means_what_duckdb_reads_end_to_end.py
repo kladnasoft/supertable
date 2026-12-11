@@ -174,7 +174,11 @@ def test_a_bound_that_is_not_a_number_of_rows_is_refused(lake):
 
 
 def test_explain_and_show_stats_take_no_bound(lake):
-    columns, rows = bounded(lake, "EXPLAIN SELECT k FROM ev", 1)
+    DataWriter(super_name=lake, organization=ORG).write(
+        role_name=ROLE, simple_name="explainable", overwrite_columns=[],
+        data=pl.DataFrame({"k": [1, 2]}),
+    )
+    columns, rows = bounded(lake, "EXPLAIN SELECT k FROM explainable", 1)
     assert rows and "LIMIT" not in " ".join(str(v) for row in rows for v in row).upper().replace("STREAMING_LIMIT", "")
     columns, rows = bounded(lake, f"SHOW STATS {lake}.ev", 1)
     assert "column_name" in columns and len(rows) > 1

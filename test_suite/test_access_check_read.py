@@ -623,7 +623,7 @@ def test_a_write_of_the_real_writer_asks_for_access_once(catalog):
             patched.delattr(RoleManager, "read_for_access_check")
             was = _round_trips(lambda: writer.write("superadmin", "t", data=rows(9), overwrite_columns=[]))
 
-        rest = ["INCRBY", "SET", "GET", "GET", "EVALSHA over 3", "PIPELINE of 3", "EVALSHA over 1"]
+        rest = ["INCRBY", "SET", "GET", "GET", "EVALSHA over 5", "PIPELINE of 3", "EVALSHA over 1"]
         assert now == ["EVAL_RO over 4"] + rest
         assert was == ["GET", "EXISTS", "SMEMBERS", "HGET", "HGETALL"] + rest
 

@@ -35,6 +35,7 @@ import supertable.processing as processing
 from supertable import redis_keys as RK
 from supertable.data_reader import DataReader, engine
 from supertable.data_writer import DataWriter
+from supertable.errors import RowIdCounterUnstableError
 from supertable.odata import row_identity
 from supertable.simple_table import SimpleTable
 from supertable.super_table import SuperTable
@@ -119,9 +120,64 @@ def reservations(lake):
     return patch.object(lake.catalog, "reserve_rowids", spy), asked
 
 
+@pytest.mark.parametrize("missing_part", [False, True])
+def test_legacy_watermark_recovery_requires_all_live_objects(lake, missing_part):
+    import supertable.data_writer as writer_module
+
+    lake.write(rows(["d", "e"], ["d1", "e1"]))
+    if missing_part:
+        lake.write(rows(["b"], ["b1"]), keys=["k"], delete_only=True)
+    leaf = lake.catalog.get_own_leaf(ORG, lake.sup, T)
+    snapshot = leaf["payload"]
+    snapshot.pop(row_identity.WATERMARK_KEY)
+    lake.catalog.set_leaf_payload_cas(ORG, lake.sup, T, snapshot, leaf["path"])
+    lake.catalog.r.delete(lake.key)
+
+    module = processing if missing_part else writer_module
+    path = (processing.tombstone_parts(snapshot["tombstone"])[0] if missing_part
+            else snapshot["resources"][-1]["file"])
+    read = module._read_parquet_safe
+
+    def fail_one(file, *args, **kwargs):
+        if file == path:
+            raise OSError("temporary storage failure")
+        return read(file, *args, **kwargs)
+
+    processing._TOMBSTONE_CACHE.clear()
+    with patch.object(module, "_read_parquet_safe", fail_one):
+        with pytest.raises(RuntimeError, match="Cannot establish the row-id high-water mark"):
+            lake.write(rows(["f"], ["f1"]))
+    assert lake.catalog.get_own_leaf(ORG, lake.sup, T)["path"] == leaf["path"]
+
+    assert lake.write(rows(["f"], ["f1"]))[2:] == (1, 0)
+    ids = lake.ids()
+    assert ids.pop("f1") > max(ids.values())
+    assert ("b1" in lake.vals()) is (not missing_part)
+
+
 # --------------------------------------------------------------------------
 # The counter is lost
 # --------------------------------------------------------------------------
+
+def test_repeated_counter_resets_refuse_publication_and_allow_a_retry(lake):
+    before = lake.catalog.get_own_leaf(ORG, lake.sup, T)
+    reserve = lake.catalog.reserve_rowids
+
+    def reset_before_reservation(*args):
+        lake.catalog.r.delete(lake.key)
+        return reserve(*args)
+
+    incoming = rows(["x"], ["x1"])
+    with patch.object(lake.catalog, "reserve_rowids", side_effect=reset_before_reservation) as retry:
+        with pytest.raises(RowIdCounterUnstableError, match="high-water mark 3"):
+            lake.write(incoming)
+    assert retry.call_count == 6  # One before locking, then up to five during recovery.
+    assert lake.catalog.get_own_leaf(ORG, lake.sup, T) == before
+    assert lake.vals() == ["a1", "b1", "c1"]
+
+    assert lake.write(incoming)[2:] == (1, 0)
+    assert lake.ids() == {"a1": 1, "b1": 2, "c1": 3, "x1": 4}
+
 
 def test_a_lost_counter_does_not_give_two_rows_one_id(lake):
     lake.catalog.r.delete(lake.key)                          # the counter key is gone
@@ -276,6 +332,23 @@ class TestReservedAbove:
     def test_a_counter_behind_the_floor_ends_above_it(self, table):
         table.catalog.r.set(table.key, 40)
         assert self.reserve(table, 5, 100) == (101, True) and table.counter() == 105
+
+    def test_a_counter_reset_during_recovery_still_starts_above_the_floor(self, table):
+        table.catalog.r.set(table.key, 40)
+        reserve = table.catalog.reserve_rowids
+        reset = False
+
+        def reserve_and_reset(*args):
+            nonlocal reset
+            start = reserve(*args)
+            if not reset:
+                table.catalog.r.delete(table.key)
+                reset = True
+            return start
+
+        with patch.object(table.catalog, "reserve_rowids", reserve_and_reset):
+            assert self.reserve(table, 5, 100) == (101, True)
+        assert table.counter() == 105
 
     def test_a_counter_just_behind_hands_out_a_block_that_reaches_the_floor(self, table):
         """The block is 98 to 100, not above the floor: the next one is, without any gap."""

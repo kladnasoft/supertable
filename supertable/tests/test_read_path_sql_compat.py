@@ -341,6 +341,25 @@ class TestTrailingComments:
 # STREAD-007 — LIMIT ALL
 # ---------------------------------------------------------------------------
 
+def test_nested_grouping_row_bound_uses_the_caller_sql():
+    sql = "SELECT count(*) FROM (SELECT oid FROM orders GROUP BY ROLLUP(oid) LIMIT 2) q"
+    command = classify_query(sql, SUPER)
+    assert command.kind is CommandKind.SELECT
+    assert command.sql == sql
+
+
+def test_a_condition_in_another_select_does_not_authorize_pruning():
+    # DuckDB reads the apparent n comparison in the first branch as text.
+    # The other branch's real comparison cannot constrain the first scan.
+    sql = ("SELECT id FROM orders WHERE s = E'\\' AND n = 5 --'\n"
+           "UNION ALL SELECT id FROM orders WHERE n = 5")
+    scans = SQLParser(SUPER, sql, "duckdb").get_predicate_constraints()[(SUPER, "orders")]
+    assert scans[0] == {}
+    honest = "SELECT id FROM orders WHERE n = 1 UNION ALL SELECT id FROM orders WHERE n = 5"
+    scans = SQLParser(SUPER, honest, "duckdb").get_predicate_constraints()[(SUPER, "orders")]
+    assert [scan["n"].lo for scan in scans] == [1, 5]
+
+
 class TestLimitAllIsNotAColumn:
 
     def test_limit_all_is_not_a_required_column(self):

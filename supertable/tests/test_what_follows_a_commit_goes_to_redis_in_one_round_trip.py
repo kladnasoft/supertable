@@ -15,7 +15,6 @@ the new method shares; it is compared with its old body too.
 from __future__ import annotations
 
 import json
-import logging
 import os
 from types import SimpleNamespace
 
@@ -32,9 +31,6 @@ from supertable.redis_catalog import RedisCatalog  # noqa: E402
 
 ORG, LAKE, TABLE = "acme", "sales", "orders"
 SCHEMA = json.dumps({"id": "Int64", "név": "String"}, ensure_ascii=False)
-# The library logs through this one logger; naming it makes the capture hold
-# whatever an earlier test left its level at.
-LOGGER = redis_catalog.logger.name
 SCHEMA_KEY, NAMES_KEY, MIRRORS_KEY = (
     RK.schema(ORG, LAKE, TABLE), RK.meta_table_names(ORG, LAKE), RK.meta_mirrors(ORG, LAKE))
 
@@ -201,19 +197,12 @@ def test_get_mirrors_reads_what_it_read(twin, name):
     assert now_side.trips == was_side.trips == [["GET"]]
 
 
-def test_get_mirrors_still_logs_a_read_redis_refuses(twin, caplog):
-    was_side, now_side = twin
-    for one in twin:
-        one.client.hset(MIRRORS_KEY, "formats", "DELTA")
-        one.put()
+def test_get_mirrors_propagates_a_redis_read_error(side):
+    side.client.hset(MIRRORS_KEY, "formats", "DELTA")
+    side.put()
 
-    with caplog.at_level(logging.ERROR, logger=LOGGER):
-        was = _run(_get_mirrors_as_it_was, was_side.catalog, ORG, LAKE)
-        now = _run(now_side.catalog.get_mirrors, ORG, LAKE)
-
-    assert now == was == ("returned", [])
-    logged = [r.getMessage() for r in caplog.records if "get_mirrors error" in r.getMessage()]
-    assert len(logged) == 2 and logged[0] == logged[1]
+    with pytest.raises(redis.ResponseError, match="WRONGTYPE"):
+        side.catalog.get_mirrors(ORG, LAKE)
 
 
 # ---------------------------------------------------------------------------
@@ -236,20 +225,13 @@ def test_three_round_trips_became_one(twin):
 # What Redis refuses
 # ---------------------------------------------------------------------------
 
-def test_a_mirrors_key_of_the_wrong_kind_reads_as_no_formats_and_is_logged(twin, caplog):
-    was_side, now_side = twin
-    for one in twin:
-        one.client.hset(MIRRORS_KEY, "formats", "DELTA")
-        one.put()
+def test_a_mirrors_key_of_the_wrong_kind_raises_after_schema_is_stored(side):
+    side.client.hset(MIRRORS_KEY, "formats", "DELTA")
+    side.put()
 
-    with caplog.at_level(logging.ERROR, logger=LOGGER):
-        was = _run(_three_calls_as_they_were, was_side.catalog, ORG, LAKE, TABLE, SCHEMA)
-        now = _run(now_side.catalog.store_schema_and_read_mirrors, ORG, LAKE, TABLE, SCHEMA)
-
-    assert now == was == ("returned", [])
-    logged = [r.getMessage() for r in caplog.records if "get_mirrors error" in r.getMessage()]
-    assert len(logged) == 2 and logged[0] == logged[1], "the same line, once from each"
-    assert now_side.state() == was_side.state()
+    with pytest.raises(redis.ResponseError, match="WRONGTYPE"):
+        side.catalog.store_schema_and_read_mirrors(ORG, LAKE, TABLE, SCHEMA)
+    assert side.client.get(SCHEMA_KEY) == SCHEMA and TABLE in side.client.smembers(NAMES_KEY)
 
 
 def test_names_of_the_wrong_kind_raise_what_the_sadd_raised(twin):
@@ -328,25 +310,22 @@ def test_the_set_is_named_first_when_both_writes_are_refused(side):
     assert raised.value is first
 
 
-def test_a_refused_read_is_no_formats_as_get_mirrors_answers_it(side, caplog):
+def test_a_refused_read_is_distinguished_from_no_formats(side):
     side.put(MIRRORS["one format"])
     _refuse(side, 2, redis.ResponseError("NOPERM this user has no permissions to run the 'get' command"))
 
-    with caplog.at_level(logging.ERROR, logger=LOGGER):
-        assert side.catalog.store_schema_and_read_mirrors(ORG, LAKE, TABLE, SCHEMA) == []
+    with pytest.raises(redis.ResponseError, match="NOPERM"):
+        side.catalog.store_schema_and_read_mirrors(ORG, LAKE, TABLE, SCHEMA)
 
-    assert any("[redis-catalog] get_mirrors error: NOPERM" in r.getMessage() for r in caplog.records)
     assert side.client.get(SCHEMA_KEY) == SCHEMA and TABLE in side.client.smembers(NAMES_KEY)
 
 
-def test_a_read_that_fails_some_other_way_is_no_formats_and_not_logged(side, caplog):
+def test_a_failed_command_propagates_even_if_it_is_not_a_redis_error(side):
     side.put(MIRRORS["one format"])
     _refuse(side, 2, ValueError("not an answer"))
 
-    with caplog.at_level(logging.ERROR, logger=LOGGER):
-        assert side.catalog.store_schema_and_read_mirrors(ORG, LAKE, TABLE, SCHEMA) == []
-
-    assert not [r for r in caplog.records if "get_mirrors" in r.getMessage()]
+    with pytest.raises(ValueError, match="not an answer"):
+        side.catalog.store_schema_and_read_mirrors(ORG, LAKE, TABLE, SCHEMA)
 
 
 def test_a_connection_that_fails_raises(side):

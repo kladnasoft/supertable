@@ -38,7 +38,7 @@ the tokenizer's own character offsets. Nothing is matched against raw text.
 
 from __future__ import annotations
 
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import sqlglot
 from sqlglot import exp
@@ -189,42 +189,33 @@ def _wrap_row_bound(sql: str, dialect: str = "duckdb") -> Optional[str]:
         return None
 
     depth = 0
-    seen_group_by = False
-    grouping_at_depth: Optional[int] = None
-    split_index: Optional[int] = None
+    selects: Dict[int, int] = {}
+    group_by: Set[int] = set()
+    extensions: Set[int] = set()
 
-    for i, token in enumerate(tokens):
+    for token in tokens:
         ttype = token.token_type
         if ttype is TokenType.L_PAREN:
             depth += 1
-            continue
-        if ttype is TokenType.R_PAREN:
+        elif ttype is TokenType.R_PAREN:
+            selects.pop(depth, None)
+            group_by.discard(depth)
+            extensions.discard(depth)
             depth -= 1
-            continue
-        if ttype is TokenType.GROUP_BY:
-            seen_group_by = True
-            continue
-        if seen_group_by and ttype in _GROUPING_EXTENSIONS:
-            grouping_at_depth = depth
-            continue
-        # The row bound must be at the same nesting level as the grouping
-        # extension; a LIMIT inside a subquery is somebody else's problem.
-        if grouping_at_depth is not None and depth == grouping_at_depth \
-                and ttype in _ROW_BOUND_TOKENS:
-            split_index = i
-            break
-
-    if split_index is None:
-        return None
-
-    head = sql[:tokens[split_index].start].rstrip()
-    tail = sql[tokens[split_index].start:].strip()
-    # A terminal semicolon belongs to the statement, not to the row bound.
-    tail = tail.rstrip().rstrip(";").rstrip()
-    if not head or not tail:
-        return None
-
-    return f"SELECT * FROM ({head}) AS {_WRAP_ALIAS} {tail}"
+        elif ttype is TokenType.SELECT:
+            selects[depth] = token.start
+            group_by.discard(depth)
+            extensions.discard(depth)
+        elif ttype is TokenType.GROUP_BY:
+            group_by.add(depth)
+        elif depth in group_by and ttype in _GROUPING_EXTENSIONS:
+            extensions.add(depth)
+        elif depth in extensions and depth in selects and ttype in _ROW_BOUND_TOKENS:
+            start = selects[depth]
+            # Keep the trailing newline when the grouping has a line comment.
+            head = sql[start:token.start]
+            return f"{sql[:start]}SELECT * FROM ({head}) AS {_WRAP_ALIAS} {sql[token.start:]}"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -276,23 +267,29 @@ def normalize_and_parse(
     Raises :class:`sqlglot.errors.ParseError` when the text does not parse even
     after normalization, so the caller decides how that is reported.
     """
+    _, parser_text, statements = texts_and_statements(sql, dialect)
+    return parser_text, statements
+
+
+def texts_and_statements(sql: str, dialect: str = "duckdb") -> Tuple[str, str, List[exp.Expression]]:
+    """Return executable SQL, SQLGlot-compatible SQL, and its parsed statements."""
     if not sql or not sql.strip():
-        return sql, []
+        return sql, sql, []
 
-    normalized = _normalize_text(sql, dialect)
-
+    normalized = parser_text = _normalize_text(sql, dialect)
     try:
-        return normalized, _executable(sqlglot.parse(normalized, read=dialect))
-    except ParseError:
-        wrapped = _wrap_row_bound(normalized, dialect)
-        if wrapped is None:
-            raise
-        try:
-            return wrapped, _executable(sqlglot.parse(wrapped, read=dialect))
-        except ParseError:
-            # Report the failure of the text the caller actually gave us, not
-            # of a rewrite it never asked for.
-            raise
+        return normalized, parser_text, _executable(sqlglot.parse(parser_text, read=dialect))
+    except ParseError as original:
+        for _ in range(16):
+            wrapped = _wrap_row_bound(parser_text, dialect)
+            if wrapped is None:
+                break
+            parser_text = wrapped
+            try:
+                return normalized, parser_text, _executable(sqlglot.parse(parser_text, read=dialect))
+            except ParseError:
+                continue
+        raise original
 
 
 def _executable(statements: List[Optional[exp.Expression]]) -> List[exp.Expression]:

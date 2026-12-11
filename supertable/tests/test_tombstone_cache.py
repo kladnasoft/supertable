@@ -46,8 +46,8 @@ class TestLoadTombstone:
     def test_first_read_misses_then_caches(self):
         df = _dv(1)
         with patch(f"{_MOD}._read_parquet_safe", return_value=df) as mock_read:
-            out1 = load_tombstone("t/tombstone/v1.parquet")
-            out2 = load_tombstone("t/tombstone/v1.parquet")
+            out1 = load_tombstone("t/tombstone/v1.parquet", required=True)
+            out2 = load_tombstone("t/tombstone/v1.parquet", required=True)
         assert out1 is df and out2 is df
         # Second call served from cache → storage read happened exactly once.
         assert mock_read.call_count == 1
@@ -64,7 +64,7 @@ class TestLoadTombstone:
         v1, v2 = _dv(1), _dv(2)
         cache_tombstone("t/tombstone/v1.parquet", v1)
         with patch(f"{_MOD}._read_parquet_safe", return_value=v2) as mock_read:
-            out = load_tombstone("t/tombstone/v2.parquet")  # newer version → miss
+            out = load_tombstone("t/tombstone/v2.parquet", required=True)  # newer version → miss
             assert mock_read.call_count == 1
         assert out is v2
         # v2 is now the cached latest; v1's path no longer hits.
@@ -109,6 +109,13 @@ class TestLoadTombstone:
             assert load_tombstone("t/tombstone/v1.parquet") is None
             assert mock_read.call_count == 2  # None never cached → re-read
 
+    def test_partial_lenient_read_cannot_seed_a_strict_load(self):
+        parts = ["t/tombstone/a.parquet", "t/tombstone/b.parquet"]
+        with patch(f"{_MOD}._read_parquet_safe", side_effect=[_dv(1), None, _dv(1), _dv(2)]) as read:
+            assert load_tombstone(parts).height == 1
+            assert load_tombstone(parts, required=True).height == 2
+            assert read.call_count == 4
+
     def test_per_table_keys_do_not_collide(self):
         a, b = _dv(1), _dv(2)
         cache_tombstone("tableA/tombstone/v1.parquet", a)
@@ -123,8 +130,8 @@ class TestLoadTombstone:
         df = _dv(1)
         prof = Profiler()
         with patch(f"{_MOD}._read_parquet_safe", return_value=df):
-            load_tombstone("t/tombstone/v1.parquet", profiler=prof)  # miss
-            load_tombstone("t/tombstone/v1.parquet", profiler=prof)  # hit
+            load_tombstone("t/tombstone/v1.parquet", profiler=prof, required=True)  # miss
+            load_tombstone("t/tombstone/v1.parquet", profiler=prof, required=True)  # hit
         counts = prof.emit_counts()
         assert counts.get("tombstone_cache_miss") == 1
         assert counts.get("tombstone_cache_hit") == 1

@@ -40,13 +40,17 @@ from supertable.redis_catalog import RedisCatalog
 from supertable.rbac.role_manager import RoleManager
 from supertable.rbac.user_manager import UserManager
 from supertable.errors import (
+    CommitOutcome,
     CommitOutcomeUnknownError,
     LockLostError,
+    OperationReceiptError,
+    RowIdCounterUnstableError,
     RowsWithoutRowIdError,
     SnapshotSupersededError,
     SupertableLookupError,
     SuperTableNotFoundError,
     TableNotFoundError,
+    commit_outcome,
 )
 
 __all__ = [
@@ -68,8 +72,12 @@ __all__ = [
     "SuperTableNotFoundError",
     "TableNotFoundError",
     "LockLostError",
+    "OperationReceiptError",
     "SnapshotSupersededError",
     "CommitOutcomeUnknownError",
+    "CommitOutcome",
+    "commit_outcome",
+    "RowIdCounterUnstableError",
     "RowsWithoutRowIdError",
 ]
 

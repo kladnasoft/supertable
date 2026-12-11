@@ -48,7 +48,8 @@ RUNTIME = EngineRuntimeConfig(
     duckdb_http_timeout=None, duckdb_external_cache_size="",
 )
 
-STRIP = "COLUMNS(c -> c NOT IN ('__rowid__', '__timestamp__'))"
+SYSTEM = ["__rowid__", "__timestamp__"]
+STRIP = f"COLUMNS(c -> {ec._is_one_of(SYSTEM, negate=True)})"
 SCAN = ("parquet_scan(['a.parquet', 'b.parquet'], "
         "union_by_name=TRUE, HIVE_PARTITIONING=FALSE)")
 
@@ -75,7 +76,7 @@ def test_a_reflection_view_by_itself_is_the_statement_it_was():
     ec.create_reflection_view(con, "st_x", ["a.parquet", "b.parquet"], ["id", "__rowid__"])
     assert con.sql == [
         "CREATE OR REPLACE VIEW st_x AS "
-        "SELECT \"id\", COLUMNS(c -> c IN ('__rowid__', '__timestamp__')) "
+        f'SELECT "id", COLUMNS(c -> {ec._is_one_of(SYSTEM)}) '
         f"FROM {SCAN};"]
 
     ec.create_reflection_view(con, "st_y", ["it's.parquet"])
@@ -86,7 +87,7 @@ def test_a_reflection_view_by_itself_is_the_statement_it_was():
 
 @pytest.mark.parametrize("kwargs, select", [
     ({}, f"SELECT {STRIP} FROM st_x"),
-    ({"expose_rowid": True}, "SELECT COLUMNS(c -> c NOT IN ('__timestamp__')) FROM st_x"),
+    ({"expose_rowid": True}, f"SELECT COLUMNS(c -> {ec._is_one_of(['__timestamp__'], negate=True)}) FROM st_x"),
     ({"dv_table": "dv_abc"},
      f"SELECT {STRIP} FROM st_x ANTI JOIN dv_abc AS __dv__ "
      "ON st_x.\"__rowid__\" = __dv__.\"__rowid__\""),
@@ -528,24 +529,24 @@ def test_two_tables_have_a_view_each(lake):
     assert len(con.sent("CREATE OR REPLACE VIEW")) == 2 and _views(con) == []
 
 
-def test_a_role_adds_its_view_and_nothing_else(lake):
-    """The RBAC view is made as it was, over the one view."""
+def test_a_row_policy_makes_a_query_owned_table_over_the_one_view(lake):
     engine, con = _engine(lake)
     role = RbacViewDef(allowed_columns=["id", "amount"], where_clause="region = 'eu'")
     handle = _stream(engine, lake, "SELECT id, amount FROM emp ORDER BY id",
                      vector=lake.parts, cache_key="k", role=role)
     views = _views(con)
-    assert len(views) == 2
+    assert len(views) == 1
     below = next(name for name in views if ONE_VIEW.fullmatch(name))
-    assert sorted(views) == sorted([below, f"rbac_{below}_{below[-8:]}"])
     assert _rows(handle) == [{"id": 4, "amount": 40}, {"id": 5, "amount": 50},
                              {"id": 6, "amount": 60}]
     assert _views(con) == []
-    role_view = con.sent(f"CREATE OR REPLACE VIEW rbac_{below}")
-    assert len(role_view) == 1 and role_view[0].endswith(f"FROM {below} WHERE region = 'eu';")
+    policy_sql = con.sent(f"CREATE TABLE rbac_{below}_")
+    assert len(policy_sql) == 1 and policy_sql[0].endswith(f"FROM {below} WHERE region = 'eu'")
+    role_table = policy_sql[0].split()[2]
+    assert len(con.sent(f"DROP TABLE IF EXISTS {role_table}")) == 1
 
-    # a column the role may not read is still refused by the role's view
-    with pytest.raises(Exception, match="region"):
+    # A direct engine call still cannot obtain a column hidden by the policy.
+    with pytest.raises((PermissionError, duckdb.Error)):
         _rows(_stream(engine, lake, "SELECT region FROM emp", role=role))
     assert _views(con) == []
 

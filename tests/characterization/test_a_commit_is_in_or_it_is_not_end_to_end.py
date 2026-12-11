@@ -74,7 +74,7 @@ def _lake(monkeypatch):
     real_command = redis.Redis.execute_command
 
     def is_commit(args) -> bool:
-        return (str(args[0]).upper() == "EVALSHA" and int(args[2]) == 3
+        return (str(args[0]).upper() == "EVALSHA" and int(args[2]) in (5, 7)
                 and str(args[3]) == leaf_key and str(args[5]) == lock_key)
 
     def command(self, *args, **options):
@@ -487,13 +487,18 @@ def test_such_a_snapshot_is_not_published_once_the_lock_is_another_writers(lake)
 # A commit that was in and has been built on since
 # ---------------------------------------------------------------------------
 
-def test_a_commit_that_another_writer_built_on_is_a_write_that_succeeded(lake):
+def test_a_commit_that_another_writer_built_on_is_a_write_that_succeeded(lake, monkeypatch):
     """The script ran and its answer was lost.  Before the next sending was
     answered the lock ran out, and another writer took it, read the table
     with this write's rows in it, and committed on top.  The next sending is
     told that the lock is not this writer's.  That used to be raised, as
     "nothing was published", with the rows in the table: the caller's second
     try wrote them twice."""
+    from supertable.mirroring.mirror_formats import MirrorFormats
+
+    mirrored = []
+    monkeypatch.setattr(MirrorFormats, "mirror_if_enabled", staticmethod(
+        lambda **options: mirrored.append(options["simple_snapshot"]["snapshot_version"])))
     lake.write(_rows(0))
     other = lake.another_writer()
 
@@ -514,6 +519,7 @@ def test_a_commit_that_another_writer_built_on_is_a_write_that_succeeded(lake):
 
     assert result[2:] == (3, 0), "a write that succeeded"
     assert lake.read() == _expected(0, 3, 100), "its rows once, and the other writer's"
+    assert mirrored == [1, 3, 3], "recovery refreshed the latest snapshot"
 
 
 def test_a_commit_that_was_not_in_when_another_writer_came_is_a_lost_lock(lake):
@@ -585,10 +591,7 @@ def test_a_lock_the_heartbeat_reported_lost_is_given_up_before_the_table_is_read
 # What follows a commit under the lock is left alone when the lock is gone
 # ---------------------------------------------------------------------------
 
-def test_a_write_published_without_the_lock_leaves_the_mirrors_to_the_next_write(lake, monkeypatch):
-    """A mirror removes the files its snapshot does not name.  Written by a
-    writer that no longer has the lock, after another writer mirrored a newer
-    snapshot, it would remove that writer's files."""
+def test_a_write_published_without_the_lock_recovers_its_outputs(lake, monkeypatch):
     from supertable.mirroring.mirror_formats import MirrorFormats
     mirrored = []
     monkeypatch.setattr(MirrorFormats, "mirror_if_enabled",
@@ -605,14 +608,14 @@ def test_a_write_published_without_the_lock_leaves_the_mirrors_to_the_next_write
     assert lake.write(_rows(3))[2:] == (3, 0)
     lake.state["on_commit"] = None
 
-    assert mirrored == [1] and stored == [], "neither the mirrors nor the schema record"
+    assert mirrored == [1, 2] and len(stored) == 1
     assert lake.read() == _expected(0, 3)
 
     lake.write(_rows(6))
-    assert mirrored == [1, 3] and len(stored) == 1, "the next write mirrors the table as it is then"
+    assert mirrored == [1, 2, 3] and len(stored) == 2
 
 
-def test_a_compaction_published_without_the_lock_leaves_the_mirrors_too(lake, monkeypatch):
+def test_a_compaction_published_without_the_lock_recovers_its_mirrors(lake, monkeypatch):
     from supertable.mirroring.mirror_formats import MirrorFormats
     for first in (0, 3, 6):
         lake.write(_rows(first))
@@ -624,8 +627,61 @@ def test_a_compaction_published_without_the_lock_leaves_the_mirrors_too(lake, mo
     summary = lake.writer.compact(role_name=ADMIN, simple_name=TABLE)
     lake.state["on_commit"] = None
 
-    assert summary["files_after"] == 1 and mirrored == []
+    assert summary["files_after"] == 1 and mirrored == [1]
     assert lake.read() == _expected(0, 3, 6)
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_the_interruption_reports_whether_the_commit_is_in(lake, sent):
+    from supertable import commit_outcome
+
+    lake.write(_rows(0))
+    stopped = KeyboardInterrupt()
+
+    def interrupt(_number, send):
+        if sent:
+            send()
+        raise stopped
+
+    lake.state["on_commit"] = interrupt
+    with pytest.raises(KeyboardInterrupt) as caught:
+        lake.write(_rows(3))
+    assert caught.value is stopped
+    assert commit_outcome(stopped) == ("published" if sent else "not_published")
+    assert lake.lock() is None
+    assert lake.read() == (_expected(0, 3) if sent else _expected(0))
+
+    def stop_before_sending(*_args, **_kwargs):
+        raise stopped
+
+    from unittest.mock import patch
+    with patch.object(lake.writer, "_publish_snapshot", stop_before_sending):
+        with pytest.raises(KeyboardInterrupt):
+            lake.write(_rows(6))
+    assert commit_outcome(stopped) is None
+
+
+def test_an_interruption_during_settlement_keeps_both_outcomes(lake, monkeypatch):
+    from supertable import commit_outcome
+
+    lake.write(_rows(0))
+    stopped = KeyboardInterrupt()
+    later = SystemExit(13)
+
+    def interrupt(_number, send):
+        send()
+        raise stopped
+
+    def stop_settlement(*_args):
+        raise later
+
+    lake.state["on_commit"] = interrupt
+    monkeypatch.setattr(lake.writer.catalog, "give_up_simple_lock", stop_settlement)
+    with pytest.raises(SystemExit) as caught:
+        lake.write(_rows(3))
+    assert caught.value is later
+    assert commit_outcome(later) == commit_outcome(stopped) == "unknown"
+    assert lake.read() == _expected(0, 3)
 
 
 # ---------------------------------------------------------------------------

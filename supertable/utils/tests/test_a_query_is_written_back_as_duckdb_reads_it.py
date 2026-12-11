@@ -121,10 +121,7 @@ def test_a_column_without_an_alias_keeps_the_name_duckdb_gives_it(con, sql):
     assert answer(con, written)[0] == answer(con, sql)[0]
 
 
-def test_where_a_column_without_an_alias_is_named_otherwise(con):
-    """Named by DuckDB after the statement it runs, which is its writing of
-    the query (see the module text).  Pinned so that a change is seen: the
-    values are the query's, the names of these are not."""
+def test_implicit_names_of_literals_follow_the_callers_query(con):
     sql = "SELECT 1e3, flag IS TRUE, d + INTERVAL 1 DAY FROM ev ORDER BY k"
     written = rewrite_query_with_hashed_tables(sql, {"ev": "st_ev"})
     assert answer(con, written)[1] == answer(con, sql)[1]
@@ -133,14 +130,12 @@ def test_where_a_column_without_an_alias_is_named_otherwise(con):
         "(CAST(flag AS BOOLEAN) IS NOT DISTINCT FROM true)",
         "(d + to_days(CAST(trunc(CAST(1 AS DOUBLE)) AS INTEGER)))"]
     assert answer(con, written)[0] == [
-        "CAST('1000.0' AS \"DOUBLE\")",
-        "(CAST(flag AS BOOLEAN) IS NOT DISTINCT FROM CAST('t' AS BOOLEAN))",
+        "1000.0",
+        "(CAST(flag AS BOOLEAN) IS NOT DISTINCT FROM true)",
         "(d + to_days(CAST(trunc(CAST(1 AS \"DOUBLE\")) AS INTEGER)))"]
 
 
-def test_what_duckdb_reads_back_otherwise_is_written_as_a_cast():
-    """Three kinds of constant are not read back as DuckDB writes them: a
-    DOUBLE, a DECIMAL without decimals, and the TRUE of ``IS TRUE``."""
+def test_rewritten_literals_keep_their_types():
     con = duckdb.connect()
     for constant, kind in (("1e3", "DOUBLE"), ("1.", "DECIMAL(1,0)"), ("0.5", "DECIMAL(2,1)")):
         written = rewrite_query_with_hashed_tables(f"SELECT typeof({constant}) AS t", {})
@@ -148,6 +143,23 @@ def test_what_duckdb_reads_back_otherwise_is_written_as_a_cast():
         # ... where DuckDB's own writing of its own reading loses the type
     naive = con.execute("SELECT json_deserialize_sql(json_serialize_sql('SELECT typeof(1e3)'))").fetchone()[0]
     assert con.execute(naive).fetchone()[0] != "DOUBLE"
+
+
+@pytest.mark.parametrize("expression", ["1e3", "1.", "flag IS TRUE", "flag IS NOT FALSE"])
+def test_name_based_union_keeps_implicit_literal_columns(con, expression):
+    base = f"SELECT {expression} FROM ev WHERE k = 1"
+    column = answer(con, base)[0][0].replace('"', '""')
+    sql = f'{base} UNION ALL BY NAME SELECT NULL AS "{column}" FROM ev WHERE k = 2'
+    written = rewrite_query_with_hashed_tables(sql, {"ev": "st_ev"})
+    assert answer(con, written) == answer(con, sql)
+
+
+def test_scalar_subquery_needs_alias_when_its_name_is_visible(con):
+    sql = "SELECT * FROM (SELECT (SELECT MAX(n) FROM ev)) q"
+    with pytest.raises(EngineReadingError, match="give the column an alias"):
+        rewrite_query_with_hashed_tables(sql, {"ev": "st_ev"})
+    named = "SELECT m FROM (SELECT (SELECT MAX(n) FROM ev) AS m) q"
+    assert answer(con, rewrite_query_with_hashed_tables(named, {"ev": "st_ev"})) == answer(con, named)
 
 
 # --------------------------------------------------------------------------

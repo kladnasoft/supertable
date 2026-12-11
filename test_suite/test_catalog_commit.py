@@ -620,7 +620,7 @@ def test_a_token_that_does_not_hold_the_lock_commits_nothing(catalog, two_lakes,
     assert client.get(lock_key) == held_by
 
 
-def test_the_commit_is_one_round_trip_of_seven_commands(catalog, two_lakes):
+def test_the_commit_publishes_the_leaf_and_root_together(catalog, two_lakes):
     client, lake = catalog.r, two_lakes[1]
     keys = _lake_keys(lake)
     client.set(keys[2], TOKEN)
@@ -629,9 +629,8 @@ def test_the_commit_is_one_round_trip_of_seven_commands(catalog, two_lakes):
     made = _script_commands(client, keys, lambda: catalog.commit_leaf_and_bump_root(
         ORG, lake, "t", _snapshot(51), PATH, now_ms=NOW + 1, lock_token=TOKEN))
 
-    # the lock; the root, read once before anything is written and once to
-    # bump it; the entry's version from its first and last bytes; the two SETs
-    assert made == {"get": 3, "getrange": 2, "set": 2}
+    # Read the lock, root and entry version before writing both documents.
+    assert made == {"get": 2, "getrange": 2, "mset": 1}
 
 
 def test_a_key_that_holds_no_string_fails_the_commit_with_nothing_written(catalog, two_lakes):
@@ -817,7 +816,7 @@ def test_the_real_writer_publishes_nothing_once_its_lock_is_another_writer_s(cat
     real = redis.Redis.execute_command
 
     def with_a_theft(self, *args, **options):
-        if not taken and str(args[0]).upper() == "EVALSHA" and int(args[2]) == 3:
+        if not taken and str(args[0]).upper() == "EVALSHA" and int(args[2]) == 5:
             taken.append(lock_key)
             other.set(lock_key, "another-writer")
         return real(self, *args, **options)
@@ -942,8 +941,8 @@ def test_the_comparison_reads_the_ends_of_the_entry_once_more(catalog, two_lakes
     made = _script_commands(client, keys, lambda: catalog.commit_leaf_and_bump_root(
         ORG, lake, "t", _snapshot(51), PATH, now_ms=NOW + 1, lock_token=TOKEN, expected_version=0))
 
-    # the seven of a commit, and the entry's first and last bytes read again
-    assert made == {"get": 3, "getrange": 4, "set": 2}
+    # The version fence reads the same entry boundaries before publication.
+    assert made == {"get": 2, "getrange": 4, "mset": 1}
 
 
 @pytest.mark.parametrize("root", ["no root", "a root with flags", "text that is not JSON"])
@@ -1017,7 +1016,7 @@ def _the_real_writer(monkeypatch, name):
 
     def command(self, *args, **options):
         if (state["on_commit"] is not None and str(args[0]).upper() == "EVALSHA"
-                and int(args[2]) == 3 and str(args[3]) == leaf_key):
+                and int(args[2]) == 5 and str(args[3]) == leaf_key):
             state["sent"] += 1
             return state["on_commit"](state["sent"], lambda: real(self, *args, **options))
         return real(self, *args, **options)

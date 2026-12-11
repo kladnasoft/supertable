@@ -61,6 +61,8 @@ class TestPolarsTypeTranslation:
         # Float64/Float32 are rejected by DuckDB's parser entirely.
         ("Float64", "DOUBLE"),
         ("Float32", "FLOAT"),
+        ("Float16", "FLOAT"),
+        ("Array(Float16, shape=(2, 3))", "FLOAT[][]"),
         ("Boolean", "BOOLEAN"),
         ("Date", "DATE"),
         ("Time", "TIME"),
@@ -116,6 +118,7 @@ class TestNestedAndStoredTypes:
         "lst_ts": pl.List(pl.Datetime("us")),
         "lst_dec": pl.List(pl.Decimal(10, 2)),
         "arr": pl.Array(pl.Int32, 3),
+        "arr_2d": pl.Array(pl.Int32, (2, 3)),
         "st": pl.Struct({"a": pl.Int64, "b": pl.String}),
         "st_names": pl.Struct({"a b": pl.Int64, "it's": pl.Boolean, 'q"uote': pl.Date}),
         "st_nested": pl.Struct({"l": pl.List(pl.Int16), "s": pl.Struct({"d": pl.Date, "x": pl.Float32})}),
@@ -144,6 +147,20 @@ class TestNestedAndStoredTypes:
         mapped = duckdb_type_for_polars(str(dtype))
         from_the_name = con.execute(f"SELECT typeof(CAST(NULL AS {mapped}))").fetchone()[0]
         assert from_the_name == from_the_file, (str(dtype), mapped)
+
+    def test_empty_relation_preserves_declared_names(self, con):
+        create_reflection_view(con, "refl", [], ["id", "É", "é"], {
+            "ID": "Int64", "É": "Int32", "é": "String",
+        })
+        assert [(name, str(dtype)) for name, dtype, *_ in con.execute("SELECT * FROM refl").description] == [
+            ("ID", "BIGINT"), ("É", "INTEGER"), ("é", "VARCHAR"),
+        ]
+
+    def test_unknown_type_is_refused_only_when_requested(self, con):
+        declared = {"known": "Int64", "unknown": "Struct({'': Int64})"}
+        create_reflection_view(con, "refl", [], ["known"], declared)
+        with pytest.raises(ValueError, match="empty table column 'unknown'.*unsupported"):
+            create_reflection_view(con, "other", [], ["unknown"], declared)
 
     def test_an_emptied_table_reads_a_list_and_a_struct_as_what_they_are(self, con):
         create_reflection_view(con, "refl", files=[], columns=None, column_types={

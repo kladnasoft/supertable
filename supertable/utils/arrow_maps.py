@@ -33,6 +33,8 @@ def _holds_a_map(arrow_type) -> bool:
     """Whether *arrow_type* is a MAP or has one inside it."""
     if pa.types.is_map(arrow_type):
         return True
+    if pa.types.is_dictionary(arrow_type):
+        return _holds_a_map(arrow_type.value_type)
     if pa.types.is_struct(arrow_type):
         return any(_holds_a_map(arrow_type.field(at).type) for at in range(arrow_type.num_fields))
     return _list_of(arrow_type) is not None and _holds_a_map(arrow_type.value_type)
@@ -46,6 +48,10 @@ def _without_maps(arrow_type):
             pa.field("key", _without_maps(arrow_type.key_type), nullable=False),
             pa.field("value", _without_maps(arrow_type.item_type)),
         ]))
+    if pa.types.is_dictionary(arrow_type):
+        return pa.dictionary(
+            arrow_type.index_type, _without_maps(arrow_type.value_type), ordered=arrow_type.ordered,
+        )
     if pa.types.is_struct(arrow_type):
         fields = [arrow_type.field(at) for at in range(arrow_type.num_fields)]
         return pa.struct([pa.field(field.name, _without_maps(field.type), field.nullable)

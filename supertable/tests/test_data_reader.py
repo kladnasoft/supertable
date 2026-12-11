@@ -1990,8 +1990,8 @@ class TestExecuteShowStats:
         from supertable.data_reader import DataReader, Status
 
         with patch.object(
-            DataReader, "_resolve_latest_stats_file",
-            return_value="redis://stats/v1",
+            DataReader, "_resolve_stats_snapshot",
+            return_value=({"stats_file": "redis://stats/v1"}, []),
         ), patch("supertable.processing.load_stats", return_value=stats_df):
             dr = DataReader("mysuper", "o", "SHOW STATS mysuper.mytable")
             df, status, msg = dr.execute("admin")
@@ -2022,7 +2022,7 @@ class TestExecuteShowStats:
 
         # No stats pointer -> empty frame carrying the schema columns, OK status.
         with patch.object(
-            DataReader, "_resolve_latest_stats_file", return_value=None,
+            DataReader, "_resolve_stats_snapshot", return_value=({}, []),
         ):
             dr = DataReader("mysuper", "o", "SHOW STATS mytable")
             df, status, msg = dr.execute("admin")

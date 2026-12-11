@@ -133,7 +133,8 @@ def configure_environment(workspace: Path, redis_port: int) -> None:
 
 
 SELECTIONS = {
-    "write": ["test_write_correctness.py", "test_catalog_commit.py", "test_access_check_read.py"],
+    "write": ["test_write_correctness.py", "test_catalog_commit.py", "test_access_check_read.py",
+              "test_manifest_and_receipt_publication.py"],
     "read": ["test_read_correctness.py", "test_read_tables_once.py"],
 }
 

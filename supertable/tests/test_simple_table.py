@@ -462,11 +462,12 @@ class TestSimpleTableDelete:
     @patch(_P_CHECK_WRITE)
     def test_happy_path_deletes_storage_and_redis(self, mock_check):
         obj, store = self._seeded()
+        obj.catalog.acquire_simple_lock.return_value = "lease"
 
         obj.delete(role_name="admin")
 
         assert store.keys() == [], "every object under the table must be gone"
-        obj.catalog.delete_simple_table.assert_called_once_with("org", "sup", "events")
+        obj.catalog.delete_simple_table.assert_called_once_with("org", "sup", "events", lock_token="lease")
 
     @patch(_P_CHECK_WRITE)
     def test_storage_not_exists_still_deletes_redis(self, mock_check):

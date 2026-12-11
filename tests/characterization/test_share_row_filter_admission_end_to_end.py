@@ -132,16 +132,16 @@ def test_a_share_filter_and_a_role_filter_are_both_applied(share):
     assert share.ids(role=EU_ONLY) == [1]
 
 
-def test_the_text_reaches_the_view_as_the_provider_wrote_it(share, monkeypatch):
-    """Admitted is not rewritten: the view's WHERE is the text itself."""
+def test_the_text_reaches_the_policy_statement_as_the_provider_wrote_it(share, monkeypatch):
+    """The policy statement uses the admitted predicate text."""
     seen = []
-    real = engine_common.create_rbac_view
+    real = engine_common.rbac_view_select
 
-    def create_rbac_view(con, base, view, view_def, **kwargs):
+    def rbac_view_select(base, view_def, **kwargs):
         seen.append(view_def.where_clause)
-        return real(con, base, view, view_def, **kwargs)
+        return real(base, view_def, **kwargs)
 
-    monkeypatch.setattr(engine_duckdb, "create_rbac_view", create_rbac_view)
+    monkeypatch.setattr(engine_duckdb, "rbac_view_select", rbac_view_select)
     share.filtered_by("region  IN ('eu','apac')")
     assert share.ids() == [1, 3, 4]
     assert share.ids(role=EU_ONLY) == [1, 3]

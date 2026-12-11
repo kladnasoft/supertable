@@ -469,7 +469,7 @@ class TestCreateRbacViewSql:
             projected_columns=["id", "amount", "region", "__rowid__"],
             filter_only_columns=["region"],
         )
-        assert "COLUMNS(c -> lower(c) NOT IN ('region'))" in sql
+        assert "NOT IN (encode('region'))" in sql
         assert "WHERE \"region\" = 'EU'" in sql
 
     def test_filter_only_column_excluded_from_the_allowed_intersection(self):

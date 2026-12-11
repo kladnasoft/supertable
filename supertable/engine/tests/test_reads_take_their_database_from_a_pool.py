@@ -1198,18 +1198,21 @@ def test_what_a_stream_that_was_collected_unclosed_left_is_undone_by_the_next_re
     (database,) = _databases()
     con, vectors, views = (database.state["con"], database.state["tombstone_cache"],
                            database.state["kept_views"])
-    assert len(_views(con)) == 2
+    (role_table,) = handle._tables
+    assert len(_views(con)) == 1 and role_table in _tables(con)
     assert [entry["ref_count"] for entry in vectors.snapshot()] == ([2] if kept else [1])
     del handle
     gc.collect()
     # nothing is done where the collector runs: the views are still there
-    assert len(_views(con)) == 2 and engine_duckdb.pool_snapshot()[0]["reads"] == 0
+    assert len(_views(con)) == 1 and role_table in _tables(con)
+    assert engine_duckdb.pool_snapshot()[0]["reads"] == 0
 
     assert _in_thread(_read, lake, "SELECT count(*) AS n FROM emp") == [{"n": 10}]
     held = views.snapshot()
     assert all(entry["ref_count"] == 0 for entry in held)
     assert set(_views(con)) == {entry["name"] for entry in held}
-    assert len(_views(con)) == (3 if kept else 0)     # the role's two views kept, and the count's
+    assert len(_views(con)) == (2 if kept else 0)
+    assert role_table not in _tables(con)
     # the vector table is held by the kept view that reads it, and by no stream
     assert [entry["ref_count"] for entry in vectors.snapshot()] == ([1] if kept else [0])
     assert not database.leftovers

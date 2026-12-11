@@ -4,6 +4,8 @@ import os
 from enum import Enum
 from typing import Iterable, List, Dict, Any, Optional
 
+import redis
+
 from supertable.config.defaults import logger
 from supertable.redis_catalog import RedisCatalog
 
@@ -13,19 +15,21 @@ from supertable.mirroring.mirror_iceberg import write_iceberg_table
 from supertable.mirroring.mirror_parquet import write_parquet_table  # Parquet mirror support
 from supertable.mirroring.mirror_live import forget_live_files, live_snapshot
 from supertable.mirroring.mirror_common import HANDED
+from supertable.mirroring import mirror_manifest
 
 
 class FormatMirror(str, Enum):
     DELTA = "DELTA"
     ICEBERG = "ICEBERG"
     PARQUET = "PARQUET"
+    PARQUET_MANIFEST = mirror_manifest.FORMAT
 
     @staticmethod
     def normalize(values: Iterable[str]) -> List[str]:
         out: List[str] = []
         for v in values or []:
-            vu = str(v).upper()
-            if vu in ("DELTA", "ICEBERG", "PARQUET"):
+            vu = str(getattr(v, "value", v)).upper()
+            if vu in FormatMirror._value2member_map_:
                 out.append(vu)
         # de-dup, preserve order
         seen = set()
@@ -83,10 +87,10 @@ class MirrorFormats:
         return out
 
     #: The folder each format's mirrors are in, under a lake.
-    FOLDERS = ("delta", "iceberg", "parquet")
+    FOLDERS = ("delta", "iceberg", "parquet", mirror_manifest.FOLDER)
 
     @staticmethod
-    def remove_table(super_table, table_name: str) -> int:
+    def remove_table(super_table, table_name: str, *, publication=None) -> int:
         """Remove the mirrors of *table_name*; how many objects they were.
 
         For a table that is dropped.  Its mirrors were left where they were:
@@ -101,9 +105,48 @@ class MirrorFormats:
         base = os.path.join(super_table.organization, super_table.super_name)
         removed = 0
         for folder in MirrorFormats.FOLDERS:
+            if folder == mirror_manifest.FOLDER:
+                if publication is None:
+                    continue
+                catalog, token = publication
+                catalog.begin_table_deletion(super_table.organization, super_table.super_name, table_name, token)
             count = super_table.storage.delete_tree(os.path.join(base, folder, table_name))
             removed += count if isinstance(count, int) else 0
         return removed
+
+    @staticmethod
+    def resolve_parquet_manifest(super_table, table_name: str, role_name: str) -> dict:
+        """Return the manifest and base path for an authorized full-table mirror scan."""
+        from supertable.rbac.access_control import check_control_access
+
+        check_control_access(super_name=super_table.super_name, organization=super_table.organization,
+                             role_name=role_name, table_name=table_name)
+        return mirror_manifest.resolve_manifest(super_table, table_name, MirrorFormats._catalog(super_table))
+
+    @staticmethod
+    def refresh_parquet_manifest(super_table, table_name: str, role_name: str) -> dict:
+        """Seed or refresh a configured versioned mirror from the current snapshot."""
+        from supertable.rbac.access_control import check_control_access
+
+        org, sup = super_table.organization, super_table.super_name
+        check_control_access(super_name=sup, organization=org, role_name=role_name, table_name=table_name)
+        catalog = MirrorFormats._catalog(super_table)
+        token = catalog.acquire_simple_lock(org, sup, table_name, timeout_s=10)
+        if not token:
+            raise TimeoutError(f"Could not acquire the table lock for {table_name}")
+        try:
+            leaf = catalog.get_own_leaf(org, sup, table_name)
+            if not leaf:
+                raise FileNotFoundError(f"No native snapshot for {org}/{sup}/{table_name}")
+            path = leaf["path"]
+            snapshot = super_table.read_simple_table_snapshot(path)
+            MirrorFormats.mirror_if_enabled(
+                super_table, table_name, snapshot, mirrors=[mirror_manifest.FORMAT],
+                publication=(catalog, token, path),
+            )
+            return mirror_manifest.resolve_manifest(super_table, table_name, catalog)
+        finally:
+            catalog.release_simple_lock(org, sup, table_name, token)
 
     # ---------- mirroring (internal) ----------------------------------------
     @staticmethod
@@ -114,6 +157,7 @@ class MirrorFormats:
         mirrors: Optional[List[str]] = None,
         tidy: bool = False,
         footers: Optional[Dict[str, Any]] = None,
+        publication=None,
     ) -> None:
         """
         Run immediately after a successful simple snapshot update.
@@ -131,7 +175,12 @@ class MirrorFormats:
         the table's columns, and take those of a file that is new to them
         from here; a file that is not here is read for them.
         """
-        enabled = mirrors if mirrors is not None else MirrorFormats.get_enabled(super_table)
+        enabled = mirrors
+        if enabled is None:
+            try:
+                enabled = MirrorFormats.get_enabled(super_table)
+            except redis.RedisError:
+                enabled = MirrorFormats.get_enabled(super_table)
         if not enabled:
             if tidy:
                 try:
@@ -157,9 +206,12 @@ class MirrorFormats:
         known: Optional[Dict[str, Any]] = None
         if "DELTA" in enabled or "ICEBERG" in enabled:
             known = dict(footers) if footers else {}
+        versioned = mirror_manifest.FORMAT in enabled
+        native_snapshot = simple_snapshot
         if settings.SUPERTABLE_MIRROR_LIVE_ROWS:
-            simple_snapshot = live_snapshot(super_table, table_name, simple_snapshot, footers=known)
-        elif tidy:
+            options = {"verified": True} if versioned else {}
+            simple_snapshot = live_snapshot(super_table, table_name, simple_snapshot, footers=known, **options)
+        elif tidy and not versioned:
             try:
                 forget_live_files(super_table, table_name)
             except Exception as e:
@@ -195,6 +247,18 @@ class MirrorFormats:
                 write(super_table, table_name, simple_snapshot)
             except Exception as e:
                 logger.warning(f"[mirror] '{table_name}': the {fmt} mirror was not written: {e}")
+                failed = failed or e
+        if versioned:
+            try:
+                if publication is None:
+                    raise ValueError("A versioned Parquet mirror requires the native publication fence.")
+                catalog, token, path = publication
+                manifest_snapshot = simple_snapshot if settings.SUPERTABLE_MIRROR_LIVE_ROWS else live_snapshot(
+                    super_table, table_name, native_snapshot, footers=known, verified=True)
+                mirror_manifest.write_parquet_manifest(
+                    super_table, table_name, manifest_snapshot, catalog=catalog, token=token, snapshot_path=path)
+            except Exception as e:
+                logger.warning(f"[mirror] '{table_name}': the Parquet manifest was not published: {e}")
                 failed = failed or e
         if failed is not None:
             raise failed

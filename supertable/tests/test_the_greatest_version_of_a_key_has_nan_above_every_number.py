@@ -41,12 +41,12 @@ from supertable.processing import (
 from supertable.storage.local_storage import LocalStorage
 
 NAN = float("nan")
-FLOATS = [pl.Float64, pl.Float32]
+FLOATS = [pl.Float64, pl.Float32, pl.Float16]
 
 
 def greatest(frame: pl.DataFrame) -> dict:
     dtype = frame.schema["v"]
-    out = frame.group_by("k").agg(_greatest_version("v", dtype).alias("g"))
+    out = frame.group_by("k").agg(_greatest_version("v", dtype, dtype).alias("g"))
     assert out.schema["g"] == dtype
     return dict(out.rows())
 

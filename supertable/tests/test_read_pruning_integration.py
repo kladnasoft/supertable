@@ -57,6 +57,7 @@ import sys
 from supertable.storage.local_storage import LocalStorage
 from supertable.utils.sql_parser import SQLParser
 from supertable.engine.data_estimator import DataEstimator
+from supertable.legacy_columns import NAMES_CHECKED_KEY
 import supertable.super_table  # noqa: F401  (ensure module is in sys.modules)
 import supertable.processing as processing
 
@@ -99,11 +100,12 @@ def orders_on_disk(tmp_path):
 
     payload = {
         "snapshot_version": 7,
+        NAMES_CHECKED_KEY: 7,
         "schema": [{"name": "id", "type": "BIGINT"},
                    {"name": "val", "type": "VARCHAR"}],
         "stats_file": stats_path,
         "resources": [
-            {"file": p, "file_size": os.path.getsize(p)} for p in files
+            {"file": p, "file_size": os.path.getsize(p), "rows": 100} for p in files
         ],
     }
     leaf_item = {

@@ -72,14 +72,14 @@ def read(sup, sql=QUERY):
 
 def no_catalog_can_be_built_inside_execute(monkeypatch):
     """The catalog of the existence check is built as always; one asked for by
-    ``execute`` itself cannot be.  Returns the list of who asked."""
+    the shared reader execution path cannot be. Returns the list of callers."""
     real = data_reader.RedisCatalog
     asked = []
 
     def build(*args, **kwargs):
         caller = sys._getframe(1).f_code.co_name
         asked.append(caller)
-        if caller == "execute":
+        if caller == "_run":
             raise redis.ConnectionError("no catalog can be built")
         return real(*args, **kwargs)
 
@@ -147,7 +147,7 @@ def test_a_catalog_that_cannot_be_built_does_not_bring_the_deleted_row_back(lake
     values, status, message = read(lake)
 
     assert (values, status) == ([1, 3, 4], "OK"), message
-    assert "execute" not in asked, "the read needed no catalog of its own and built none"
+    assert "_run" not in asked, "the read needed no catalog of its own and built none"
 
 
 def test_a_share_keeps_its_row_filter_when_the_catalog_cannot_be_built(lake, monkeypatch):
@@ -177,7 +177,7 @@ def test_a_read_that_has_to_ask_a_catalog_it_cannot_build_returns_no_rows(lake, 
     assert status == "ERROR", f"a read without its deletion vector returned {values}"
     assert values == []
     assert f"cannot establish the deletion vector for {lake}.t" in message
-    assert "execute" in asked
+    assert "_run" in asked
 
 
 def test_the_reader_that_has_to_ask_the_catalog_reads_right_when_it_can(lake, monkeypatch):

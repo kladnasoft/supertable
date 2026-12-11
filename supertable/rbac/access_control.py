@@ -16,9 +16,11 @@ from supertable.rbac import role_manager as _role_manager
 from supertable.rbac.role_manager import RoleManager
 from supertable.rbac.permissions import has_permission, Permission, RoleType
 from supertable.rbac.filter_builder import FilterBuilder
-from supertable.rbac.row_column_security import normalize_allowed_columns
+from supertable.rbac.row_column_security import normalize_allowed_columns, normalize_excluded_columns
 from supertable.utils.helper import fold_column_name
 from supertable.utils.sql_parser import SQLParser
+
+_CATALOG_AS_DEFINED = RedisCatalog
 
 
 def _resolve_role(role_manager: RoleManager, role_name: str) -> dict:
@@ -96,7 +98,7 @@ def _resolve_table_entry(role_tables: dict, table_name: str) -> dict:
     refused here as it always was.
     """
     entry = role_tables.get(table_name)
-    if entry:
+    if table_name in role_tables and entry != {}:
         return entry
     if table_name != "*" and isinstance(table_name, str):
         spelled_otherwise = [
@@ -106,8 +108,10 @@ def _resolve_table_entry(role_tables: dict, table_name: str) -> dict:
         ]
         if len(spelled_otherwise) > 1:
             return None
-        if spelled_otherwise and role_tables[spelled_otherwise[0]]:
-            return role_tables[spelled_otherwise[0]]
+        if spelled_otherwise:
+            entry = role_tables[spelled_otherwise[0]]
+            if entry != {}:
+                return entry
     return role_tables.get("*")
 
 
@@ -117,7 +121,7 @@ def _check_table_access(role_tables: dict, table_name: str, permission_label: st
     ``permission_label`` is used in the error message (e.g. "WRITE", "META").
     """
     entry = _resolve_table_entry(role_tables, table_name)
-    if entry is None:
+    if not _entry_allows_access(entry):
         raise PermissionError(
             f"You don't have permission to {permission_label} table '{table_name}'."
         )
@@ -130,7 +134,7 @@ def _check_operation_access(
     table_name: str,
     permission: Permission,
     label: str,
-) -> None:
+) -> dict:
     """Shared enforcement for table-scoped operations.
 
     Checks:
@@ -145,6 +149,7 @@ def _check_operation_access(
     )
     role_tables = _normalize_tables(role_info.get("tables", {}))
     _check_table_access(role_tables, table_name, label)
+    return role_tables
 
 
 def _check_scope_access(
@@ -199,7 +204,9 @@ def _require_permission(
         raise PermissionError(f"You don't have permission to {label}.")
 
 
-def _check_readonly_guard(super_name: str, organization: str, label: str) -> None:
+def _check_readonly_guard(
+    super_name: str, organization: str, label: str, *, check_replica: bool = False,
+) -> None:
     """Block mutations on read-only SuperTables (snapshot clones, replicas, locked).
 
     Failure handling is split on purpose. A Redis outage passes: every other
@@ -225,7 +232,7 @@ def _check_readonly_guard(super_name: str, organization: str, label: str) -> Non
     except Exception as e:
         raise _unverifiable_root(super_name, organization, label, e)
 
-    _refuse_if_read_only(root, label)
+    _refuse_if_read_only(root, label, super_name if check_replica else None)
 
 
 def _unverifiable_root(
@@ -246,7 +253,7 @@ def _unverifiable_root(
     )
 
 
-def _refuse_if_read_only(root, label: str) -> None:
+def _refuse_if_read_only(root, label: str, lake: str | None = None) -> None:
     """Raise ``PermissionError`` when *root* marks the lake as read-only.
 
     What :func:`_check_readonly_guard` decides once it has the root document.
@@ -264,6 +271,8 @@ def _refuse_if_read_only(root, label: str) -> None:
         raise PermissionError(
             f"This SuperTable is {reason}. Cannot {label}."
         )
+    if lake is not None and _CATALOG_AS_DEFINED._replica_info_of(root, lake) is not None:
+        raise PermissionError(f"This SuperTable is a live replica. Cannot {label}.")
 
 
 #: The functions of this module the one read stands for, as the module
@@ -286,6 +295,13 @@ def _checks_are_this_modules() -> bool:
         _check_scope_access,
         _resolve_role,
     ) == _ONE_READ_STANDS_FOR
+
+
+def _guard_table_mutation(super_name: str, organization: str, label: str) -> None:
+    if _check_readonly_guard is _ONE_READ_STANDS_FOR[0]:
+        _check_readonly_guard(super_name, organization, label, check_replica=True)
+    else:
+        _check_readonly_guard(super_name, organization, label)
 
 
 def _guard_and_role_in_one_read(
@@ -347,7 +363,7 @@ def _guard_and_role_in_one_read(
         root = _json.loads(root_text) if root_text else None
     except Exception as e:
         raise _unverifiable_root(super_name, organization, label, e)
-    _refuse_if_read_only(root, label)
+    _refuse_if_read_only(root, label, super_name)
     return role_info
 
 
@@ -453,7 +469,7 @@ def check_write_access(
     label = "write to this table"
     role_info = _guard_and_role_in_one_read(super_name, organization, role_name, label)
     if role_info is None:
-        _check_readonly_guard(super_name, organization, label)
+        _guard_table_mutation(super_name, organization, label)
         _check_operation_access(
             super_name, organization, role_name, table_name,
             Permission.WRITE, label,
@@ -473,7 +489,9 @@ def check_meta_access(
     organization: str,
     role_name: str,
     table_name: str,
-) -> None:
+    *,
+    return_policy: bool = False,
+) -> dict | None:
     """
     Check whether *role_name* may read metadata for *table_name* — schemas,
     statistics, and table/SuperTable listings. No row data.
@@ -490,12 +508,15 @@ def check_meta_access(
     The name is historical. It was once described as an ALTER-style
     operation, which is what put the mutation guard here.
 
-    Raises ``PermissionError`` if the role lacks the necessary permission.
+    With ``return_policy`` an aggregate can reuse the role's table map to
+    enumerate its permitted tables. Raises ``PermissionError`` if the role
+    lacks the necessary permission.
     """
-    _check_operation_access(
+    policy = _check_operation_access(
         super_name, organization, role_name, table_name,
         Permission.META, "META data",
     )
+    return policy if return_policy else None
 
 
 def _read_scope(
@@ -545,19 +566,24 @@ def _read_scope(
             ) from None
         raise
 
-    # Superadmin/admin: no filtering needed
-    if role_type in (RoleType.SUPERADMIN, RoleType.ADMIN):
+    if role_type is RoleType.SUPERADMIN:
         return None
 
     role_tables = _normalize_tables(role_info.get("tables", {}))
+    if role_type is RoleType.ADMIN and not any(
+        not _entry_allows_access(entry) or entry.get("exclude_columns") not in (None, [])
+        for entry in role_tables.values()
+    ):
+        return None
     default_entry = role_tables.get("*")
 
     # Fast path: if the only entry is "*" with all-wildcards, no views needed
     if (
-        default_entry
+        _entry_allows_access(default_entry)
         and len(role_tables) == 1
         and default_entry.get("columns", ["*"]) == ["*"]
         and default_entry.get("filters", ["*"]) == ["*"]
+        and default_entry.get("exclude_columns") in (None, [])
     ):
         return None
     return role_tables
@@ -643,16 +669,12 @@ def restrict_read_access(
             continue
 
         table_entry = _resolve_table_entry(role_tables, pt.simple_name)
-        if table_entry is None:
+        if not _entry_allows_access(table_entry):
             raise PermissionError(
                 f"You don't have permission to read table '{pt.simple_name}'."
             )
 
-        allowed_columns = normalize_allowed_columns(table_entry.get("columns"))
-        if allowed_columns == ["*"]:
-            # Unrestricted columns for this table — skip column validation.
-            continue
-
+        allowed_columns, excluded_columns = _column_policy(table_entry)
         if not allowed_columns:
             raise PermissionError(
                 f"You don't have permission to read any columns in '{pt.simple_name}'."
@@ -661,19 +683,7 @@ def restrict_read_access(
         # pt.columns is [] when SELECT * or t.* was used.
         # In that case we cannot enumerate the requested columns at parse
         # time — the RBAC view will enforce column projection at execution.
-        if pt.columns:
-            # Names are one column where the engine takes them for one: by
-            # the case of A to Z and nothing else (``fold_column_name``).
-            # ``lower()`` makes ``É`` the ``é`` a role is allowed, and the
-            # two are two columns of a table.
-            requested_lower = {fold_column_name(c) for c in pt.columns}
-            allowed_lower = {fold_column_name(c) for c in allowed_columns}
-            denied = requested_lower - allowed_lower
-            if denied:
-                raise PermissionError(
-                    f"You don't have permission to columns: {denied} "
-                    f"in table '{pt.simple_name}'."
-                )
+        _check_column_policy(allowed_columns, excluded_columns, pt.columns, pt.simple_name)
 
     # ── Phase 2: Build per-alias RbacViewDef ──────────────────────── #
     #
@@ -692,12 +702,12 @@ def restrict_read_access(
         if role_tables is None:
             continue
         table_entry = _resolve_table_entry(role_tables, td.simple_name)
-        if table_entry is None:
+        if not _entry_allows_access(table_entry):
             # Not a physical table in the role (CTE alias) — the engine
             # will also skip this alias since it has no snapshot.
             continue
 
-        allowed_columns = normalize_allowed_columns(table_entry.get("columns"))
+        allowed_columns, excluded_columns = _column_policy(table_entry)
         filters = table_entry.get("filters", ["*"])
 
         # Row-level filtering from per-table filters
@@ -745,10 +755,11 @@ def restrict_read_access(
                 )
 
         # Only add an entry if there's actual filtering to apply
-        if allowed_columns != ["*"] or where_clause:
+        if allowed_columns != ["*"] or excluded_columns or where_clause:
             rbac_views[td.alias] = RbacViewDef(
                 allowed_columns=list(allowed_columns),
                 where_clause=where_clause,
+                excluded_columns=excluded_columns,
             )
 
     return rbac_views
@@ -782,28 +793,51 @@ class RoleAccessContext:
 
 
 def _entry_allows_access(entry: _Optional[dict]) -> bool:
-    return isinstance(entry, dict) and entry.get("access", "allow") != "deny"
+    if not isinstance(entry, dict):
+        return False
+    access = entry.get("access")
+    return access is None or (isinstance(access, str) and access.strip().lower() == "allow")
 
 
-def _requested_columns_denied(
-    entry: dict,
+def granted_table_names(role_tables: dict, table_names: List[str]) -> List[str]:
+    """Keep the tables allowed by an already authorized metadata policy."""
+    return [name for name in table_names if _entry_allows_access(_resolve_table_entry(role_tables, name))]
+
+
+def _column_policy(entry: dict) -> tuple[List[str], List[str]]:
+    allowed = normalize_allowed_columns(entry.get("columns"))
+    try:
+        excluded = normalize_excluded_columns(entry.get("exclude_columns"))
+    except ValueError as error:
+        raise PermissionError("Invalid column exclusion in the table's role policy") from error
+    if excluded and allowed != ["*"]:
+        excluded_names = {fold_column_name(name) for name in excluded}
+        allowed = [name for name in allowed if fold_column_name(name) not in excluded_names]
+    return allowed, excluded
+
+
+def _check_column_policy(
+    allowed: List[str],
+    excluded: List[str],
     columns: _Optional[_Iterable[str]],
     table_name: str,
 ) -> None:
-    """Case-insensitive include-minus-exclude, matching the read path."""
-    if columns is None:
+    """Check requested names with the same ASCII folding as the SQL engine."""
+    if not columns or (allowed == ["*"] and not excluded):
         return
-    requested = {str(name).casefold() for name in columns}
-    allowed = entry.get("columns", ["*"])
-    excluded = {str(name).casefold() for name in entry.get("exclude_columns", [])}
-    denied = requested & excluded
+    requested = {fold_column_name(str(name)) for name in columns}
+    denied = requested & {fold_column_name(name) for name in excluded}
     if allowed != ["*"]:
-        denied |= requested - {str(name).casefold() for name in allowed}
+        denied |= requested - {fold_column_name(name) for name in allowed}
     if denied:
         raise PermissionError(
-            f"You don't have permission to columns: {sorted(denied)} "
+            f"You don't have permission to columns: {denied} "
             f"in table '{table_name}'."
         )
+
+
+def _requested_columns_denied(entry: dict, columns, table_name: str) -> None:
+    _check_column_policy(*_column_policy(entry), columns, table_name)
 
 
 def resolve_role_access_context(
@@ -893,19 +927,19 @@ def visible_columns_for_policy(
     available = [str(name) for name in available_columns]
     folded_available: Dict[str, str] = {}
     for name in available:
-        folded = name.casefold()
+        folded = fold_column_name(name)
         if folded in folded_available:
             raise PermissionError("Schema contains case-colliding columns")
         folded_available[folded] = name
-    allowed = entry.get("columns", ["*"])
-    excluded = {str(name).casefold() for name in entry.get("exclude_columns", [])}
+    allowed, exclusions = _column_policy(entry)
+    excluded = {fold_column_name(name) for name in exclusions}
     if allowed == ["*"]:
         allowed_set = set(folded_available)
     else:
-        allowed_set = {str(name).casefold() for name in allowed}
+        allowed_set = {fold_column_name(name) for name in allowed}
     return [
         name for name in available
-        if name.casefold() in allowed_set and name.casefold() not in excluded
+        if fold_column_name(name) in allowed_set and fold_column_name(name) not in excluded
     ]
 
 
@@ -957,7 +991,7 @@ def check_create_access(
     3.4.0's ``Permission`` enum has no CREATE member -- creation is authorized
     as WRITE, which is what ``SimpleTable`` itself checks.
     """
-    _check_readonly_guard(super_name, organization, "create this table")
+    _guard_table_mutation(super_name, organization, "create this table")
     context = resolve_role_access_context(
         super_name, organization, role_name,
         Permission.WRITE, "create this table",

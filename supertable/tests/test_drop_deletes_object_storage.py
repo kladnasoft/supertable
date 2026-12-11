@@ -95,13 +95,16 @@ class TestSimpleTableDropWipesStorage:
     def test_every_object_under_the_table_is_deleted(self, _access):
         storage = FakeObjectStore().seed(*_TABLE_KEYS)
         catalog = MagicMock()
+        catalog.acquire_simple_lock.return_value = "lease"
         table = _simple_table(storage, catalog)
 
         table.delete(role_name="admin")
 
         assert storage.keys_under("org/sup/tables/events") == [], \
             "dropping a table must leave nothing behind on object storage"
-        catalog.delete_simple_table.assert_called_once_with("org", "sup", "events")
+        catalog.begin_table_deletion.assert_called_once_with("org", "sup", "events", "lease")
+        catalog.delete_simple_table.assert_called_once_with("org", "sup", "events", lock_token="lease")
+        catalog.release_simple_lock.assert_called_once_with("org", "sup", "events", "lease")
 
     @patch("supertable.simple_table.check_write_access")
     def test_sibling_tables_are_untouched(self, _access):

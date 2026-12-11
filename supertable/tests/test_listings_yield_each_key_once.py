@@ -34,6 +34,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import json
+import os
 import random
 import sys
 from unittest.mock import MagicMock, patch
@@ -43,6 +44,7 @@ import redis
 
 import supertable.config.settings as cfg
 from supertable import redis_keys as RK
+from supertable.config.homedir import get_app_home
 from supertable.config.settings import settings
 from supertable.data_classes import TableDefinition
 from supertable.engine.data_estimator import DataEstimator
@@ -304,7 +306,7 @@ class TestAReplicaLake:
 # A read that still lists its lake
 # ---------------------------------------------------------------------------
 
-def _estimate(client, tables):
+def _estimate(client, tables, *, list_the_lake=False):
     """The real ``estimate`` over a real catalog on *client*."""
     test_settings = dataclasses.replace(
         settings, SUPERTABLE_DUCKDB_PRESIGNED=False, STORAGE_ENDPOINT_URL="")
@@ -312,29 +314,36 @@ def _estimate(client, tables):
          patch.object(data_estimator_mod, "SuperTable", MagicMock()), \
          patch.object(data_estimator_mod, "settings", test_settings):
         estimator = DataEstimator(organization=ORG, storage=LocalStorage(), tables=tables)
+        if list_the_lake:
+            estimator._named_snapshots = MagicMock(return_value=None)
         return estimator, estimator.estimate()
 
 
 class TestAReadThatListsItsLake:
-    """Reads fetch their tables by name and never list. Two still do: a table
-    named like its SuperTable (every table of the lake), and a table the named
-    fetch has no snapshot for."""
+    """The listing fallback selects each named table's snapshot once."""
 
     def _values(self):
         return {ORDERS: _document(3, ["o1.parquet", "o2.parquet"]),
                 LINES: _document(5, ["l1.parquet"])}
 
-    def test_every_table_of_the_lake_is_read_once(self):
+    def test_two_named_tables_are_each_read_once_by_the_listing_fallback(self):
         client = _Redis([[ORDERS, LINES, ORDERS], [LINES, ORDERS]], self._values())
-        _, reflection = _estimate(client, [TableDefinition(LAKE, LAKE, LAKE, columns=[])])
-        assert sorted(reflection.supers[0].files) == ["l1.parquet", "o1.parquet", "o2.parquet"]
+        _, reflection = _estimate(
+            client,
+            [TableDefinition(LAKE, name, name) for name in ("orders", "lines")],
+            list_the_lake=True,
+        )
+        files = sorted(path for snapshot in reflection.supers for path in snapshot.files)
+        assert files == [os.path.join(get_app_home(), key) for key in ("l1.parquet", "o1.parquet", "o2.parquet")]
         assert reflection.total_reflections == 3
         assert reflection.reflection_bytes == 30
 
     def test_a_lake_of_one_table_listed_twice_is_that_table_once(self):
         client = _Redis([[ORDERS, ORDERS]], {ORDERS: _document(3, ["o1.parquet"])})
-        _, reflection = _estimate(client, [TableDefinition(LAKE, LAKE, LAKE, columns=[])])
-        assert list(reflection.supers[0].files) == ["o1.parquet"]
+        _, reflection = _estimate(
+            client, [TableDefinition(LAKE, "orders", "orders")], list_the_lake=True,
+        )
+        assert list(reflection.supers[0].files) == [os.path.join(get_app_home(), "o1.parquet")]
         assert reflection.total_reflections == 1
 
     def test_a_table_found_only_by_the_listing_is_read_once(self):
@@ -345,7 +354,9 @@ class TestAReadThatListsItsLake:
         client = _Redis([[by_hand, by_hand], [by_hand]],
                         {by_hand: _document(8, ["hand-1.parquet", "hand-2.parquet"])})
         estimator, reflection = _estimate(client, [TableDefinition(LAKE, "orders", "orders", columns=[])])
-        assert list(reflection.supers[0].files) == ["hand-1.parquet", "hand-2.parquet"]
+        assert list(reflection.supers[0].files) == [
+            os.path.join(get_app_home(), key) for key in ("hand-1.parquet", "hand-2.parquet")
+        ]
         assert reflection.total_reflections == 2
         assert list(estimator.resolved_snapshots) == [(LAKE, "orders")]
 

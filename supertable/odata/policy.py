@@ -34,21 +34,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import Any, Dict, Optional
+
+from supertable.utils.helper import fold_column_name
 
 #: Bumped if the canonical form changes, so an old fingerprint never compares
 #: equal to a new one computed over different material.
-_FINGERPRINT_VERSION = 1
+_FINGERPRINT_VERSION = 2
 
 
 def _canonical_view(view: Any) -> Dict[str, Any]:
     """One table's effective policy, in a form that hashes stably."""
     allowed = list(getattr(view, "allowed_columns", None) or [])
+    excluded = getattr(view, "excluded_columns", None) or []
     where = str(getattr(view, "where_clause", "") or "")
     return {
         # Sorted: the reader does not care about column order, so neither may
         # the fingerprint — otherwise a reordered grant reads as a change.
         "columns": sorted(str(c) for c in allowed),
+        "exclude_columns": sorted(fold_column_name(c) for c in excluded),
         "where": where.strip(),
     }
 
@@ -149,10 +154,7 @@ def apply_share_filters(
         else:
             base = str(getattr(existing, "where_clause", "") or "").strip()
             combined = f"({base}) AND ({predicate})" if base else predicate
-            merged[alias] = RbacViewDef(
-                allowed_columns=list(getattr(existing, "allowed_columns", ["*"])),
-                where_clause=combined,
-            )
+            merged[alias] = replace(existing, where_clause=combined)
     return merged
 
 

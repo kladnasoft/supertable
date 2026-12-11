@@ -186,7 +186,7 @@ READS = [
     ("a replica", "mirror", ADMIN, "SELECT id, region FROM emp ORDER BY id"),
     ("a replica, joined", "mirror", ADMIN,
      "SELECT e.id, d.name FROM emp e JOIN dept d ON e.dept_id = d.dept_id ORDER BY e.id"),
-    ("explain", "main", ADMIN, "EXPLAIN SELECT id FROM emp WHERE id = 2"),
+    ("explain", "main", ADMIN, "EXPLAIN SELECT dept_id FROM dept WHERE dept_id = 2"),
 ]
 
 #: Reads that are refused, and must be refused the same way.

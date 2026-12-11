@@ -59,11 +59,13 @@ def _binary_copy_if_possible(storage, src_path: str, dst_path: str) -> bool:
 
     # --- Byte copy fallback --------------------------------------------------
     read_bytes = getattr(storage, "read_bytes", None)
-    write_bytes = getattr(storage, "write_bytes", None)
+    write_bytes = getattr(storage, "write_bytes_atomic", None)
+    if not callable(write_bytes):
+        write_bytes = getattr(storage, "write_bytes", None)
     if callable(read_bytes) and callable(write_bytes):
         try:
             storage.makedirs(os.path.dirname(dst_path))
-            storage.write_bytes(dst_path, read_bytes(src_path))
+            write_bytes(dst_path, read_bytes(src_path))
             return True
         except Exception as e:
             logger.warning(f"[mirror] byte copy failed ({src_path} -> {dst_path}): {e}")
@@ -106,27 +108,23 @@ def _list_co_located_paths(storage, table_files_dir: str) -> Set[str]:
     return rels
 
 
-def _co_locate_or_reuse_path(storage, table_files_dir: str, catalog_file_path: str) -> str:
-    """
-    Copy parquet into table_files_dir, return the relative path 'files/<hash>_<basename>'.
-    Skips copy when the destination already exists from a prior mirror run.
-    """
+def _mirror_path(catalog_file_path: str) -> str:
+    """The stable relative location of a source file in the mirror."""
     base_name = catalog_file_path.rstrip("/").split("/")[-1]  # robust basename for URIs
     h = hashlib.md5(catalog_file_path.encode("utf-8")).hexdigest()[:8]
-    rel_name = f"{h}_{base_name}"
-    rel_path = "/".join(("files", rel_name))
-    dst_path = os.path.join(table_files_dir, rel_name)
-    # Skip copy if destination already exists from a prior mirror run (perf)
-    if hasattr(storage, "exists"):
+    return f"files/{h}_{base_name}"
+
+
+def _remove_copy(storage, path: str) -> bool:
+    for _ in range(2):
         try:
-            if storage.exists(dst_path):
-                return rel_path
-        except Exception:
-            pass
-    ok = _binary_copy_if_possible(storage, catalog_file_path, dst_path)
-    if not ok:
-        raise RuntimeError(f"Failed to copy data file into Parquet table dir: {catalog_file_path}")
-    return rel_path
+            storage.delete(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except Exception as error:
+            logger.warning(f"[mirror][parquet] failed to remove {path}: {error}")
+    return False
 
 
 def write_parquet_table(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> None:
@@ -150,47 +148,38 @@ def write_parquet_table(super_table, table_name: str, simple_snapshot: Dict[str,
     # Previously co-located files (relative 'files/<name>')
     prev_paths = _list_co_located_paths(super_table.storage, files_dir)
 
-    # Build current file paths by co-locating under table dir
-    current_paths: List[str] = []
-    for r in resources:
-        src_file = r["file"]
-        used_rel_path = _co_locate_or_reuse_path(super_table.storage, files_dir, src_file)
-        current_paths.append(used_rel_path)
+    storage = super_table.storage
+    current: Set[str] = set()
+    new_destinations: List[str] = []
+    try:
+        for resource in resources:
+            source = resource["file"]
+            rel = _mirror_path(source)
+            destination = os.path.join(base, rel)
+            if rel in current:
+                continue
+            current.add(rel)
+            already_present = rel in prev_paths
+            if already_present:
+                try:
+                    existing_size = storage.size(destination)
+                except FileNotFoundError:
+                    already_present = False
+                else:
+                    expected = resource.get("file_size") or storage.size(source)
+                    if existing_size == expected:
+                        continue
+            if not already_present:
+                new_destinations.append(destination)
+            if not _binary_copy_if_possible(storage, source, destination):
+                raise RuntimeError(f"Failed to copy data file into Parquet mirror: {source}")
+    except BaseException:
+        for destination in new_destinations:
+            _remove_copy(storage, destination)
+        raise
 
-    current_set = set(current_paths)
-
-    # Files to remove = those present before but not now
-    to_remove = sorted(list(prev_paths - current_set))
-
-    # Newly added files = those in current set but not previously present
-    to_add = sorted(list(current_set - prev_paths))
-
-    # If nothing changes, we're done
-    if not to_remove and not to_add:
-        logger.info(f"[mirror][parquet] no-op for '{table_name}' (no add/remove)")
-        return
-
-    # Delete obsolete co-located files (physically remove unused parquet from the mirror folder)
-    left: List[str] = []
-    for rp in to_remove:
-        rel = rp
-        if rel.startswith("abfss://"):
-            rel = "/".join(("files", rel.rstrip("/").split("/")[-1]))
-        if not rel.startswith("files/"):
-            rel = "/".join(("files", rel.rstrip("/").split("/")[-1]))
-        abs_path = os.path.join(base, rel)
-        try:
-            if hasattr(super_table.storage, "exists") and not super_table.storage.exists(abs_path):
-                # Fallback: try raw filename under files_dir
-                alt_abs = os.path.join(files_dir, rel.split("/")[-1])
-                if super_table.storage.exists(alt_abs):
-                    abs_path = alt_abs
-            super_table.storage.delete(abs_path)
-        except FileNotFoundError:
-            pass                    # gone already: what was wanted
-        except Exception as e:
-            left.append(rel)
-            logger.warning(f"[mirror][parquet] failed to delete obsolete {rel}: {e}")
+    to_remove = sorted(prev_paths - current)
+    left = [rel for rel in to_remove if not _remove_copy(storage, os.path.join(base, rel))]
 
     if left:
         # The mirror is every file in its folder: one that is obsolete and
@@ -203,5 +192,5 @@ def write_parquet_table(super_table, table_name: str, simple_snapshot: Dict[str,
             f"'{table_name}'; until they are, it holds rows the table no longer has")
 
     logger.info(
-        f"[mirror][parquet] updated '{table_name}' (files now={len(current_paths)}, removed={len(to_remove)})"
+        f"[mirror][parquet] updated '{table_name}' (files now={len(current)}, removed={len(to_remove)})"
     )

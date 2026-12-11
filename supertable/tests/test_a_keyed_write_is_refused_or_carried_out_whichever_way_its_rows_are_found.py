@@ -93,13 +93,14 @@ def versions(dtype, *values) -> pl.Series:
 @pytest.mark.parametrize("incoming, existing", [
     (AMZ, pl.Utf8), (pl.Utf8, AMZ), (ZMA, pl.Utf8), (pl.Utf8, ZMA), (AMZ, pl.Categorical), (pl.Categorical, ZMA),
 ], ids=str)
-def test_an_enum_beside_text_is_compared_as_the_texts(incoming, existing):
+def test_an_enum_beside_text_uses_the_incoming_order(incoming, existing):
     frame = pl.DataFrame({"a": pl.Series(["a", "m", "z", None], dtype=incoming),
                           "b": pl.Series(["m", "m", "m", "m"], dtype=existing)})
 
     newer = frame.select(_is_newer(pl.col("a"), pl.col("b"), frame.schema["a"], frame.schema["b"])).to_series()
 
-    assert newer.to_list() == [False, False, True, None]     # was VersionNotComparable
+    expected = [True, False, False, None] if incoming == ZMA else [False, False, True, None]
+    assert newer.to_list() == expected
 
 
 def test_two_enums_of_one_type_are_compared_in_their_own_order_as_before():
@@ -120,9 +121,10 @@ def test_the_join_and_the_scan_take_such_a_write_alike(tmp_path, route, stored, 
     files, stats = table(tmp_path, [pl.DataFrame({"k": [1, 2, 3], "v": versions(stored, "m", "m", "m")})])
     incoming = pl.DataFrame({"k": [1, 2, 3], "v": versions(sent, "a", "m", "z"), "tag": ["x", "y", "z"]})
 
-    filtered, deleted = resolve(incoming, files, stats)      # the join refused; the scan answered
+    filtered, deleted = resolve(incoming, files, stats)
 
-    assert filtered["k"].to_list() == [3] and deleted == [2]
+    kept = 1 if sent == ZMA else 3
+    assert filtered["k"].to_list() == [kept] and deleted == [kept - 1]
 
 
 # ---------------------------------------------------------------------------

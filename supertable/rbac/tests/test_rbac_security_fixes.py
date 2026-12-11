@@ -163,10 +163,15 @@ class TestS9RestrictReadAccessDenies(unittest.TestCase):
 
     def test_unrenderable_filter_denies_the_read(self):
         """A configured row filter that produces no predicate must not serve rows."""
-        self.rm.create_role({
+        document = {
             "role": "reader",
             "role_name": "brokenfilter",
             "tables": {"employees": {"columns": ["*"], "filters": [{"AND": []}]}},
+        }
+        with self.assertRaisesRegex(ValueError, "nonempty AND"):
+            self.rm.create_role(document)
+        self.cat.rbac_create_role(ORG, SUP, "brokenfilter", {
+            **document, "role_id": "brokenfilter",
         })
         with self._patch_manager():
             with self.assertRaises(PermissionError):

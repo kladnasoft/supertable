@@ -86,8 +86,7 @@ def _sql_str(value: Any) -> str:
 # System columns the merge-on-read write path injects into every data file
 # (``__rowid__`` for the deletion-vector anti-join, ``__timestamp__`` for the
 # dedup / partition key).  They live in the STORED table schema, but the read
-# view strips them (engine_common:
-# ``COLUMNS(c -> c NOT IN ('__rowid__', '__timestamp__'))``), so a profiler that
+# view strips them in ``engine_common.tombstone_select``, so a profiler that
 # queries THROUGH that view can never select them: referencing one raises a
 # DuckDB binder error and — because the quick profile is a single all-columns
 # SQL — fails the whole check.  Mirrors the read-view EXCLUDE by contract

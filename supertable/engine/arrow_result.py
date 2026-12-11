@@ -113,6 +113,7 @@ import pyarrow as pa
 
 from supertable.config.defaults import logger
 from supertable.utils.arrow_maps import _list_of, _maps_as_lists
+from supertable.utils.schema import iter_arrow_arrays, iter_arrow_types
 
 
 #: What an INTERVAL of days and time is returned as.
@@ -136,6 +137,10 @@ class IntervalTooLong(ValueError):
 
 class WholeNumberTooWide(ValueError):
     """A whole number of the result has more than 38 digits."""
+
+
+class NoPythonValue(ValueError):
+    """A frame contains a value that does not have a Python representation."""
 
 
 #: How many of its units a day has, for a time of day.
@@ -279,6 +284,90 @@ def _refuse_a_time_past_the_day(table: pa.Table) -> None:
                 for leaf, _unsigned in _leaves(chunk):
                     if pa.types.is_time(leaf.type) and len(leaf):
                         refuse(leaf, field.name)
+
+
+def _is_bounded_temporal(kind: pa.DataType) -> bool:
+    return (pa.types.is_date32(kind) or pa.types.is_timestamp(kind)
+            or (pa.types.is_duration(kind) and kind.unit == "s"))
+
+
+def _refuse_unrepresentable_temporal_values(table: pa.Table) -> None:
+    """Guard DuckDB infinity and Polars second-to-millisecond overflow."""
+    import pyarrow.compute as pc
+
+    def check(values, name: str) -> None:
+        kind = values.type
+        is_date = pa.types.is_date32(kind)
+        integer = pa.int32() if is_date else pa.int64()
+        limits = pc.min_max(values.cast(integer)).as_py()
+        low, high = limits["min"], limits["max"]
+        if high is None:
+            return
+        infinity = (2 ** 31 - 1) if is_date else (2 ** 63 - 1)
+        if not pa.types.is_duration(kind) and (low <= -infinity or high >= infinity):
+            sentinel = "infinity" if high >= infinity else "-infinity"
+            raise ValueError(
+                f"column {name!r} of the result holds {kind} {sentinel!r}; "
+                "cast it to VARCHAR for its text or convert it to NULL in SQL"
+            )
+        if getattr(kind, "unit", None) == "s":
+            maximum = (2 ** 63 - 1) // 1000
+            if low < -maximum or high > maximum:
+                raise ValueError(
+                    f"column {name!r} of the result exceeds the frame's millisecond "
+                    "range; cast it to VARCHAR or return its numeric count"
+                )
+
+    if not table.num_rows:
+        return
+    for position, field in enumerate(table.schema):
+        if _is_bounded_temporal(field.type):
+            check(table.column(position), field.name)
+        elif ((field.type.num_fields or pa.types.is_dictionary(field.type))
+              and any(_is_bounded_temporal(kind) for kind in iter_arrow_types(field.type))):
+            for values in iter_arrow_arrays(table.column(position)):
+                if _is_bounded_temporal(values.type):
+                    check(values, field.name)
+
+
+def _refuse_union_for_frame(schema: pa.Schema) -> None:
+    # Polars cannot represent unions. Arrow can abort if it flattens a
+    # null-containing struct into a union child, so reject before walking values.
+    for field in schema:
+        if ((field.type.num_fields or pa.types.is_dictionary(field.type))
+                and any(pa.types.is_union(kind) for kind in iter_arrow_types(field.type))):
+            raise ValueError(
+                f"column {field.name!r} of the result cannot be returned as a frame "
+                f"({field.type}); cast it in the query, to VARCHAR for instance"
+            )
+
+
+def _failed_python_conversion(error: BaseException) -> bool:
+    return (isinstance(error, (OverflowError, ValueError))
+            or type(error).__name__ == "PanicException")
+
+
+def as_python(frame, read=None):
+    """Convert frame values to Python, reporting conversion errors as exceptions."""
+    try:
+        return frame.rows() if read is None else read(frame)
+    except BaseException as error:
+        if not _failed_python_conversion(error):
+            raise
+        column_name = None
+        for column in frame.iter_columns():
+            try:
+                column.to_list()
+            except BaseException as failure:
+                if not _failed_python_conversion(failure):
+                    raise
+                column_name = column.name
+                break
+        where = f"column {column_name!r} of the result" if column_name else "the result"
+        raise NoPythonValue(
+            f"{where} contains a value Python cannot represent; "
+            "cast it to an appropriate type in the query, such as VARCHAR"
+        ) from error
 
 
 def _is_interval(kind: pa.DataType) -> bool:
@@ -614,9 +703,11 @@ def batches_to_polars(batches: List[pa.RecordBatch],
     if not batches:
         if schema is None:
             return pl.DataFrame()
+        _refuse_union_for_frame(schema)
         return _as_frame(deduplicate_column_names(
             normalize_arrow_types(schema.empty_table(), for_pandas=False)))
     table = pa.Table.from_batches(batches, schema=schema)
+    _refuse_union_for_frame(table.schema)
     # The numbers inside a column, before anything is made of the table:
     # ``normalize_arrow_types`` asks about the columns that are numbers.
     refuse_wide_numbers_inside(table, unsigned_inside)
@@ -637,6 +728,7 @@ def _as_frame(table: pa.Table):
 
     refuse_types_no_result_holds(table.schema)
     _refuse_a_time_past_the_day(table)
+    _refuse_unrepresentable_temporal_values(table)
     try:
         # A MAP that is NULL stays NULL: see the module's note.
         return pl.from_arrow(_maps_as_lists(table))
@@ -674,6 +766,7 @@ def materialize(handle):
         inside = tuple(inside) if isinstance(inside, (tuple, list)) else ()
         schema = getattr(handle, "schema_as_read", None)
         if callable(as_read) and isinstance(schema, pa.Schema):
+            _refuse_union_for_frame(schema)
             batches = list(as_read())
             return batches_to_polars(batches, schema, unsigned=unsigned, unsigned_inside=inside)
         batches = list(handle.batches())

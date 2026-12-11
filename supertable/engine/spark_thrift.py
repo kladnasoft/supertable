@@ -19,7 +19,7 @@ from supertable.config.defaults import logger
 from supertable.config.settings import settings
 from supertable.query_plan_manager import QueryPlanManager
 from supertable.utils.sql_parser import SQLParser
-from supertable.data_classes import Reflection, RbacViewDef
+from supertable.data_classes import Reflection, RbacViewDef, has_row_filter_or_exclusions
 from supertable.redis_catalog import RedisCatalog
 
 from supertable.engine.engine_common import (
@@ -860,6 +860,8 @@ class SparkThriftExecutor:
         returned stream handle bounds each batch it fetches with
         SUPERTABLE_SPARK_STATEMENT_TIMEOUT.
         """
+        if has_row_filter_or_exclusions(reflection):
+            raise PermissionError("Use DuckDB for queries with row filters or column exclusions.")
         query_timeout = _spark_timeout_seconds()
         stmt_timeout = _spark_statement_timeout_seconds()
 

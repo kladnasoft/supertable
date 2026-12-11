@@ -81,9 +81,9 @@ result = writer.write(
 )
 ```
 
-For each matching key, the implementation computes the maximum existing value of `newer_than`. An incoming row survives when that maximum is null or the incoming value is strictly greater. Equal values are stale. With a non-null existing maximum, a null incoming value does not pass. The comparison uses the referenced physical candidate files before already-deleted matches are excluded from the new deletion pairs, so a still-present tombstoned row can affect the maximum.
+For each matching key, the implementation computes the greatest live value of `newer_than`. An incoming row survives when that maximum is null or the incoming value is strictly greater. Equal values are stale. With a non-null existing maximum, a null incoming value does not pass. The deletion vector excludes retired rows before their versions are considered.
 
-`newer_than` must name an input column and requires overwrite columns. Incoming rows are compared with existing data, not with each other. The column may have any name. The greatest version of a key is held beside the incoming rows under a name none of their columns has; it used to be held as `__existing_max__` whatever they were called, and with a version column of that very name the rows were compared with themselves: a newer row was dropped as stale (`(3, 1, 1, 0)` where `(3, 2, 2, 1)` was due), and with the write probe on the row of a new key was dropped too. A frame with a column of that name that was not the version had its rows compared with that column on the probe's route, and the column was dropped from what was written.
+`newer_than` requires overwrite columns and names a column from the input. Each incoming row is compared with the table's existing versions. The temporary column that carries the greatest version has a name distinct from all input columns.
 
 ### Delete matching rows
 
@@ -121,11 +121,13 @@ Writes require the role's `WRITE` permission for the target table and pass throu
 
 Validation rejects an empty or overlong table name, a name equal to the SuperTable name, characters outside the table-name pattern, an overwrite-column argument that is a string, missing overwrite columns, and invalid `newer_than` arguments. Redis key construction further restricts names: ordinary SimpleTable names must be lowercase, start with a letter, contain only letters/digits/underscores, and be at most 64 characters. Internal double-underscore names use the separate form documented in [Redis layout](16_redis_layout.md). The method does not enforce a complete input type/schema contract, uniqueness, or primary-key declaration.
 
-Validation also rejects a frame two of whose columns differ only in the case of the letters A to Z (`ID` and `id`), with a `ValueError` that names them, before a row ID is reserved or anything is written. A table's files are read by column name and the engine compares names without that case, so the two are one column to a read: such a frame used to be written as it is, read back as `ID` and `id_1`, and a query naming `id` was given the values of `ID`, while a keyed write and a merge took each column by its own name. A column that is `__rowid__` or `__timestamp__` in another case (`__ROWID__`) is rejected the same way: beside the column the writer adds under that name, a read took the caller's column for the system one, so that after a delete the rows named by their row IDs were looked for in the caller's values (a deleted row was returned and another was not, until a compaction), and the system column was shown to queries as `__rowid___1`. Letters outside A to Z are compared as they are (`É` and `é` are two columns, to the engine as well), and a file that holds two such columns from before stays as it is: the table goes on taking frames, and a merge leaves that file alone.
+Validation also rejects a frame two of whose columns differ only in the case of the letters A to Z (`ID` and `id`), with a `ValueError` that names them, before a row ID is reserved or anything is written. A table's files are read by column name and the engine compares names without that case, so the two are one column to a read: such a frame used to be written as it is, read back as `ID` and `id_1`, and a query naming `id` was given the values of `ID`, while a keyed write and a merge took each column by its own name. A column that is `__rowid__` or `__timestamp__` in another case (`__ROWID__`) is rejected the same way: beside the column the writer adds under that name, a read took the caller's column for the system one, so that after a delete the rows named by their row IDs were looked for in the caller's values (a deleted row was returned and another was not, until a compaction), and the system column was shown to queries as `__rowid___1`. Letters outside A to Z are compared as they are. Disjoint legacy spellings can be coalesced during a merge. Ambiguous physical values remain separate and named mutations refuse them. See [upgrading mixed-version lakes](17_releases_of_two_ages.md#older-parquet-layouts).
 
 A frame that spells a column in another case than the table's files have it is not rejected. It is that column, to a read and to the write: an upsert keyed on `id` replaces the row of a file that spells the column `ID`, a delete deletes it, and a `newer_than` column decides whichever way it is spelled (`processing._columns_bound_by_name`), in every way a keyed write finds its rows. The `overwrite_columns` and `newer_than` arguments themselves must name columns of the frame as the frame spells them.
 
 The writer overwrites incoming `__rowid__` and `__timestamp__` columns for inserted rows. Reserve those names for system use. See [data model](03_data_model.md) and [RBAC](11_rbac.md).
+
+An append with no user columns, including an input with only system columns, returns `(0, 0, 0, 0)` without creating or changing the table. Column spellings include leading and trailing whitespace. Struct fields must have distinct names under DuckDB's ASCII case comparison. Overwrite keys and version columns accept literal names such as `*` and `^pattern$`. Double-quote those names in SQL.
 
 A write that stores rows may not be keyed on `__rowid__` or `__timestamp__`, nor name one as `newer_than`: the writer gives every row its own, so such a write matched no row (an "upsert" keyed on `__rowid__` inserted its rows beside the ones it named) and is refused with a `ValueError`. A delete stores nothing and is keyed on `__rowid__` as on any column: it removes the row of that id.
 
@@ -135,6 +137,9 @@ Some frames are not stored as they are given, and some are refused, before a row
 - A time of day finer than a microsecond (a polars `Time` counts nanoseconds) is refused for a write that stores rows. The engine reads a time of day to the microsecond, so `00:00:00.000000001` was stored, read back as midnight, and counted with midnight by a read, while a keyed write took the two for different keys. A delete may name such a time.
 - A column without a name is refused. It was stored under a name of the library's making (`column_0`, or `C0` as the engine names it), and a keyed write on `""` was then refused for a column that "is not present".
 - An Arrow `decimal256` column is refused by name; it used to end the write in a panic of the frame library, which is no `Exception`. Any other panic of that library over what it is handed is raised as a `ValueError`.
+- Arrow tables, record batches, batch iterables, and streams go through the same map conversion. NULL and empty maps remain distinct. In an iterable, every table or batch must share the same schema, including empty inputs. Convert Polars Object columns to supported values such as text or bytes before writing.
+- An Arrow time must fall between midnight and the end of the day. Arrow timestamp and duration values counted in seconds must fit their converted millisecond representation. Stored timestamps also need to fit DuckDB's microsecond range where the conversion uses it. The writer refuses date or timestamp encodings DuckDB reads as infinity.
+- A zoned nanosecond timestamp must be aligned to a microsecond to be stored. Round or truncate it explicitly, or supply a timezone-free nanosecond value to preserve nanosecond precision.
 
 A delete (`delete_only=True`) to a name that is no table deletes nothing and creates nothing; it returns zero counts. It used to create the table first, empty and without a schema, which a read then refused.
 
@@ -167,15 +172,34 @@ The lock manager renews acquired leases with a background heartbeat. Ownership i
 | `LockLostError` | The lock key does not hold this writer's token, or the heartbeat recorded its loss. Nothing was published. |
 | `SnapshotSupersededError` (a `LockLostError`) | The entry is not at the version the snapshot was built from: something was published since this writer read the table. Nothing was published. |
 | an error of Redis or of the connection | Nothing was published, and Redis was asked. |
-| `CommitOutcomeUnknownError` | The commit got no answer and Redis could not be asked afterwards. The snapshot may be the table's. `snapshot_path` names it: read the table before writing the same rows again. |
+| `CommitOutcomeUnknownError` | Publication could not be established. Check `snapshot_path` against the table's current snapshot and its ancestry before retrying. |
 
 A commit that got no answer (a connection or timeout error) is sent again, up to four times within a second and a half, by the same script and under the same comparisons. That is safe because of the version: had an earlier sending run, the entry is one version on and the next is refused, and the writer then reads the entry, which names the snapshot it holds. A write whose snapshot is named there returns normally.
 
 Once a sending has gone without an answer, a commit can still be on its way in a connection the writer has closed. From then on the writer concludes nothing while it holds the lock: whatever ends the attempts (the last one unanswered too, the lock reported lost, an error of Redis), it releases the lock first and reads the table after, so a commit that arrives late finds the lock gone and writes nothing. "Published" is read from the table's entry and the snapshots it leads back to: the entry names this write's snapshot, or a snapshot that was built on it (each snapshot names its predecessor), which is the case when the lock went to another writer after the commit was in. Without that, such a write raised `LockLostError` with its rows in the table.
 
-A write that turns out to be published after its lock was released returns normally, and leaves the schema record and the mirrors to the next write: those are written under the lock, and a mirror removes the files its snapshot does not name.
+A write or compaction that turns out to be published after losing its lock takes a new lock, with a ten-second acquisition window, and refreshes the schema record and mirrors from the current snapshot. It reports a failure to refresh in the log. The primary snapshot remains published in that case.
+
+`write()` and `compact()` propagate interruptions such as `KeyboardInterrupt` and `SystemExit`. Call `supertable.commit_outcome(error)` to determine whether publication was confirmed, refused, or still uncertain. A second interruption during reconciliation is propagated with an unknown outcome. Reconcile an unknown outcome before retrying a mutation.
 
 The commit used to be followed, when it failed, by three separate calls (read the lock, set the leaf, increment the root). Between the first two another writer could take the lock and commit, and was overwritten; and a root increment that failed after the leaf was set raised from a write whose rows were already visible. The three calls remain only for a catalog object that has no commit script (a test double, or a catalog built without it) and for a call without a lock token. See [locking](08_locking.md) and [catalog](05_redis_catalog.md).
+
+## Recoverable operations
+
+Prepare and save an operation ID before submitting a write that must be safe to retry after a process exit.
+
+```python
+operation_id = writer.prepare_operation("superadmin", "orders", ttl_seconds=86_400)
+# Persist operation_id alongside the job's input and write options.
+result = writer.write("superadmin", "orders", frame, ["order_id"], operation_id=operation_id)
+receipt = writer.get_operation_receipt("superadmin", "orders", operation_id)
+```
+
+For `compact`, prepare with `operation="compact"` and pass the ID to `compact(..., operation_id=operation_id)`. Preparation, mutation, and lookup require WRITE access. Each ID is scoped to the preparing role and table incarnation. The first attempt binds it to the typed input and options. A repeated request with the same intent returns the original result. A different request using the same ID raises `OperationReceiptError`.
+
+The receipt reports `prepared`, `pending`, `fenced`, `published`, `no_op`, or `unknown`. A fenced attempt can resume with its original ID under a fresh lock. A published receipt includes the snapshot path and catalog versions. The write tuple or compaction summary is available in `result` for terminal receipts. Compaction timing for an ID-enabled request is recorded at primary publication. Schema and mirror refreshes follow separately.
+
+The default retention window is 24 hours, measured from preparation by Redis. Save the ID through that window and reuse it for retries. With `unknown`, reconcile the operation before submitting a new ID. Table drop retires unfinished IDs and keeps terminal receipts until they expire. Lake drop removes the namespace's receipts. Exact retry requires an authoritative catalog with the receipt history intact. Errors from an ID-enabled call also carry `supertable_operation_id`.
 
 ## Overwrite matching and Parquet output
 
@@ -199,8 +223,13 @@ A keyed write comes out the same whichever of the two finds its rows, and whatev
 
 - A file whose statistics were written before the exact type was recorded is asked what its rows do say (the physical type and the name of the logical type). It is ruled out by its bounds only where the join takes the key whatever the column is exactly; where that is open (the unit and the zone of a timestamp, the width of a whole number) the file is left for the join, and the frame it is read into then says what the column is, which is kept and put into the statistics so that the file is read for this once. Such a file used to be ruled out first, and an upsert of a key with a zone to a table of keys without one was refused or carried out by where the key lay.
 - A file this process remembers is ruled out by its key values only while it is known what every key column of the write is in it. A file written by a write keyed on `k` says nothing of `g`.
-- An Enum version beside a text version is compared as the texts they are, by the join as by the scan (the join used to refuse the pair). A version column that is a list, an array or a struct is no version: `VersionNotComparable`, also where the scan would have been handed the file.
+- For an incoming Enum, the category declaration determines the order. The writer refuses the operation if a matching live text version has no place in that order. Incoming text or Categorical versions use lexicographic order, including for the greatest stored Enum version. Use the same input representation across writers to keep version ordering consistent. A list, array or struct version is refused with `VersionNotComparable`.
 - A key or a version column named `__file__` leaves the write to the join. The scan returns each row's file under that name, and the caller's values went into the deletion vector as file names.
+- System timestamp keys and row-ID keys whose type differs from Int64 go through the join. The optional scan continues to handle Int64 row-ID keys when the other eligibility checks pass.
+- Key ranges exclude a file only when they rule out every recorded row group and the statistics agree on group sizes that add up to the file's snapshot row count. A floating key containing NaN has no usable range.
+- For legacy files holding a finer time of day or zoned timestamp, an aligned key component matches the microsecond visible on reads. A fine delete component matches the exact stored value. A compound key applies the precision rule independently to each component.
+
+Parquet files from older encoders may carry finite footer bounds for a floating column that contains NaN. Keyed writes admit those rows, and DuckDB decodes the affected data before applying a predicate that could depend on an uncertified float bound. Run `compact(small_only=False)` to re-encode eligible files and restore the usual predicate scan. Check which resources compaction replaced. If it leaves an affected layout intact, export the live rows with `SimpleTable.export_to(..., small_only=False)` and load them into a fresh table.
 
 New Parquet data uses Zstandard, the requested compression level, statistics, and row groups of 122,880 rows. Ordinary writes pass no overwrite sort columns to the file writer; sorting is by `__timestamp__` when present. Rows that are already in `__timestamp__` order are encoded as they are: the rows of one write share a timestamp, and a merge of files written one after another concatenates them in order, so only a frame whose rows are out of order is sorted. A write does not split its incoming frame into bounded-memory chunks using `max_memory_chunk_size`: that setting chiefly controls compaction decisions and grouping.
 
@@ -210,7 +239,7 @@ A data file all of whose rows are in the deletion vector leaves the table withou
 
 Tombstones contain `(__file__, __rowid__)` pairs. New deletions normally add a Parquet part; when adding a part would exceed `SUPERTABLE_TOMBSTONE_MAX_PARTS`, the parts are checkpointed into one combined artifact. The default limit is 100 parts.
 
-Every part the snapshot names is needed. A write that deletes, a write that compacts on its way, an explicit compaction and an export read the whole vector, and a part that cannot be read, is not in the storage, or has no `__rowid__` column fails the operation with nothing committed. A write that neither deletes nor compacts reads no part of it (it used to read all of them, in any process that had not written the table last, to use none). A vector put together without one of its parts would be written down as the table's at the next checkpoint, and the rows that part recorded would be back in every read.
+Every part the snapshot names is needed to reconstruct the deletion vector. Mutations that need the vector refuse missing or unreadable parts before publishing. Only a complete vector is cached for reuse. An append to a snapshot with an established row-ID watermark needs no vector read. Establishing a missing watermark requires every current data file and every vector part. If repeated reservations remain below the watermark, the writer raises `RowIdCounterUnstableError` before publishing. See [upgrading mixed-version lakes](17_releases_of_two_ages.md).
 
 A resource whose deleted count reaches its physical row count is removed from the next snapshot, along with unnecessary tombstone entries. This is logical reclamation: the old data object is retained.
 
@@ -286,6 +315,6 @@ The returned dictionary contains query/actor/table identity, requested options, 
 
 `write` and `compact` propagate their main exceptions, including validation, authorization, catalog/storage, timeout, and explicit lock-loss failures. They always attempt to release an acquired lock. Post-operation monitoring, quality notification, and audit emission do not determine success of the data commit.
 
-A first write that fails leaves the name as unknown as it was, however it fails: an error, Ctrl-C or a panic of the frame library (neither is an `Exception`), a commit that got no answer, a Redis that stops answering at any point of the write and stays away, a process that dies. Nothing is taken back, because nothing was stored: the table comes into being with the commit, and a commit is in or it is not. (The empty table an earlier release left behind after such a failure is a table like any other: the next write opens it and commits to it.)
+The first commit creates its table. If the operation is interrupted during publication, the table can already exist. Inspect the commit outcome or consult the catalog before making the first write again.
 
 These methods do not garbage-collect historic artifacts or provide multi-table transactions. Retry logic must account for uncertain outcomes after partial publication; the call has no caller-supplied idempotency key. For a complete example and handling the result tuple, see [Python SDK](15_python_sdk.md).

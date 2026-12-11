@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import random
 import sys
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ import redis
 
 from supertable import redis_catalog
 from supertable import redis_keys as RK
+from supertable.config.homedir import get_app_home
 from supertable.config.settings import settings
 from supertable.data_classes import TableDefinition
 from supertable.engine.data_estimator import DataEstimator
@@ -55,6 +57,10 @@ data_estimator_mod = sys.modules["supertable.engine.data_estimator"]
 ORG = "intorg"
 LAKE = "maindb"
 OTHER = "otherdb"
+
+
+def _paths(*keys):
+    return [os.path.join(get_app_home(), key) for key in keys]
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +398,7 @@ def _case_two_hand_written_leaves(client):
 
 
 def _case_the_lake_s_own_name(client):
-    """The legacy form: every table of the lake that is not internal."""
+    """Unrelated tables do not supply a missing snapshot."""
     _put(client, LAKE, "orders", _leaf(_snapshot(7, ["o.parquet"], tombstone=["dv.parquet"])))
     _put(client, LAKE, "lines", _leaf(_snapshot(5, ["l.parquet"], columns=("id", "qty"))))
     _put(client, LAKE, "__data_quality__", _leaf(_snapshot(2, ["dq.parquet"])))
@@ -408,6 +414,13 @@ def _case_the_lake_s_own_name_with_a_table_of_that_name(client):
     _put(client, LAKE, "orders", _leaf(_snapshot(7, ["o.parquet"])))
     _put(client, LAKE, LAKE, _leaf(_snapshot(1, ["self.parquet"])))
     return _tables(f"SELECT * FROM {LAKE}"), None
+
+
+def _case_the_replica_s_own_name_with_a_source_table_of_that_name(client):
+    _put(client, LAKE, "orders", _leaf(_snapshot(7, ["o.parquet"])))
+    _put(client, LAKE, "mirror", _leaf(_snapshot(9, ["mirror.parquet"])))
+    _replica(client, "mirror", LAKE)
+    return _tables("SELECT * FROM mirror", lake="mirror"), None
 
 
 def _case_the_lake_s_own_name_in_another_case(client):
@@ -571,8 +584,9 @@ class TestTheSnapshotKeptForTheReader:
         kept = estimator.resolved_snapshots
         assert list(kept) == [(LAKE, "orders")]
         assert kept[(LAKE, "orders")]["tombstone"] == ["dv-0.parquet"]
-        assert [r["file"] for r in kept[(LAKE, "orders")]["resources"]] == list(
-            reflection.supers[0].files)
+        keys = [r["file"] for r in kept[(LAKE, "orders")]["resources"]]
+        assert keys == ["o1.parquet", "o2.parquet"]
+        assert list(reflection.supers[0].files) == _paths(*keys)
 
     def test_each_table_of_a_join_keeps_its_own(self, catalog, client):
         _a_lake(client)
@@ -592,13 +606,15 @@ class TestTheSnapshotKeptForTheReader:
             estimator.estimate()
         assert estimator.resolved_snapshots[(LAKE, "orders")] is on_disk["v9.json"]
 
-    def test_the_lake_s_own_name_still_keeps_none(self, catalog, client):
+    def test_the_table_named_like_its_lake_keeps_its_own_snapshot(self, catalog, client):
         _put(client, LAKE, "orders", _leaf(_snapshot(7, ["o.parquet"], tombstone=["dv.parquet"])))
+        _put(client, LAKE, LAKE, _leaf(_snapshot(9, ["own.parquet"], tombstone=["own-dv.parquet"])))
         with _patched(catalog):
             estimator = _estimator(_tables(f"SELECT * FROM {LAKE}"))
             reflection = estimator.estimate()
         assert reflection.supers[0].simple_name == LAKE
-        assert estimator.resolved_snapshots == {}
+        assert list(reflection.supers[0].files) == _paths("own.parquet")
+        assert estimator.resolved_snapshots[(LAKE, LAKE)]["tombstone"] == ["own-dv.parquet"]
 
 
 # ---------------------------------------------------------------------------
@@ -615,7 +631,7 @@ class TestWhatAnEstimateAsksTheCatalog:
 
         outcome = _outcome(catalog, _tables("SELECT * FROM orders"))
 
-        assert outcome["tables"][0]["files"] == ["o1.parquet", "o2.parquet"]
+        assert outcome["tables"][0]["files"] == _paths("o1.parquet", "o2.parquet")
         assert commands == ["PIPELINE"]         # the root and the leaves, in one transaction
 
     def test_the_same_read_used_to_scan_the_database(self, catalog, client, commands):
@@ -653,7 +669,7 @@ class TestWhatAnEstimateAsksTheCatalog:
         del commands[:]
         outcome = _outcome(catalog, [_table("Orders"), _table("LINES")])
         assert [(t["simple"], t["files"]) for t in outcome["tables"]] == [
-            ("LINES", ["l1.parquet"]), ("Orders", ["o1.parquet", "o2.parquet"])]
+            ("LINES", _paths("l1.parquet")), ("Orders", _paths("o1.parquet", "o2.parquet"))]
         assert commands == ["PIPELINE"]         # the root and the leaves, in one transaction
 
     def test_never_more_round_trips_than_listing_the_lake(self, catalog, client, commands):
@@ -669,14 +685,15 @@ class TestWhatAnEstimateAsksTheCatalog:
         assert by_name == ["PIPELINE"]
         assert by_listing == ["GET", "SCAN", "PIPELINE"]
 
-    def test_the_lake_s_own_name_lists_and_fetches_nothing_by_name(
+    def test_a_table_named_like_its_lake_uses_the_named_lookup(
             self, catalog, client, commands):
         _put(client, LAKE, "orders", _leaf(_snapshot(7, ["o.parquet"])))
         _put(client, LAKE, "lines", _leaf(_snapshot(5, ["l.parquet"])))
+        _put(client, LAKE, LAKE, _leaf(_snapshot(9, ["own.parquet"])))
         del commands[:]
         outcome = _outcome(catalog, _tables(f"SELECT * FROM {LAKE}"))
-        assert sorted(outcome["tables"][0]["files"]) == ["l.parquet", "o.parquet"]
-        assert commands == ["GET", "SCAN", "PIPELINE"]
+        assert outcome["tables"][0]["files"] == _paths("own.parquet")
+        assert commands == ["PIPELINE"]
 
     def test_a_table_that_is_not_there_is_looked_for_in_the_listing_once(
             self, catalog, client, commands):
@@ -701,7 +718,7 @@ class TestWhatAnEstimateAsksTheCatalog:
             estimator = DataEstimator(
                 organization=ORG, storage=LocalStorage(), tables=_tables("SELECT * FROM orders"))
             reflection = estimator.estimate()
-        assert list(reflection.supers[0].files) == ["o1.parquet", "o2.parquet"]
+        assert list(reflection.supers[0].files) == _paths("o1.parquet", "o2.parquet")
         assert list(estimator.resolved_snapshots) == [(LAKE, "orders")]
 
     def test_a_named_fetch_that_answers_nothing_is_listed(self, client):
@@ -712,7 +729,7 @@ class TestWhatAnEstimateAsksTheCatalog:
             {"simple": "orders", "path": "snap.json", "version": 1, "ts": 5,
              "payload": _snapshot(1, ["a.parquet"])}]
         outcome = _outcome(stand_in, _tables("SELECT * FROM orders"))
-        assert outcome["tables"][0]["files"] == ["a.parquet"]
+        assert outcome["tables"][0]["files"] == _paths("a.parquet")
         stand_in.get_leaf_items.assert_called_once_with(ORG, LAKE, ["orders"])
         stand_in.scan_leaf_items.assert_called_once_with(ORG, LAKE, count=512)
 
@@ -732,7 +749,7 @@ class TestWhatAnEstimateAsksTheCatalog:
         stand_in.get_leaf_items.return_value = answer
         stand_in.scan_leaf_items.return_value = listed
         outcome = _outcome(stand_in, _tables("SELECT * FROM orders"))
-        assert outcome["tables"][0]["files"] == ["listed.parquet"]
+        assert outcome["tables"][0]["files"] == _paths("listed.parquet")
         stand_in.scan_leaf_items.assert_called_once()
 
 
@@ -791,15 +808,7 @@ class TestWhenTheCatalogCannotAnswer:
 # ---------------------------------------------------------------------------
 
 class TestALeafNoWriterCouldHaveMade:
-    """``_filter_snapshots`` matches names case-insensitively, so the listing
-    read a leaf keyed ``Orders`` as part of the table ``orders`` and merged the
-    files of the two. ``redis_keys`` has never built a leaf key with an
-    uppercase letter: such a key is put into Redis by hand, cannot be read or
-    written by its own name (the reader and the writer refuse the name), and is
-    not a table.
-
-    A read by name fetches ``orders`` and does not go looking for it. This is
-    the one catalog state in which the estimate differs from the listing's."""
+    """A hand-written leaf in another case keeps its data and policy separate."""
 
     def _lake(self, client):
         _put(client, LAKE, "orders", _leaf(_snapshot(7, ["real.parquet"]), version=7))
@@ -808,19 +817,19 @@ class TestALeafNoWriterCouldHaveMade:
     def test_by_name_the_table_is_its_own_files(self, catalog, client):
         self._lake(client)
         outcome = _outcome(catalog, _tables("SELECT * FROM orders"))
-        assert outcome["tables"][0]["files"] == ["real.parquet"]
+        assert outcome["tables"][0]["files"] == _paths("real.parquet")
         assert outcome["tables"][0]["version"] == 7
         assert list(outcome["kept"]) == [f"{LAKE}.orders"]
 
-    def test_the_listing_merged_the_two(self, catalog, client):
+    def test_the_listing_keeps_the_named_tables_snapshot(self, catalog, client):
         self._lake(client)
         outcome = _outcome(catalog, _tables("SELECT * FROM orders"), list_the_lake=True)
-        assert sorted(outcome["tables"][0]["files"]) == ["hand.parquet", "real.parquet"]
-        assert outcome["kept"] == {}
+        assert outcome["tables"][0]["files"] == _paths("real.parquet")
+        assert list(outcome["kept"]) == [f"{LAKE}.orders"]
 
     def test_without_a_real_table_of_that_name_it_is_still_found(self, catalog, client):
         """Nothing by name, so the listing decides, and finds what it found before."""
         _put_raw(client, LAKE, "Orders", _leaf(_snapshot(8, ["hand.parquet"]), version=8))
         by_name, by_listing = _both(catalog, _tables("SELECT * FROM orders"))
         assert by_name == by_listing
-        assert by_name["tables"][0]["files"] == ["hand.parquet"]
+        assert by_name["tables"][0]["files"] == _paths("hand.parquet")

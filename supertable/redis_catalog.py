@@ -18,7 +18,7 @@ try:
 except ImportError:  # pragma: no cover
     from redis_connector import RedisConnector, RedisOptions
 
-from supertable.errors import LockLostError, SnapshotSupersededError
+from supertable.errors import LockLostError, OperationReceiptError, SnapshotSupersededError
 from supertable.locking.redis_lock import RedisLocking
 from supertable.rbac.permissions import RoleType as _RoleType
 from supertable import redis_keys as RK
@@ -38,6 +38,10 @@ class LeafPayloadNotStorable(redis.ResponseError):
     encoded it.  The writers answer by storing an entry without payload, which
     readers follow to the snapshot file.
     """
+
+
+class ReplicaBootstrapRefused(PermissionError):
+    """The catalog confirmed that a replica's bootstrap leaf was not written."""
 
 
 #: The clock ``_runs_read_only_scripts`` reads, so that a test can move it.
@@ -285,7 +289,7 @@ class RedisCatalog:
     """
 
     # ------------- Lua sources -------------
-    _LUA_LEAF_CAS_SET = """
+    _LUA_LEAF_PATH_DOCUMENT = """
 local key = KEYS[1]
 local new_path = ARGV[1]
 local now_ms = tonumber(ARGV[2])
@@ -300,6 +304,8 @@ if cur then
 end
 local new_version = old_version + 1
 local new_val = cjson.encode({version=new_version, ts=now_ms, path=new_path})
+"""
+    _LUA_LEAF_CAS_SET = _LUA_LEAF_PATH_DOCUMENT + """
 redis.call('SET', key, new_val)
 return new_version
 """
@@ -353,7 +359,7 @@ else
 end
 """
 
-    _LUA_LEAF_PAYLOAD_CAS_SET = """
+    _LUA_LEAF_PAYLOAD_DOCUMENT = """
 local key = KEYS[1]
 local payload_json = ARGV[1]
 local new_path = ARGV[2]
@@ -377,11 +383,14 @@ end
 parts[#parts + 1] = ',"payload":'
 parts[#parts + 1] = payload_json
 parts[#parts + 1] = '}'
-redis.call('SET', key, table.concat(parts))
+local new_val = table.concat(parts)
+"""
+    _LUA_LEAF_PAYLOAD_CAS_SET = _LUA_LEAF_PAYLOAD_DOCUMENT + """
+redis.call('SET', key, new_val)
 return new_version
 """
 
-    _LUA_ROOT_BUMP = """
+    _LUA_ROOT_DOCUMENT = """
 local key = KEYS[1]
 local now_ms = tonumber(ARGV[1])
 
@@ -407,8 +416,127 @@ end
 -- read back.  Re-encoding only {version, ts} would drop them on every write.
 doc['version'] = old_version + 1
 doc['ts'] = now_ms
-redis.call('SET', key, cjson.encode(doc))
+local new_val = cjson.encode(doc)
+"""
+    _LUA_ROOT_BUMP = _LUA_ROOT_DOCUMENT + """
+redis.call('SET', key, new_val)
 return doc['version']
+"""
+
+    _LUA_RECEIPT_HELPERS = """
+local function server_time_ms()
+  local now = redis.call('TIME')
+  return tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+end
+local function read_receipt(key)
+  local raw = redis.call('GET', key)
+  if raw then
+    local ok, record = pcall(cjson.decode, raw)
+    if ok and type(record) == 'table' and type(record.expires_at_ms) == 'number'
+       and record.expires_at_ms > server_time_ms() then
+      return record
+    end
+  end
+end
+local function terminal(record)
+  return record.state == 'published' or record.state == 'no_op'
+end
+local function claimed(record, epoch_key, token, fingerprint)
+  return record and record.state == 'pending' and token ~= ''
+    and record.token == token and record.fingerprint == fingerprint
+    and redis.call('GET', epoch_key) == record.generation
+end
+local function store_receipt(key, record)
+  local remaining_ms = record.expires_at_ms - server_time_ms()
+  if remaining_ms <= 0 then
+    return false
+  end
+  return redis.call('SET', key, cjson.encode(record), 'PX', remaining_ms)
+end
+"""
+
+    _LUA_PREPARE_RECEIPT = _LUA_RECEIPT_HELPERS + """
+if redis.call('EXISTS', KEYS[3], KEYS[4]) ~= 0
+   or redis.call('EXISTS', KEYS[5]) == 0 then
+  return 0
+end
+local generation = redis.call('GET', KEYS[1]) or ARGV[1]
+local lifetime_ms = tonumber(ARGV[4])
+local record = cjson.encode({
+  generation=generation, role=ARGV[2], kind=ARGV[3], state='prepared',
+  expires_at_ms=server_time_ms() + lifetime_ms
+})
+redis.call('SET', KEYS[1], generation, 'NX')
+return redis.call('SET', KEYS[2], record, 'NX', 'PX', lifetime_ms) and 1 or 0
+"""
+
+    _LUA_CLAIM_RECEIPT = _LUA_RECEIPT_HELPERS + """
+local record = read_receipt(KEYS[2])
+if not record then
+  return {0, 'Receipt is unavailable or expired'}
+end
+if record.role ~= ARGV[1] then
+  return {0, 'Receipt belongs to another role'}
+end
+if record.kind ~= ARGV[2] or (record.fingerprint and record.fingerprint ~= ARGV[4]) then
+  return {0, 'Operation ID is bound to a different request'}
+end
+if terminal(record) then
+  return {2, record.result_json}
+end
+if redis.call('GET', KEYS[1]) ~= record.generation
+   or redis.call('EXISTS', KEYS[4], KEYS[5]) ~= 0 then
+  return {0, 'Receipt belongs to a retired table incarnation'}
+end
+if redis.call('GET', KEYS[3]) ~= ARGV[3] then
+  return {0, 'The operation attempt lost its table lock'}
+end
+record.state = 'pending'
+record.token = ARGV[3]
+record.fingerprint = ARGV[4]
+if not store_receipt(KEYS[2], record) then
+  return {0, 'Receipt is unavailable or expired'}
+end
+return {1}
+"""
+
+    _LUA_READ_RECEIPT = _LUA_RECEIPT_HELPERS + """
+local record = read_receipt(KEYS[2])
+if not record then
+  return {0}
+end
+if record.role ~= ARGV[1] then
+  return {2}
+end
+if not terminal(record) then
+  if redis.call('GET', KEYS[1]) ~= record.generation
+     or redis.call('EXISTS', KEYS[4], KEYS[5]) ~= 0 then
+    record.state = 'unknown'
+  elseif record.state == 'pending' and redis.call('GET', KEYS[3]) ~= record.token then
+    record.state = 'fenced'
+  end
+end
+record.token = nil
+return {1, cjson.encode(record)}
+"""
+
+    _LUA_NO_OP_RECEIPT = _LUA_RECEIPT_HELPERS + """
+local record = read_receipt(KEYS[2])
+if record and record.state == 'no_op' and record.fingerprint == ARGV[2] then
+  return record.result_json
+end
+if redis.call('GET', KEYS[3]) ~= ARGV[1]
+   or redis.call('EXISTS', KEYS[4], KEYS[5]) ~= 0
+   or not claimed(record, KEYS[1], ARGV[1], ARGV[2]) then
+  return nil
+end
+record.state = 'no_op'
+record.token = nil
+record.result_json = ARGV[3]
+if store_receipt(KEYS[2], record) then
+  return record.result_json
+end
+return nil
 """
 
     # A commit in one round trip: is the table lock still ours, is the leaf the
@@ -418,17 +546,19 @@ return doc['version']
     # and commit, to be overwritten by this one.  Inside one script nothing
     # comes between: Redis runs a script whole.
     #
-    # The scripts above are used as they are, as functions, so the leaf and the
-    # root this script stores are the ones they store.
+    # The standalone and combined scripts share the same document builders.
     #
-    #   KEYS  leaf, root, lock
+    #   KEYS  leaf, root, lock, table deletion intent, lake deletion intent,
+    #         optional receipt and operation generation
     #   ARGV  payload JSON, snapshot path, now in ms, lock token ('' = no
     #         check), the version of the leaf the snapshot was built from
     #         ('' = no check), '1' to store the leaf without its payload,
-    #         '1' for the first snapshot of a table that does not exist
+    #         '1' for the first snapshot of a table that does not exist,
+    #         optional operation fingerprint and result JSON
     #   ->    {1, leaf version, root version}, or, with nothing written:
     #         {0}: the lock key does not hold the token
     #         {2, leaf version}: the leaf is not at the version given
+    #         {3}: the receipt is expired or no longer claimed by this attempt
     #
     # The lock says that no other writer is at work now.  The version says
     # that none was at work since this one read the table: a lock that was
@@ -439,9 +569,8 @@ return doc['version']
     # answer arriving and is sent again, shows only here.  The version is read as the leaf script reads it, by
     # the same lines (``_LUA_LEAF_OLD_VERSION``).
     #
-    # Everything that can fail to be read is read before the first write: the
-    # lock, the root (once more than the root script needs, for this reason)
-    # and the leaf.  So an error leaves both documents as they were.
+    # Build all documents before the single MSET. When a receipt was claimed,
+    # the terminal record is visible at the same point as the leaf and root.
     #
     # The first snapshot of a table that does not exist (the seventh
     # argument).  A table used to be created before its first write: an
@@ -458,25 +587,44 @@ return doc['version']
     # version in the fifth argument is not looked at then.
     _LUA_LEAF_COMMIT_FENCED = (
         "local function commit_leaf(KEYS, ARGV)\n"
-        + _LUA_LEAF_PAYLOAD_CAS_SET
-        + "\nend\n"
+        + _LUA_LEAF_PAYLOAD_DOCUMENT
+        + "return new_version, new_val\nend\n"
         + "local function commit_leaf_path(KEYS, ARGV)\n"
-        + _LUA_LEAF_CAS_SET
-        + "\nend\n"
+        + _LUA_LEAF_PATH_DOCUMENT
+        + "return new_version, new_val\nend\n"
         + "local function bump_root(KEYS, ARGV)\n"
-        + _LUA_ROOT_BUMP
-        + "\nend\n"
+        + _LUA_ROOT_DOCUMENT
+        + "return doc['version'], new_val\nend\n"
         + "local function version_of_leaf(key)\n"
         + _LUA_LEAF_OLD_VERSION
         + "return old_version\nend\n"
         + "local function first_leaf(KEYS, ARGV)\n"
-        + _as_a_tables_first_commit(_LUA_LEAF_PAYLOAD_CAS_SET, _LUA_LEAF_OLD_VERSION)
-        + "\nend\n"
+        + _as_a_tables_first_commit(_LUA_LEAF_PAYLOAD_DOCUMENT, _LUA_LEAF_OLD_VERSION)
+        + "return new_version, new_val\nend\n"
         + "local function first_leaf_path(KEYS, ARGV)\n"
-        + _as_a_tables_first_commit(_LUA_LEAF_CAS_SET)
-        + "\nend\n"
+        + _as_a_tables_first_commit(_LUA_LEAF_PATH_DOCUMENT)
+        + "return new_version, new_val\nend\n"
+        + _LUA_RECEIPT_HELPERS
         + """
 local token = ARGV[4]
+local receipt
+if KEYS[6] then
+  receipt = read_receipt(KEYS[6])
+  if receipt and receipt.state == 'published'
+     and receipt.fingerprint == ARGV[8] and receipt.snapshot_path == ARGV[2] then
+    if redis.call('GET', KEYS[3]) == token and redis.call('EXISTS', KEYS[4], KEYS[5]) == 0 then
+      return {1, receipt.leaf_version, receipt.root_version}
+    end
+    return {0}
+  end
+  if not claimed(receipt, KEYS[7], token, ARGV[8]) then
+    return {3}
+  end
+end
+if (KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1)
+   or (KEYS[5] and redis.call('EXISTS', KEYS[5]) == 1) then
+  return {0}
+end
 if token and token ~= '' then
   if redis.call('GET', KEYS[3]) ~= token then
     return {0}
@@ -497,20 +645,35 @@ else
     end
   end
 end
-redis.call('GET', KEYS[2])
-local leaf_version
+local leaf_version, leaf_document
 if over_nothing then
   if ARGV[6] == '1' then
-    leaf_version = first_leaf_path({KEYS[1]}, {ARGV[2], ARGV[3]})
+    leaf_version, leaf_document = first_leaf_path({KEYS[1]}, {ARGV[2], ARGV[3]})
   else
-    leaf_version = first_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
+    leaf_version, leaf_document = first_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
   end
 elseif ARGV[6] == '1' then
-  leaf_version = commit_leaf_path({KEYS[1]}, {ARGV[2], ARGV[3]})
+  leaf_version, leaf_document = commit_leaf_path({KEYS[1]}, {ARGV[2], ARGV[3]})
 else
-  leaf_version = commit_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
+  leaf_version, leaf_document = commit_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
 end
-local root_version = bump_root({KEYS[2]}, {ARGV[3]})
+local root_version, root_document = bump_root({KEYS[2]}, {ARGV[3]})
+if receipt then
+  receipt.state = 'published'
+  receipt.token = nil
+  receipt.snapshot_path = ARGV[2]
+  receipt.leaf_version = leaf_version
+  receipt.root_version = root_version
+  receipt.result_json = ARGV[9]
+  local receipt_document = cjson.encode(receipt)
+  if receipt.expires_at_ms <= server_time_ms() then
+    return {3}
+  end
+  redis.call('MSET', KEYS[1], leaf_document, KEYS[2], root_document, KEYS[6], receipt_document)
+  redis.pcall('PEXPIREAT', KEYS[6], string.format('%.0f', receipt.expires_at_ms))
+else
+  redis.call('MSET', KEYS[1], leaf_document, KEYS[2], root_document)
+end
 return {1, leaf_version, root_version}
 """
     )
@@ -526,14 +689,30 @@ return {1, leaf_version, root_version}
     # committed to it, put an empty table in place of that commit.  Stored
     # only over nothing, an entry that came in between stands.
     #
-    #   KEYS  leaf
-    #   ARGV  payload JSON, snapshot path, now in ms
-    #   ->    the version stored (0), or -1: there is an entry, nothing written
+    #   KEYS  leaf, root, table deletion intent, lake deletion intent
+    #   ARGV  payload JSON, snapshot path, now in ms, lake name
+    #   ->    0 stored, -1 existing entry, -2 replica root, -3 deletion in progress
     _LUA_LEAF_CREATE = (
         "local function commit_leaf(KEYS, ARGV)\n"
         + _LUA_LEAF_PAYLOAD_CAS_SET
         + "\nend\n"
         + """
+if (KEYS[3] and redis.call('EXISTS', KEYS[3]) == 1)
+   or (KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1) then
+  return -3
+end
+local raw_root = redis.call('GET', KEYS[2])
+if raw_root then
+  local ok, root = pcall(cjson.decode, raw_root)
+  if ok and type(root) == 'table' and root['clone_type'] == 'replica' then
+    local source = root['cloned_from']
+    local missing = source == nil or source == cjson.null or source == false
+      or source == '' or source == 0 or (type(source) == 'table' and next(source) == nil)
+    if not missing and source ~= ARGV[4] then
+      return -2
+    end
+  end
+end
 local cur = redis.call('GET', KEYS[1])
 if cur and cur ~= '' then
   return -1
@@ -1249,6 +1428,7 @@ return generation
             expected_version: Optional[int] = None,
             path_only: bool = False,
             over_nothing: bool = False,
+            receipt: Optional[Tuple[str, str, Any]] = None,
     ) -> Tuple[int, int]:
         """Publish a table's new snapshot in one round trip: lock, leaf, root.
 
@@ -1293,18 +1473,27 @@ return generation
         an error from Redis leaves the leaf and the root as they were.  An
         error of the connection says nothing of the kind: the script may have
         run, and its answer been lost.
+
+        A claimed *receipt* supplies the operation ID, fingerprint and result
+        to store atomically with the leaf and root.
         """
         lock_key = RK.lock_leaf(org, sup, simple)
         if lock_token and self._locker.is_known_lost(lock_key, lock_token):
             raise LockLostError(org, sup, simple)
         payload_json = "" if path_only else self._leaf_payload_text(payload)
         built_from = "" if expected_version is None or over_nothing else int(expected_version)
+        keys = [RK.meta_leaf(org, sup, simple), RK.meta_root(org, sup), lock_key,
+                RK.meta_table_deletion_intent(org, sup, simple),
+                RK.meta_namespace_deletion_intent(org, sup)]
+        args = [payload_json, path, int(now_ms or _now_ms()), lock_token or "",
+                built_from, "1" if path_only else "", "1" if over_nothing else ""]
+        if receipt is not None:
+            operation_id, fingerprint, result = receipt
+            keys.extend((RK.meta_operation_receipt(org, sup, simple, operation_id),
+                         RK.meta_operation_generation(org, sup, simple)))
+            args.extend((fingerprint, json.dumps(result, allow_nan=False)))
         try:
-            reply = self._leaf_commit_fenced(
-                keys=[RK.meta_leaf(org, sup, simple), RK.meta_root(org, sup), lock_key],
-                args=[payload_json, path, int(now_ms or _now_ms()), lock_token or "",
-                      built_from, "1" if path_only else "", "1" if over_nothing else ""],
-            )
+            reply = self._leaf_commit_fenced(keys=keys, args=args)
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] commit_leaf_and_bump_root error: {e}")
             raise
@@ -1319,7 +1508,63 @@ return generation
                     expected_version=None if over_nothing else expected_version,
                     found_version=int(reply[1]), built_from_no_table=bool(over_nothing),
                 )
+            if receipt is not None and int(reply[0]) == 3 and len(reply) == 1:
+                raise OperationReceiptError("The operation claim expired or was fenced before publication")
         raise redis.ResponseError(f"unexpected reply from the commit script: {reply!r}")
+
+    @staticmethod
+    def _operation_keys(org: str, sup: str, simple: str, operation_id: str) -> list[str]:
+        if not isinstance(operation_id, str) or re.fullmatch(r"[a-f0-9]{32}", operation_id) is None:
+            raise OperationReceiptError("Expected an operation ID returned by prepare_operation")
+        return [
+            RK.meta_operation_generation(org, sup, simple),
+            RK.meta_operation_receipt(org, sup, simple, operation_id),
+            RK.lock_leaf(org, sup, simple),
+            RK.meta_table_deletion_intent(org, sup, simple),
+            RK.meta_namespace_deletion_intent(org, sup),
+        ]
+
+    def prepare_operation(self, org: str, sup: str, simple: str, role: str, kind: str,
+                          ttl_seconds: int) -> str:
+        operation_id = secrets.token_hex(16)
+        generation, receipt, _, table_drop, lake_drop = self._operation_keys(org, sup, simple, operation_id)
+        stored = self.r.eval(self._LUA_PREPARE_RECEIPT, 5, generation, receipt, table_drop, lake_drop,
+                             RK.meta_root(org, sup), secrets.token_hex(16), role, kind, ttl_seconds * 1000)
+        if stored != 1:
+            raise OperationReceiptError("Could not prepare an operation for the current table incarnation")
+        return operation_id
+
+    def claim_operation(self, org: str, sup: str, simple: str, role: str, kind: str,
+                        token: str, operation_id: str, fingerprint: str):
+        keys = self._operation_keys(org, sup, simple, operation_id)
+        reply = self.r.eval(self._LUA_CLAIM_RECEIPT, len(keys), *keys, role, kind, token, fingerprint)
+        if reply[0] == 1:
+            return None
+        if reply[0] == 2:
+            return json.loads(reply[1])
+        reason = reply[1].decode() if isinstance(reply[1], bytes) else reply[1]
+        raise OperationReceiptError(reason)
+
+    def get_operation_receipt(self, org: str, sup: str, simple: str, role: str, operation_id: str) -> dict:
+        keys = self._operation_keys(org, sup, simple, operation_id)
+        reply = self.r.eval(self._LUA_READ_RECEIPT, len(keys), *keys, role)
+        if reply[0] == 2:
+            raise PermissionError("The operation receipt belongs to another role")
+        receipt = json.loads(reply[1]) if reply[0] == 1 else {"state": "unknown"}
+        if "result_json" in receipt:
+            result = json.loads(receipt.pop("result_json"))
+            receipt["result"] = tuple(result) if receipt["kind"] == "write" else result
+        receipt["operation_id"] = operation_id
+        return receipt
+
+    def complete_no_op(self, org: str, sup: str, simple: str, token: str,
+                       operation_id: str, fingerprint: str, result: Any):
+        keys = self._operation_keys(org, sup, simple, operation_id)
+        reply = self.r.eval(self._LUA_NO_OP_RECEIPT, len(keys), *keys, token, fingerprint,
+                            json.dumps(result, allow_nan=False))
+        if reply is None:
+            raise OperationReceiptError("The operation claim expired or was fenced before completion")
+        return json.loads(reply)
 
     def create_leaf_if_absent(
             self,
@@ -1338,18 +1583,25 @@ return generation
         writer created in the meantime, perhaps with rows by now, is not
         replaced by an empty one.  Raises ``redis.RedisError`` when Redis
         could not be asked, and ``LeafPayloadNotStorable`` for a payload the
-        entry cannot hold.
+        entry cannot hold. A live replica root raises ``PermissionError``.
         """
         payload_json = self._leaf_payload_text(payload)
         try:
             stored = self._leaf_create(
-                keys=[RK.meta_leaf(org, sup, simple)],
-                args=[payload_json, path, int(now_ms or _now_ms())],
+                keys=[RK.meta_leaf(org, sup, simple), RK.meta_root(org, sup),
+                      RK.meta_table_deletion_intent(org, sup, simple),
+                      RK.meta_namespace_deletion_intent(org, sup)],
+                args=[payload_json, path, int(now_ms or _now_ms()), sup],
             )
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] create_leaf_if_absent error: {e}")
             raise
-        return int(stored if stored is not None else -1) >= 0
+        outcome = int(stored if stored is not None else -1)
+        if outcome == -2:
+            raise ReplicaBootstrapRefused("This SuperTable is a live replica. Cannot create this table.")
+        if outcome == -3:
+            raise LockLostError(org, sup, simple)
+        return outcome >= 0
 
     def remove_created_leaf(self, org: str, sup: str, simple: str, path: str,
                             lock_token: str) -> bool:
@@ -1413,14 +1665,65 @@ return generation
 
     # ------------- Mirror formats (Redis-backed) -------------
 
-    def get_mirrors(self, org: str, sup: str) -> List[str]:
-        """Read enabled mirror formats from Redis key."""
+    def get_parquet_manifest(self, org: str, sup: str, simple: str) -> Optional[Dict]:
+        pointer, table_drop, lake_drop = self.r.mget(
+            RK.meta_parquet_manifest(org, sup, simple),
+            RK.meta_table_deletion_intent(org, sup, simple),
+            RK.meta_namespace_deletion_intent(org, sup),
+        )
+        return json.loads(pointer) if pointer and not (table_drop or lake_drop) else None
+
+    def publish_parquet_manifest(self, org: str, sup: str, simple: str, token: str,
+                                 snapshot_path: str, generation: str, pointer: dict) -> bool:
+        """Publish the complete generation under the current native snapshot fence."""
+        script = """
+local published = redis.call('GET', KEYS[5])
+if published then
+  return published == ARGV[3] and 1 or 0
+end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('EXISTS', KEYS[6], KEYS[7]) ~= 0 then
+  return 0
+end
+local leaf = redis.call('GET', KEYS[2])
+local ok, snapshot = pcall(cjson.decode, leaf or '')
+if not ok or type(snapshot) ~= 'table' or snapshot['path'] ~= ARGV[2]
+   or snapshot['version'] ~= tonumber(ARGV[4]) then
+  return 0
+end
+local ok, config = pcall(cjson.decode, redis.call('GET', KEYS[3]) or '')
+if not ok or type(config) ~= 'table' or type(config['formats']) ~= 'table' then
+  return 0
+end
+for _, format in ipairs(config['formats']) do
+  if format == 'PARQUET_MANIFEST' then
+    redis.call('MSET', KEYS[4], ARGV[3], KEYS[5], ARGV[3])
+    return 1
+  end
+end
+return 0
+"""
+        generation_key = RK.meta_parquet_generation(org, sup, simple, generation)
+        encoded = json.dumps(pointer, sort_keys=True)
         try:
-            return self._mirrors_from_raw(self.r.get(RK.meta_mirrors(org, sup)))
-        except redis.RedisError as e:
-            logger.error(f"[redis-catalog] get_mirrors error: {e}")
-            return []
-        except Exception:
+            reply = self.r.eval(
+                script, 7, RK.lock_leaf(org, sup, simple), RK.meta_leaf(org, sup, simple),
+                RK.meta_mirrors(org, sup), RK.meta_parquet_manifest(org, sup, simple), generation_key,
+                RK.meta_table_deletion_intent(org, sup, simple), RK.meta_namespace_deletion_intent(org, sup),
+                token, snapshot_path, encoded, pointer["leaf_version"],
+            )
+        except (redis.ConnectionError, redis.TimeoutError):
+            published = self.r.get(generation_key)
+            if published in (encoded, encoded.encode()):
+                return True
+            raise
+        return int(reply) == 1
+
+    def get_mirrors(self, org: str, sup: str) -> List[str]:
+        """Read enabled formats. A Redis failure is distinct from an empty list."""
+        raw = self.r.get(RK.meta_mirrors(org, sup))
+        try:
+            return self._mirrors_from_raw(raw)
+        except (ValueError, TypeError, AttributeError):
             return []
 
     @staticmethod
@@ -1438,7 +1741,7 @@ return generation
         out: List[str] = []
         for f in (formats or []):
             fu = str(f).upper()
-            if fu in ("DELTA", "ICEBERG", "PARQUET") and fu not in seen:
+            if fu in ("DELTA", "ICEBERG", "PARQUET", "PARQUET_MANIFEST") and fu not in seen:
                 seen.add(fu)
                 out.append(fu)
         return out
@@ -1454,29 +1757,22 @@ return generation
         ``get_mirrors``), in that order, sent together.  Not a transaction,
         as they were not: each command stands by itself.
 
-        Returns what ``get_mirrors`` returns, the read failing included (logged
-        there, and "no formats").  A SET or SADD that Redis refuses raises
-        after all three were sent: the caller treats a failure to record the
-        schema as it always did, and reads the formats by itself then.  The one
-        thing that differs from the three calls is that the name is still
-        added when the SET was refused, where the SET raising used to skip
-        the SADD.
+        A refused command raises after all three were sent. The caller can
+        retry the pipeline because recording the same schema and name is
+        idempotent while it owns the table lock.
         """
         with self.r.pipeline(transaction=False) as pipe:
             pipe.set(RK.schema(org, sup, simple), schema_json)
             pipe.sadd(RK.meta_table_names(org, sup), simple)
             pipe.get(RK.meta_mirrors(org, sup))
             stored, added, raw = pipe.execute(raise_on_error=False)
-        for outcome in (stored, added):
+        for outcome in (stored, added, raw):
             if isinstance(outcome, Exception):
                 raise outcome
-        if isinstance(raw, redis.RedisError):
-            logger.error(f"[redis-catalog] get_mirrors error: {raw}")
-            return []
         try:
             # Anything else that is no readable value ends here too.
             return self._mirrors_from_raw(raw)
-        except Exception:
+        except (ValueError, TypeError, AttributeError):
             return []
 
     def set_mirrors(self, org: str, sup: str, formats: List[str], now_ms: Optional[int] = None) -> List[str]:
@@ -1484,8 +1780,8 @@ return generation
         seen = set()
         ordered: List[str] = []
         for f in formats or []:
-            fu = str(f).upper()
-            if fu in ("DELTA", "ICEBERG", "PARQUET") and fu not in seen:
+            fu = str(getattr(f, "value", f)).upper()
+            if fu in ("DELTA", "ICEBERG", "PARQUET", "PARQUET_MANIFEST") and fu not in seen:
                 seen.add(fu)
                 ordered.append(fu)
         try:
@@ -1498,8 +1794,8 @@ return generation
 
     def enable_mirror(self, org: str, sup: str, fmt: str) -> List[str]:
         cur = self.get_mirrors(org, sup)
-        fu = str(fmt).upper()
-        if fu not in ("DELTA", "ICEBERG", "PARQUET"):
+        fu = str(getattr(fmt, "value", fmt)).upper()
+        if fu not in ("DELTA", "ICEBERG", "PARQUET", "PARQUET_MANIFEST"):
             return cur
         if fu in cur:
             return cur
@@ -1507,7 +1803,7 @@ return generation
 
     def disable_mirror(self, org: str, sup: str, fmt: str) -> List[str]:
         cur = self.get_mirrors(org, sup)
-        fu = str(fmt).upper()
+        fu = str(getattr(fmt, "value", fmt)).upper()
         nxt = [x for x in cur if x != fu]
         if nxt == cur:
             return cur
@@ -2698,19 +2994,46 @@ return generation
 
     # ------------- Deletions (dangerous) -------------
 
-    def delete_simple_table(self, org: str, sup: str, simple: str) -> bool:
-        """Delete a simple table's Redis meta (leaf pointer + lock).
+    def begin_table_deletion(self, org: str, sup: str, simple: str, token: str) -> None:
+        """Fence publications and retire the manifest pointer and operation incarnation."""
+        reply = self.r.eval("""
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[2], ARGV[1])
+redis.call('DEL', KEYS[3], KEYS[4])
+return 1
+""", 4, RK.lock_leaf(org, sup, simple), RK.meta_table_deletion_intent(org, sup, simple),
+                            RK.meta_parquet_manifest(org, sup, simple),
+                            RK.meta_operation_generation(org, sup, simple), token)
+        if reply != 1:
+            raise LockLostError(org, sup, simple)
 
-        This does **not** delete storage. Callers should delete storage first, then call this.
-        """
+    def delete_simple_table(self, org: str, sup: str, simple: str, *, lock_token: Optional[str] = None) -> bool:
+        """Remove the table's catalog metadata after its storage is removed."""
         if not (org and sup and simple):
             return False
+        lock = RK.lock_leaf(org, sup, simple)
+        intent = RK.meta_table_deletion_intent(org, sup, simple)
         keys = [
+            lock,
+            intent,
             RK.meta_leaf(org, sup, simple),
-            RK.lock_leaf(org, sup, simple),
+            RK.meta_parquet_manifest(org, sup, simple),
+            RK.meta_operation_generation(org, sup, simple),
         ]
+        if lock_token is not None:
+            reply = self.r.eval("""
+if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[1] then
+  return 0
+end
+redis.call('DEL', unpack(KEYS))
+return 1
+""", len(keys), *keys, lock_token)
+            if reply != 1:
+                raise LockLostError(org, sup, simple)
+            return True
         try:
-            # DEL returns number of keys removed
             self.r.delete(*keys)
             return True
         except redis.RedisError as e:
@@ -2722,8 +3045,8 @@ return generation
 
         Writes ``RK.meta_namespace_deletion_intent``: a JSON string
         ``{"intent_id": ..., "started_at_ms": ...}`` without a TTL, which
-        dataisland-core reads to refuse a lake mid-teardown; the SDK's own
-        readers and writers do not read it. :meth:`delete_super_table`
+        dataisland-core reads to refuse a lake mid-teardown. Native commits,
+        mirror publication and receipt claims also check it. :meth:`delete_super_table`
         removes it, with the root, as its last step. Redis errors propagate.
         """
         intent_id = secrets.token_hex(16)

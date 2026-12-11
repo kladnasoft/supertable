@@ -489,6 +489,26 @@ def meta_mirrors(org: str, sup: str) -> str:
     )
 
 
+def meta_parquet_manifest(org: str, sup: str, simple: str) -> str:
+    return f"{meta_mirrors(org, sup)}:parquet:{_safe('simple', simple)}"
+
+
+def meta_parquet_generation(org: str, sup: str, simple: str, generation: str) -> str:
+    return f"{meta_parquet_manifest(org, sup, simple)}:generation:{_safe('generation', generation)}"
+
+
+def meta_table_deletion_intent(org: str, sup: str, simple: str) -> str:
+    return f"{meta_namespace_deletion_intent(org, sup)}:table:{_safe('simple', simple)}"
+
+
+def meta_operation_generation(org: str, sup: str, simple: str) -> str:
+    return f"{meta_root(org, sup)}:operations:{_safe('simple', simple)}:generation"
+
+
+def meta_operation_receipt(org: str, sup: str, simple: str, operation_id: str) -> str:
+    return f"{meta_root(org, sup)}:operations:{_safe('simple', simple)}:receipt:{_safe('operation_id', operation_id)}"
+
+
 def meta_namespace_deletion_intent(org: str, sup: str) -> str:
     """Tombstone marking a supertable as being deleted (STRING).
 

@@ -16,12 +16,12 @@ from supertable.odata.row_identity import (
 )
 from supertable.rbac.access_control import (
     check_meta_access,
+    granted_table_names,
     resolve_role_access_context,
     resolve_table_policy,
     visible_columns_for_policy,
 )
 from supertable.rbac.permissions import Permission
-from supertable.rbac.row_column_security import normalize_allowed_columns
 from supertable.redis_catalog import RedisCatalog
 from supertable import redis_keys as RK
 
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 # Small in-process cache to de-duplicate bursty reflection calls.
-_SUPER_META_CACHE: Dict[str, Tuple[int, float, Dict[str, Any]]] = {}
+_SUPER_META_CACHE: Dict[str, Tuple[int, float, dict, Dict[str, Any]]] = {}
 _SUPER_META_CACHE_LOCK = threading.Lock()
 
 def _super_meta_cache_ttl_s() -> float:
@@ -305,6 +305,10 @@ class MetaReader:
 
         return result
 
+    def _visible_tables(self, role_tables: dict) -> List[str]:
+        tables = self._get_all_tables()
+        return granted_table_names(role_tables, tables) if isinstance(role_tables, dict) else tables
+
     def get_table_schema(self, table_name: str, role_name: str) -> Optional[List[Dict[str, Any]]]:
             """Schema of one named table.
 
@@ -314,18 +318,19 @@ class MetaReader:
             exceptions to 403 returned 200 with an empty body instead, and
             the client read a denial as an absence.
             """
-            check_meta_access(
+            role_tables = check_meta_access(
                 super_name=self.super_table.super_name,
                 organization=self.super_table.organization,
                 role_name=role_name,
                 table_name=self._meta_scope(table_name),
+                return_policy=True,
             )
 
             schema_items: Set[Tuple[str, Any]] = set()
 
             if table_name == self.super_table.super_name:
                 # Aggregate schema across all simple tables (prefer Redis leaf payload; fallback to storage).
-                tables = self._get_all_tables()
+                tables = self._visible_tables(role_tables)
                 leaf_keys: List[str] = [
                     RK.meta_leaf(self.super_table.organization, self.super_table.super_name, t)
                     for t in tables
@@ -388,8 +393,7 @@ class MetaReader:
 
         * it is one table, not the lake's aggregate (``table_name`` equal to
           the SuperTable's name), whose tables each count their own rowids;
-        * the role's policy covers it: no entry, or ``access: deny``, leaves
-          it out, though :meth:`get_tables` lists a denied table;
+        * the role's policy covers it and allows access;
         * it exists and is not a linked share, whose rows and rowids are the
           provider lake's;
         * its snapshot proves the rowid contract (``verify_stable_identity``:
@@ -449,26 +453,11 @@ class MetaReader:
         schema = _schema_to_dict(snapshot.get("schema", {}))
         if not verify_stable_identity(snapshot) or not identity_column_present(schema):
             return None
-        # Read the policy as the SQL read path does: normalize_allowed_columns
-        # takes ``columns`` None or absent as every column. ``exclude_columns``
-        # None excludes none, as in check_read_access. visible_columns_for_policy
-        # iterates both as stored, so a role holding None raised TypeError and
-        # failed its whole feed. A ``columns`` the normalizer refuses
-        # (ValueError), or an ``exclude_columns`` that is not a list, such as a
-        # string visible_columns_for_policy would read letter by letter, leaves
-        # the table out.
-        exclude_columns = entry.get("exclude_columns") or []
-        if not isinstance(exclude_columns, (list, tuple, set)):
-            return None
         try:
-            policy = {
-                "columns": normalize_allowed_columns(entry.get("columns")),
-                "exclude_columns": exclude_columns,
-            }
-            if not visible_columns_for_policy(policy, [ROWID_COLUMN]):
+            if not visible_columns_for_policy(entry, [ROWID_COLUMN]):
                 return None
             visible = visible_columns_for_policy(
-                policy, [name for name in schema if not _is_system_column(str(name))],
+                entry, [name for name in schema if not _is_system_column(str(name))],
             )
         except (PermissionError, ValueError):
             return None
@@ -487,7 +476,7 @@ class MetaReader:
             super_name=self.super_table.super_name,
             organization=self.super_table.organization,
             role_name=role_name,
-            table_name=self._meta_scope(table_name),
+            table_name=table_name,
         )
 
         try:
@@ -517,11 +506,12 @@ class MetaReader:
         stats endpoint is the difference between "you may not ask" and "the
         answer is nothing".
         """
-        check_meta_access(
+        role_tables = check_meta_access(
             super_name=self.super_table.super_name,
             organization=self.super_table.organization,
             role_name=role_name,
             table_name=self._meta_scope(table_name),
+            return_policy=True,
         )
 
         keys_to_remove = {"previous_snapshot", "schema", "location"}
@@ -529,7 +519,7 @@ class MetaReader:
 
         if table_name == self.super_table.super_name:
             # Get all tables and their stats
-            tables = self._get_all_tables()
+            tables = self._visible_tables(role_tables)
             for table in tables:
                 try:
                     st = SimpleTable(
@@ -567,7 +557,7 @@ class MetaReader:
         # which callers reasonably read as "no such SuperTable" — so a role
         # without META on a lake was told the lake did not exist, and any
         # caller that treated None as 404 reported the wrong thing.
-        check_meta_access(
+        role_tables = check_meta_access(
             super_name=self.super_table.super_name,
             organization=self.super_table.organization,
             role_name=role_name,
@@ -575,6 +565,7 @@ class MetaReader:
             # from every table via _get_all_tables(), so a lake-wide grant is
             # the honest requirement. See _meta_scope.
             table_name="*",
+            return_policy=True,
         )
 
         t_access = time.perf_counter()
@@ -590,8 +581,8 @@ class MetaReader:
             with _SUPER_META_CACHE_LOCK:
                 cached = _SUPER_META_CACHE.get(cache_key)
             if cached is not None:
-                cached_version, expires_at, cached_result = cached
-                if cached_version == root_version and now < expires_at:
+                cached_version, expires_at, cached_policy, cached_result = cached
+                if cached_version == root_version and now < expires_at and cached_policy == role_tables:
                     t_end = time.perf_counter()
                     if debug_timings:
                         logger.info(
@@ -613,7 +604,7 @@ class MetaReader:
                     return cached_result
 
         # Get all tables from Redis
-        tables = self._get_all_tables()
+        tables = self._visible_tables(role_tables)
         t_scan = time.perf_counter()
 
         # Best-effort bulk fetch leaf metadata in one Redis roundtrip.
@@ -705,11 +696,12 @@ class MetaReader:
             }
         }
 
-        # Store in burst cache keyed by root version.
+        # Scope cached aggregate metadata to the role policy as well as the
+        # root version. A policy update need not change the root version.
         if ttl_s > 0:
             expires_at = time.monotonic() + ttl_s
             with _SUPER_META_CACHE_LOCK:
-                _SUPER_META_CACHE[cache_key] = (root_version, expires_at, result)
+                _SUPER_META_CACHE[cache_key] = (root_version, expires_at, role_tables, result)
 
         t_end = time.perf_counter()
         if debug_timings:

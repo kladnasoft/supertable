@@ -1328,7 +1328,7 @@ class TestMetaScope:
         _wire_catalog_scan(reader.catalog)
 
         def only_the_sales_table(super_name, organization, role_name,
-                                 table_name):
+                                 table_name, *, return_policy=False):
             if table_name != "sales":
                 raise PermissionError("no wildcard grant")
         mock_check.side_effect = only_the_sales_table

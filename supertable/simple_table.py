@@ -6,10 +6,11 @@ import os
 from datetime import datetime
 
 from supertable.config.defaults import logger
-from supertable.errors import TableNotFoundError
-from supertable.redis_catalog import RedisCatalog
+from supertable.errors import LockLostError, TableNotFoundError
+from supertable.redis_catalog import RedisCatalog, ReplicaBootstrapRefused
 from supertable.super_table import SuperTable
 from supertable.utils.helper import collect_schema, fold_column_name, generate_filename
+from supertable.legacy_columns import NAMES_CHECKED_KEY, UNCHECKED_FILES_KEY
 from supertable.utils.profiler import Profiler, get_null_profiler
 import json
 from typing import Any, Dict, List, Optional
@@ -470,6 +471,8 @@ class SimpleTable:
           * Otherwise, create folders and bootstrap an initial empty snapshot and leaf pointer.
         """
 
+        org, sup = self.super_table.organization, self.super_table.super_name
+
         # First-time initialization: ensure directories in storage (best-effort)
         for p in (self.simple_dir, self.data_dir, self.snapshot_dir):
             try:
@@ -497,7 +500,6 @@ class SimpleTable:
         # ahead of its commit (``at_first_commit``), and this is for a caller
         # that makes one.
         now_ms = int(datetime.now().timestamp() * 1000)
-        org, sup = self.super_table.organization, self.super_table.super_name
         self.created_snapshot_path = None
         create = getattr(self.catalog, "create_leaf_if_absent", None)
         try:
@@ -509,6 +511,12 @@ class SimpleTable:
             # A catalog put together without its scripts (a stand-in): it has
             # the call and cannot make it.  Stored as before, below.
             created = None
+        except ReplicaBootstrapRefused:
+            try:
+                self.storage.delete(new_simple_path)
+            except Exception as error:
+                logger.warning(f"Could not remove unpublished snapshot {new_simple_path}: {error}")
+            raise
         if created is True:
             self.created_snapshot_path = new_simple_path
             return
@@ -570,17 +578,21 @@ class SimpleTable:
         # with the table and its pointer still in place.
         from supertable.mirroring.mirror_formats import MirrorFormats
 
-        mirrored = MirrorFormats.remove_table(self.super_table, self.simple_name)
-        if mirrored:
-            logger.info(f"Deleted Table (mirrors): {self.simple_name} ({mirrored} object(s) removed)")
-        removed = self.storage.delete_tree(simple_table_folder)
-
-        # Storage is provably gone — only now is it safe to drop the pointer.
-        self.catalog.delete_simple_table(
-            self.super_table.organization,
-            self.super_table.super_name,
-            self.simple_name,
-        )
+        org, sup = self.super_table.organization, self.super_table.super_name
+        token = self.catalog.acquire_simple_lock(org, sup, self.simple_name, ttl_s=30, timeout_s=60)
+        if not token:
+            raise TimeoutError(f"Could not acquire lock for simple '{self.simple_name}'")
+        try:
+            mirrored = MirrorFormats.remove_table(self.super_table, self.simple_name,
+                                                   publication=(self.catalog, token))
+            if mirrored:
+                logger.info(f"Deleted Table (mirrors): {self.simple_name} ({mirrored} object(s) removed)")
+            if not self.catalog.verify_simple_lock(org, sup, self.simple_name, token):
+                raise LockLostError(org, sup, self.simple_name)
+            removed = self.storage.delete_tree(simple_table_folder)
+            self.catalog.delete_simple_table(org, sup, self.simple_name, lock_token=token)
+        finally:
+            self.catalog.release_simple_lock(org, sup, self.simple_name, token)
 
         logger.info(
             f"Deleted Table (storage): {simple_table_folder} ({removed} object(s) removed)"
@@ -712,7 +724,7 @@ class SimpleTable:
 
     def update(self, new_resources, sunset_files, model_df, last_snapshot=None, last_snapshot_path=None, lineage=None, profiler: Optional[Profiler] = None,
                keep_columns: bool = False, placed: Optional[Dict[str, Any]] = None,
-               files_columns: Optional[FilesColumns] = None):
+               files_columns: Optional[FilesColumns] = None, unchecked_name_files=None):
         """
         Build and write a new heavy snapshot on storage.
         Returns: (snapshot_dict, snapshot_path)
@@ -786,6 +798,17 @@ class SimpleTable:
         last_simple_table["previous_snapshot"] = last_simple_table_path
         last_simple_table["last_updated_ms"] = int(datetime.now().timestamp() * 1000)
         last_simple_table["snapshot_version"] = int(last_simple_table.get("snapshot_version", 0)) + 1
+        version = last_simple_table["snapshot_version"]
+        from supertable import __version__
+
+        last_simple_table["written_by"] = {"version": __version__, "snapshot_version": version}
+        last_simple_table.pop(UNCHECKED_FILES_KEY, None)
+        if unchecked_name_files is not None:
+            last_simple_table[NAMES_CHECKED_KEY] = version
+            if unchecked_name_files:
+                last_simple_table[UNCHECKED_FILES_KEY] = sorted(unchecked_name_files)
+        else:
+            last_simple_table.pop(NAMES_CHECKED_KEY, None)
 
         # Schema policy: only "update" callers (those that supply a model_df)
         # may change the snapshot schema.  Delete-only writers pass

@@ -283,7 +283,7 @@ def _replayed(storage, log_dir: str, versions: List[int]) -> Optional[Dict[str, 
 
 
 def _the_mirror_as_it_is(storage, base: str, log_dir: str, stable_id: str,
-                         whole: bool = False) -> Tuple[Dict[str, Any], bool]:
+                         whole: bool = False, snapshot_version: int = 0) -> Tuple[Dict[str, Any], bool]:
     """The record of the mirror in *base*, and whether its folder is to be
     looked through for copies no commit names.
 
@@ -301,6 +301,7 @@ def _the_mirror_as_it_is(storage, base: str, log_dir: str, stable_id: str,
     names: Optional[List[str]] = None
     if state is not None:
         version = state["version"]
+        missed_snapshot = not mirror_common.record_follows(state, snapshot_version)
         if version < 0 or not storage.exists(_commit_path(log_dir, version)):
             logger.warning(f"[mirror][delta] {base}: the record names commit {version}, which is not in the log")
             state = None
@@ -310,13 +311,16 @@ def _the_mirror_as_it_is(storage, base: str, log_dir: str, stable_id: str,
             logger.warning(f"[mirror][delta] {base}: the log has a commit after the record's ({version}); "
                            f"the record is worked out from the log")
             state = None
-        elif whole:
+        elif whole or missed_snapshot:
             names = mirror_common.names_in(storage, log_dir)
-            if _commits_in(names) != list(range(version + 1)):
-                logger.warning(f"[mirror][delta] {base}: commits are missing from the log before {version}")
+            commits = _commits_in(names)
+            if commits != list(range(version + 1)):
+                reason = ("the log holds unrecorded commits" if any(commit > version for commit in commits)
+                          else "commits are missing from the log")
+                logger.warning(f"[mirror][delta] {base}: {reason} at recorded version {version}")
                 state = None
         if state is not None:
-            return state, False
+            return state, missed_snapshot
 
     if names is None:
         names = mirror_common.names_in(storage, log_dir)
@@ -380,6 +384,7 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
     options = mirror_common.handed(simple_snapshot)
     footers = options.get("footers")
     files = mirror_common.wanted(simple_snapshot)
+    snapshot_version = int(simple_snapshot.get("snapshot_version", 0) or 0)
 
     stable_id = (
         simple_snapshot.get("delta_meta_id")
@@ -387,7 +392,8 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
         or _stable_table_id(super_table.organization, super_table.super_name, table_name)
     )
     state, look = _the_mirror_as_it_is(
-        storage, base, log_dir, str(stable_id), whole=bool(options.get("tidy")))
+        storage, base, log_dir, str(stable_id), whole=bool(options.get("tidy")),
+        snapshot_version=snapshot_version)
     had: Dict[str, List[Any]] = state["files"]
     first = state["version"] < 0
     if first and not files:
@@ -425,11 +431,11 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
     tidy = bool(look or options.get("tidy"))
 
     if not (to_add or to_remove or new_columns or new_protocol):
-        if taken.learned:
-            state.update(shapes=taken.shapes, files=holds, left_out=left)
-            mirror_common.write_state(storage, base, state)
         if tidy:
             _tidy(storage, files_dir, holds, files)
+        if mirror_common.record_snapshot(state, snapshot_version) or taken.learned:
+            state.update(shapes=taken.shapes, files=holds, left_out=left)
+            mirror_common.write_state(storage, base, state)
         logger.info(f"[mirror][delta] '{table_name}': nothing changed since commit {state['version']}; no commit")
         return
 
@@ -535,8 +541,8 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
         shapes=taken.shapes,
         files=holds,
         left_out=left,
-        snapshot_version=int(simple_snapshot.get("snapshot_version", 0) or 0),
     )
+    mirror_common.record_snapshot(state, snapshot_version)
     mirror_common.write_state(storage, base, state)
 
     # After the commit: until it is in, the commit before it names them.

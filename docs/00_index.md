@@ -32,6 +32,7 @@ These pages describe the active Python source tree at revision `5fe87d0`, review
 | [14 — Monitoring](14_monitoring.md) | Metrics, queues, partitions and quality scheduling. |
 | [15 — Python SDK](15_python_sdk.md) | Installation, complete write/read example and API usage. |
 | [16 — Redis layout](16_redis_layout.md) | Key namespaces, data types and key builders. |
+| [17 — Upgrading mixed-version lakes](17_releases_of_two_ages.md) | Upgrade order, older file formats, and recovery after partial publication. |
 | [TODO — Implementation gaps](TODO.md) | Code-supported limitations and concrete areas requiring follow-up. |
 
 ## Reading conventions

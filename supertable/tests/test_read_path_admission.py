@@ -167,29 +167,24 @@ def test_show_stats_has_no_ast_to_hand_over():
     assert classify_query("SHOW STATS orders", SUPER).parsed is None
 
 
-def test_sqlparser_accepts_a_handed_over_ast_without_reparsing():
-    import sqlglot
+def test_sqlparser_accepts_a_handed_over_ast_without_reparsing(monkeypatch):
     from supertable.utils import sql_parser as sp
 
     sql = "SELECT a FROM orders WHERE id IN (1, 2, 3)"
     ast = classify_query(sql, SUPER).parsed
 
     calls = []
-    original = sp.sqlglot.parse_one
+    original = sp.normalize_and_parse
 
     def counted(*a, **k):
         calls.append(a[0] if a else None)
         return original(*a, **k)
 
-    sp.sqlglot.parse_one = counted
-    try:
-        handed = sp.SQLParser(super_name=SUPER, query=sql, dialect="duckdb",
-                              parsed=ast)
-        assert not calls, "a handed-over AST must not be re-parsed"
-        fresh = sp.SQLParser(super_name=SUPER, query=sql, dialect="duckdb")
-        assert calls, "without one, it must parse"
-    finally:
-        sp.sqlglot.parse_one = original
+    monkeypatch.setattr(sp, "normalize_and_parse", counted)
+    handed = sp.SQLParser(super_name=SUPER, query=sql, dialect="duckdb", parsed=ast)
+    assert not calls, "a handed-over AST must not be re-parsed"
+    fresh = sp.SQLParser(super_name=SUPER, query=sql, dialect="duckdb")
+    assert calls, "without one, it must parse"
 
     # Same answers either way — the reuse must be invisible.
     assert ([(t.super_name, t.simple_name) for t in handed.get_physical_tables()]

@@ -122,27 +122,20 @@ class TestTheEstimatorKeepsTheSnapshotItListedFrom:
         assert estimator.resolved_snapshots == {
             (_SUPER, "orders"): orders, (_SUPER, "lines"): lines}
 
-    def test_files_listed_from_two_snapshots_keep_none(self):
-        """Two leaves answer to one table name; their files are merged into one
-        reflection and no single snapshot describes it. Nothing is kept, and
-        the reader asks the catalog as it did before."""
+    def test_listed_files_and_controls_use_the_exact_named_snapshot(self):
+        ours = _snapshot(3, ["a.parquet"])
         estimator, reflection = _estimate([
-            _leaf_item("orders", _snapshot(3, ["a.parquet"])),
+            _leaf_item("orders", ours),
             _leaf_item("ORDERS", _snapshot(4, ["b.parquet"], tombstone=["dv.parquet"])),
         ])
-        assert len(reflection.supers[0].files) == 2
-        assert estimator.resolved_snapshots == {}
-
-    def test_files_listed_from_another_table_s_snapshot_keep_none(self):
-        """The legacy branch: a table named like its SuperTable is given the
-        files of the other tables. With one other table that is a single
-        snapshot, but not this table's, so it is not kept as this table's."""
-        estimator, reflection = _estimate(
-            [_leaf_item("orders", _snapshot(3, ["a.parquet"], tombstone=["dv.parquet"]))],
-            query=f"SELECT * FROM {_SUPER}")
-        assert reflection.supers[0].simple_name == _SUPER
         assert len(reflection.supers[0].files) == 1
-        assert estimator.resolved_snapshots == {}
+        assert estimator.resolved_snapshots == {(_SUPER, "orders"): ours}
+
+    def test_name_of_the_lake_cannot_resolve_to_another_tables_snapshot(self):
+        with pytest.raises(RuntimeError, match="No snapshots selected"):
+            _estimate(
+                [_leaf_item("orders", _snapshot(3, ["a.parquet"], tombstone=["dv.parquet"]))],
+                query=f"SELECT * FROM {_SUPER}")
 
     def test_a_second_estimate_does_not_hand_out_the_first_ones_snapshots(self):
         catalog = MagicMock()

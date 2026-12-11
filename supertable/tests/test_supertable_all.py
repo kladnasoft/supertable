@@ -703,6 +703,7 @@ class TestSimpleTableDelete:
 
         mock_catalog = MagicMock()
         mock_catalog.leaf_exists.return_value = True
+        mock_catalog.acquire_simple_lock.return_value = "lease"
         mock_catalog_cls.return_value = mock_catalog
 
         store = FakeObjectStore().seed(
@@ -719,7 +720,7 @@ class TestSimpleTableDelete:
 
         mock_access.assert_called_once()
         assert store.keys() == []
-        mock_catalog.delete_simple_table.assert_called_once_with("org", "super", "del_table")
+        mock_catalog.delete_simple_table.assert_called_once_with("org", "super", "del_table", lock_token="lease")
 
     @patch("supertable.simple_table.RedisCatalog")
     @patch("supertable.simple_table.check_write_access")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from enum import Enum
 from typing import Optional, Tuple, Any, List, Dict
 
@@ -22,12 +23,14 @@ from supertable.plan_extender import extend_execution_plan
 from supertable.engine.plan_stats import PlanStats
 from supertable.rbac.access_control import restrict_read_access  # noqa: F401
 
-from supertable.engine.data_estimator import DataEstimator
+from supertable.engine.data_estimator import DataEstimator, share_markers_a_read_does_not_take
 from supertable.engine.executor import Executor
 from supertable.engine.engine_enum import Engine as engine
 from supertable.data_classes import TombstoneDef, RbacViewDef
+from supertable.processing import tombstone_parts
 from supertable.redis_catalog import RedisCatalog
 from supertable.system_query import classify_query, CommandKind, admit_row_predicate
+from supertable.utils.helper import fold_column_name
 
 # The catalog as the library defines it.  The check that a query's tables exist
 # is made on one read of the catalog only where the catalog is this class
@@ -39,11 +42,6 @@ _CATALOG_AS_DEFINED = RedisCatalog
 class Status(Enum):
     OK = "ok"
     ERROR = "error"
-
-
-from collections import defaultdict
-from typing import List, Tuple
-
 
 
 class ReadAccessUnavailable(RuntimeError):
@@ -98,21 +96,54 @@ def _narrow_to_the_shares_columns(rbac_views: dict, alias: str, share_columns) -
     ``PermissionError`` when no column is left: the caller fails the read.
     """
     from supertable.rbac.row_column_security import normalize_allowed_columns
-    from supertable.utils.helper import fold_column_name
 
     allowed = normalize_allowed_columns(share_columns)
     if allowed == ["*"]:
         return
     existing = rbac_views.get(alias)
-    if existing is not None and list(existing.allowed_columns) != ["*"]:
-        shared = {fold_column_name(str(name)) for name in allowed}
-        allowed = [name for name in existing.allowed_columns if fold_column_name(str(name)) in shared]
+    if existing is not None:
+        if existing.allowed_columns != ["*"]:
+            shared = {fold_column_name(name) for name in allowed}
+            allowed = [name for name in existing.allowed_columns if fold_column_name(name) in shared]
+        exclusions = {fold_column_name(name) for name in existing.excluded_columns}
+        allowed = [name for name in allowed if fold_column_name(name) not in exclusions]
     if not allowed:
         raise PermissionError("no column may be read under the share's column list")
     if existing is not None:
         existing.allowed_columns = allowed
     else:
         rbac_views[alias] = RbacViewDef(allowed_columns=allowed, where_clause="")
+
+
+def _apply_share_policy(rbac_views: dict, table, snapshot, misplaced_markers) -> None:
+    """Apply the share restrictions carried by the snapshot being read."""
+    try:
+        if misplaced_markers:
+            raise ValueError(
+                "its catalog entry carries " + "; ".join(misplaced_markers) + ". A read takes a "
+                "share's row filter and column list from the table's snapshot alone"
+            )
+        if not isinstance(snapshot, dict):
+            return
+        columns = snapshot.get("_allowed_columns")
+        if columns is not None:
+            from supertable.legacy_columns import warn_legacy_share_columns
+
+            warn_legacy_share_columns(table.super_name, table.simple_name)
+            _narrow_to_the_shares_columns(rbac_views, table.alias, columns)
+        row_filter = snapshot.get("_row_filter")
+        if row_filter is not None and row_filter != "":
+            predicate = admit_row_predicate(row_filter)
+            view = rbac_views.get(table.alias)
+            if view is None:
+                rbac_views[table.alias] = RbacViewDef(where_clause=predicate)
+            else:
+                view.where_clause = f"({view.where_clause}) AND ({predicate})" if view.where_clause else predicate
+    except Exception as error:
+        raise ShareFilterUnavailable(
+            f"cannot establish the share row filter for "
+            f"{table.super_name}.{table.simple_name}: {error}"
+        ) from error
 
 
 class DataReader:
@@ -144,9 +175,6 @@ class DataReader:
         self.query_plan_manager: Optional[QueryPlanManager] = None
 
         self._log_ctx = ""
-        # Set by stream(); when present, execute() hands back an open Arrow
-        # reader through it instead of a materialised frame.
-        self._stream_out: Optional[Dict[str, Any]] = None
 
     def _lp(self, msg: str) -> str:
         return f"{self._log_ctx}{msg}"
@@ -275,30 +303,13 @@ class DataReader:
             return None
         return targets, by_lake
 
-    def _resolve_latest_stats_file(
-        self, super_name: str, simple_name: str,
-    ) -> Optional[str]:
-        """Return the ``stats_file`` pointer of the table's latest snapshot.
-
-        Prefers the leaf payload (already in Redis); falls back to reading the
-        snapshot JSON from storage. ``None`` when the table has no stats artifact
-        yet (never written, or written before stats existed).
-        """
-        catalog = RedisCatalog()
-        leaf = catalog.get_leaf(self.organization, super_name, simple_name)
-        if not isinstance(leaf, dict):
-            return None
-        payload = leaf.get("payload")
-        if isinstance(payload, dict) and payload.get("stats_file"):
-            return payload["stats_file"]
-        path = leaf.get("path")
-        if not path:
-            return None
-        from supertable.super_table import SuperTable
-        snapshot = SuperTable(
-            super_name, self.organization, create_if_missing=False,
-        ).read_simple_table_snapshot(path)
-        return snapshot.get("stats_file") if isinstance(snapshot, dict) else None
+    def _resolve_stats_snapshot(self, super_name: str, simple_name: str):
+        """Resolve statistics and share policy from the same catalog entry."""
+        leaf = RedisCatalog().get_leaf(self.organization, super_name, simple_name)
+        snapshot = self._snapshot_from_leaf(
+            leaf, super_name,
+        ) if isinstance(leaf, dict) and leaf.get("path") else {}
+        return snapshot, share_markers_a_read_does_not_take(leaf, snapshot)
 
     def _resolve_snapshot(
         self, catalog: RedisCatalog, super_name: str, simple_name: str,
@@ -329,7 +340,11 @@ class DataReader:
         caller depends on it: the alternative to *knowing* the deletion vector
         is refusing the read, not serving the table without one.
         """
-        leaf = catalog.get_leaf(self.organization, super_name, simple_name)
+        return self._snapshot_from_leaf(
+            catalog.get_leaf(self.organization, super_name, simple_name), super_name,
+        )
+
+    def _snapshot_from_leaf(self, leaf, super_name: str) -> Dict[str, Any]:
         if not isinstance(leaf, dict):
             return {}
 
@@ -352,28 +367,7 @@ class DataReader:
     def _execute_show_stats(
         self, command, role_name: str,
     ) -> Tuple[pl.DataFrame, Status, Optional[str]]:
-        """Return a table's latest statistics parquet, masked to the role.
-
-        Reads-never-create and RBAC are enforced — the same gates a SELECT hits,
-        now including the **column** mask. When the table exists but has no
-        stats artifact yet, an empty frame with the stats schema columns is
-        returned (success, not error).
-
-        WHY THE COLUMN MASK MATTERS HERE
-
-        A statistics row carries a column's min, max and null count. Returning
-        every row to a role that may not read every column disclosed the
-        contents of masked columns by another route: a role denied
-        ``SELECT salary`` still learned ``min=50000, max=250000`` from
-        ``SHOW STATS`` — which on a two-row table is the salaries themselves,
-        and on any table is the range and the null count (AUDIT_BUGS M9).
-
-        Only the table gate used to run here, because ``columns=[]`` means "all
-        columns" and that deliberately skips column-level validation. That is
-        right for *admission* — SHOW STATS names no columns, so there is nothing
-        to refuse up front — but it left the output unfiltered. The role's
-        allowed set is applied to the rows instead.
-        """
+        """Return the snapshot's statistics under the role and share policy."""
         from supertable.data_classes import TableDefinition
         from supertable.processing import load_stats, STATS_SCHEMA
 
@@ -390,7 +384,7 @@ class DataReader:
         try:
             self._assert_targets_exist([td])
         except (SuperTableNotFoundError, TableNotFoundError) as e:
-            logger.warning(self._lp(f"[show-stats] target missing: {e}"))
+            logger.warning(f"[show-stats] target missing: {e}")
             return pl.DataFrame(), Status.ERROR, str(e)
 
         # RBAC. Raises PermissionError if the role cannot read the table at all;
@@ -405,10 +399,13 @@ class DataReader:
         )
 
         try:
-            stats_file = self._resolve_latest_stats_file(super_name, simple_name)
+            snapshot, misplaced_markers = self._resolve_stats_snapshot(super_name, simple_name)
+            _apply_share_policy(rbac_views, td, snapshot, misplaced_markers)
+            rows_hidden = bool(tombstone_parts(snapshot.get("tombstone")))
+            stats_file = snapshot.get("stats_file")
             stats_df = load_stats(stats_file, allow_cache=True) if stats_file else None
         except Exception as e:
-            logger.error(self._lp(f"[show-stats] failed to load stats: {e}"))
+            logger.error(f"[show-stats] failed to load stats: {e}")
             return pl.DataFrame(), Status.ERROR, str(e)
 
         if stats_df is None:
@@ -416,7 +413,7 @@ class DataReader:
 
         view = rbac_views.get(td.alias)
         stats_df = self._mask_stats_columns(stats_df, view)
-        stats_df = self._mask_stats_bounds(stats_df, view)
+        stats_df = self._mask_stats_bounds(stats_df, view, rows_hidden=rows_hidden)
         return stats_df, Status.OK, None
 
     #: The statistics columns that carry literal values out of the data. A
@@ -428,7 +425,9 @@ class DataReader:
     )
 
     @classmethod
-    def _mask_stats_bounds(cls, stats_df: pl.DataFrame, rbac_view) -> pl.DataFrame:
+    def _mask_stats_bounds(
+        cls, stats_df: pl.DataFrame, rbac_view, *, rows_hidden: bool = False,
+    ) -> pl.DataFrame:
         """Null the min/max values when the role has a row filter.
 
         A column mask is not enough on its own. Statistics describe every row in
@@ -449,7 +448,7 @@ class DataReader:
         answer to a different question than "what are they".
         """
         where_clause = (getattr(rbac_view, "where_clause", "") or "").strip()
-        if not where_clause:
+        if not where_clause and not rows_hidden:
             return stats_df
         present = [c for c in cls._STATS_VALUE_COLUMNS if c in stats_df.columns]
         if not present:
@@ -460,31 +459,50 @@ class DataReader:
 
     @staticmethod
     def _mask_stats_columns(stats_df: pl.DataFrame, rbac_view) -> pl.DataFrame:
-        """Drop statistics rows for columns the role may not read.
-
-        Returns *stats_df* unchanged for an unrestricted role (no view, or a
-        ``["*"]`` grant), so the common case costs nothing.
-
-        Matched case-insensitively, the way ``_requested_columns_denied`` does:
-        a grant written ``Salary`` must mask a parquet column named ``salary``,
-        or the mask is defeated by spelling.
-
-        System columns (``__rowid__``, ``__timestamp__``) fall out of a
-        restricted role's result for free — they are never in a role's grant —
-        which matches the read path, where they are stripped from every query.
-        """
-        allowed = getattr(rbac_view, "allowed_columns", None)
-        if not allowed or "*" in allowed:
+        """Mask each statistics leaf by its owning top-level column."""
+        if rbac_view is None:
             return stats_df
-        if "column_name" not in stats_df.columns:
-            # No column to mask on. Refuse rather than return rows whose
-            # per-column identity cannot be established.
+        allowed = rbac_view.allowed_columns
+        excluded = getattr(rbac_view, "excluded_columns", None) or []
+        if allowed == ["*"] and not excluded:
+            return stats_df
+        if not allowed or "column_name" not in stats_df.columns:
             return stats_df.clear()
 
-        permitted = {str(c).casefold() for c in allowed}
-        return stats_df.filter(
-            pl.col("column_name").cast(pl.Utf8).str.to_lowercase().is_in(list(permitted))
-        )
+        from supertable.processing import columns_shown_by_statistics
+
+        shown = columns_shown_by_statistics(stats_df)
+        if shown is None:
+            return stats_df.clear()
+        permitted = None if allowed == ["*"] else {fold_column_name(c) for c in allowed}
+        excluded_names = {fold_column_name(c) for c in excluded}
+
+        def visible(name):
+            return name not in excluded_names and (permitted is None or name in permitted)
+
+        selected = set()
+        withheld = set()
+        for owner, leaves in shown.columns.items():
+            (selected if visible(owner) else withheld).update(leaves)
+        for name, leaves in shown.dotted.items():
+            owners = [name, *(name[:i] for i, char in enumerate(name) if char == ".")]
+            (selected if all(map(visible, owners)) else withheld).update(leaves)
+        selected.difference_update(withheld)
+        if not selected:
+            return stats_df.clear()
+
+        withheld_names = {name for name, _ in withheld}
+        whole = sorted({name for name, _ in selected if name not in withheld_names})
+        name_column = pl.col("column_name")
+        checks = [name_column.is_in(whole)]
+        if "exact_type" in stats_df.columns:
+            by_name = defaultdict(list)
+            for name, exact in selected:
+                if name in withheld_names:
+                    by_name[name].append(exact or "")
+            for name, exact in by_name.items():
+                checks.append((name_column == name) & pl.col("exact_type").fill_null("").is_in(exact))
+        return stats_df.filter(pl.any_horizontal(checks))
 
     def execute(
         self,
@@ -509,10 +527,23 @@ class DataReader:
         statement the engine is sent, not on the query's text (see
         ``query_sql``).  ``EXPLAIN`` and ``SHOW STATS`` take none.
         """
+        return self._run(role_name, engine, fullscan, row_cap)
+
+    def _run(
+        self,
+        role_name: str,
+        engine: engine,
+        fullscan: bool,
+        row_cap: Optional[int] = None,
+        *,
+        stream_request: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[pl.DataFrame, Status, Optional[str]]:
         status = Status.ERROR
         message: Optional[str] = None
-        self.timer = Timer()
-        self.plan_stats = PlanStats()
+        timer = self.timer = Timer()
+        plan_stats = self.plan_stats = PlanStats()
+        log_prefix = ""
+        query_plan_manager = None
 
         # Classify into an allowed read-path command. Ordinary SELECTs fall
         # through unchanged; EXPLAIN/SHOW STATS are the two diagnostic
@@ -521,12 +552,13 @@ class DataReader:
         try:
             command = classify_query(self.query, self.super_name)
         except ValueError as e:
-            logger.warning(self._lp(f"rejected query: {e}"))
+            logger.warning(f"rejected query: {e}")
             return pl.DataFrame(), Status.ERROR, str(e)
 
-        # SHOW STATS short-circuits the engine entirely — it returns the raw
-        # statistics artifact, no reflection/estimation/execution.
+        # SHOW STATS applies policy to the stored statistics without an executor.
         if command.kind is CommandKind.SHOW_STATS:
+            if stream_request is not None:
+                return pl.DataFrame(), Status.ERROR, "SHOW STATS cannot be streamed; use execute()."
             return self._execute_show_stats(command, role_name)
 
         # Build the parser from the statement admission judged — the same one
@@ -578,7 +610,7 @@ class DataReader:
         try:
             self._assert_targets_exist(physical_tables)
         except (SuperTableNotFoundError, TableNotFoundError) as e:
-            logger.warning(self._lp(f"target missing: {e}"))
+            logger.warning(f"target missing: {e}")
             return pl.DataFrame(), Status.ERROR, str(e)
 
         # RBAC check — also returns per-alias column/row filter definitions.
@@ -596,7 +628,7 @@ class DataReader:
             executor = Executor(storage=self.storage, organization=self.organization)
 
             # Initialize plan manager and query id/hash (same as before)
-            self.query_plan_manager = QueryPlanManager(
+            query_plan_manager = self.query_plan_manager = QueryPlanManager(
                 super_name=self.super_name,
                 organization=self.organization,
                 current_meta_path="redis://meta/root",
@@ -604,16 +636,18 @@ class DataReader:
             )
             # Stamp the call origin so plan_extender records it on the read
             # monitoring entry (defaults to "api" downstream if unset).
-            self.query_plan_manager.source_type = self.source
-            self._log_ctx = f"[qid={self.query_plan_manager.query_id} qh={self.query_plan_manager.query_hash}] "
-            self.query_plan_manager.original_table = ", ".join(t.simple_name for t in physical_tables) if physical_tables else ""
+            query_plan_manager.source_type = self.source
+            log_prefix = self._log_ctx = (
+                f"[qid={query_plan_manager.query_id} qh={query_plan_manager.query_hash}] "
+            )
+            query_plan_manager.original_table = ", ".join(t.simple_name for t in physical_tables)
 
             # Derive per-table WHERE constraints so the estimator can prune
             # files via the stats artifact.  Never let this break a read.
             try:
                 predicate_constraints = parser.get_predicate_constraints()
             except Exception as pc_err:
-                logger.debug(self._lp(f"[prune] predicate extraction failed: {pc_err}"))
+                logger.debug(f"{log_prefix}[prune] predicate extraction failed: {pc_err}")
                 predicate_constraints = {}
 
             # The column the query takes its first rows by (ORDER BY column
@@ -623,7 +657,7 @@ class DataReader:
             try:
                 scan_order = parser.get_scan_order()
             except Exception as so_err:
-                logger.debug(self._lp(f"[order] scan order not derived: {so_err}"))
+                logger.debug(f"{log_prefix}[order] scan order not derived: {so_err}")
                 scan_order = {}
             if not isinstance(scan_order, dict):
                 scan_order = {}
@@ -634,13 +668,13 @@ class DataReader:
                 storage=self.storage,
                 tables=physical_tables,
                 predicate_constraints=predicate_constraints,
-                plan_stats=self.plan_stats,
+                plan_stats=plan_stats,
                 fullscan=fullscan,
                 scan_order=scan_order,
             )
             reflection = estimator.estimate()
 
-            logger.info(self._lp(f"[estimate] storage={reflection.storage_type} | files={reflection.total_reflections} | bytes={reflection.reflection_bytes}"))
+            logger.info(f"{log_prefix}[estimate] storage={reflection.storage_type} | files={reflection.total_reflections} | bytes={reflection.reflection_bytes}")
 
             # Wire RBAC column/row filter definitions onto the reflection so
             # executors create filtered views for restricted roles.
@@ -682,10 +716,8 @@ class DataReader:
                     try:
                         payload = pinned.get((td.super_name, td.simple_name))
                         if not isinstance(payload, dict):
-                            # Nothing pinned: an alias the estimator resolved
-                            # no single snapshot for (a CTE name, the legacy
-                            # merged-table branch).  The catalog is asked, as
-                            # it always was.
+                            # A synthetic alias or estimator without a pinned
+                            # snapshot goes through the compatibility lookup.
                             if catalog is None:
                                 catalog = RedisCatalog()
                             payload = self._resolve_snapshot(
@@ -693,22 +725,17 @@ class DataReader:
                             )
                         if isinstance(payload, dict):
                             tomb_path = payload.get("tombstone")
-                            if tomb_path:
+                            parts = tombstone_parts(tomb_path) if tomb_path is not None else ()
+                            if parts:
                                 # Resolve the deletion-vector key exactly like the
                                 # data files (estimator._to_duckdb_path, see
                                 # data_estimator.py:426): the catalog stores a bare
                                 # object key, which DuckDB/Spark cannot read against
                                 # an object store and must be presigned. LOCAL
-                                # storage returns the key unchanged.
-                                # The vector is a list of parts (older
-                                # snapshots hold one string).  EVERY part must
-                                # reach the reader — dropping one resurrects
-                                # exactly the rows it recorded.
-                                _parts = ([tomb_path] if isinstance(tomb_path, str)
-                                          else [x for x in (tomb_path or []) if x])
+                                # storage resolves the key beneath the home.
                                 reflection.tombstone_views[td.alias] = TombstoneDef(
                                     tombstone_path=[
-                                        estimator._to_duckdb_path(x) for x in _parts
+                                        estimator._to_duckdb_path(x) for x in parts
                                     ],
                                     # Bare key (pre-presign) is stable across
                                     # appends → safe deletion-vector cache key.
@@ -716,7 +743,7 @@ class DataReader:
                                     # The same parts, bare, one for each path
                                     # above: what a cached table of an earlier
                                     # version is told apart by.
-                                    parts_key=tuple(_parts),
+                                    parts_key=tuple(parts),
                                 )
                     except Exception as te:
                         # FAIL THE READ. This lookup establishes the deletion
@@ -733,63 +760,9 @@ class DataReader:
                             f"{td.super_name}.{td.simple_name}: {te}"
                         ) from te
 
-                    # Linked-share row filter: the provider may have set a
-                    # row_filter on the share.  Inject it as a synthetic RBAC
-                    # WHERE clause so the executor enforces it automatically.
-                    try:
-                        # Written where a read does not take them from, the
-                        # filter and the column list cannot be applied: the
-                        # read is refused (``share_markers_a_read_does_not_take``).
-                        not_taken = getattr(estimator, "share_markers_not_taken", None)
-                        not_taken = not_taken.get((td.super_name, td.simple_name)) if isinstance(not_taken, dict) else None
-                        if not_taken:
-                            raise ValueError(
-                                "its catalog entry carries " + "; ".join(not_taken) + ". A read takes a "
-                                "share's row filter and column list from the table's snapshot alone")
-                        if isinstance(payload, dict):
-                            # The columns a share lets be read.  Nothing on
-                            # the read path looked at them: ``SELECT *`` over
-                            # a share with a column list returned every
-                            # column.  They are a mask like a role's, and
-                            # narrow what the role may see.
-                            share_columns = payload.get("_allowed_columns")
-                            if share_columns is not None:
-                                _narrow_to_the_shares_columns(reflection.rbac_views, td.alias, share_columns)
-                            share_row_filter = payload.get("_row_filter")
-                            # ``None`` and ``""`` are how a share says it has
-                            # no filter.  Anything else IS a filter and has to
-                            # be one the reader can stand behind: a value that
-                            # is not text (a dict, a list) used to be skipped,
-                            # which served the whole table, and text went into
-                            # the view's WHERE unread, where a second statement
-                            # or a closing parenthesis did what it said.  It is
-                            # admitted first, and what cannot be admitted fails
-                            # the read through the handler below.
-                            if share_row_filter is not None and share_row_filter != "":
-                                share_row_filter = admit_row_predicate(share_row_filter)
-                                existing_rbac = reflection.rbac_views.get(td.alias)
-                                if existing_rbac:
-                                    # Merge: AND the share filter with existing RBAC filter
-                                    if existing_rbac.where_clause:
-                                        existing_rbac.where_clause = f"({existing_rbac.where_clause}) AND ({share_row_filter})"
-                                    else:
-                                        existing_rbac.where_clause = share_row_filter
-                                else:
-                                    reflection.rbac_views[td.alias] = RbacViewDef(
-                                        allowed_columns=["*"],
-                                        where_clause=share_row_filter,
-                                    )
-                    except Exception as rf_err:
-                        # FAIL THE READ, for the same reason and more sharply:
-                        # a share row filter is what keeps one tenant's rows out
-                        # of another's result. Dropping it on an exception
-                        # served the full table. odata/policy.py calls this
-                        # "the one direction this must never fail in" — the
-                        # fingerprint obeyed that; this did not.
-                        raise ShareFilterUnavailable(
-                            f"cannot establish the share row filter for "
-                            f"{td.super_name}.{td.simple_name}: {rf_err}"
-                        ) from rf_err
+                    misplaced = getattr(estimator, "share_markers_not_taken", None)
+                    markers = misplaced.get((td.super_name, td.simple_name)) if isinstance(misplaced, dict) else None
+                    _apply_share_policy(reflection.rbac_views, td, payload, markers)
 
                 # The snapshots have given what they hold.  They are let go
                 # before the query runs rather than kept until it returns: the
@@ -826,48 +799,51 @@ class DataReader:
             # round trip) and prefixed onto the final rewritten query.
             exec_engine = engine
             if command.explain:
+                if (reflection.tombstone_views
+                        or (isinstance(rbac_views, dict) and rbac_views)):
+                    raise PermissionError(
+                        "EXPLAIN is unavailable when a table has row or column restrictions "
+                        "or a deletion vector."
+                    )
                 from supertable.engine.engine_enum import Engine as _EngineEnum
                 exec_engine = _EngineEnum.DUCKDB
-            if self._stream_out is not None:
+            if stream_request is not None:
                 # Streaming shares every step above — RBAC, dedup, share
                 # filters, pruning — and diverges only at the final fetch.
                 # Anything else would make a streamed read a different query
                 # from a buffered one.
-                self._stream_out["handle"] = executor.stream(
+                handle = stream_request["handle"] = executor.stream(
                     reflection=reflection,
                     parser=parser,
-                    query_manager=self.query_plan_manager,
-                    timer=self.timer,
-                    log_prefix=self._lp(""),
+                    query_manager=query_plan_manager,
+                    timer=timer,
+                    log_prefix=log_prefix,
                     engine=exec_engine,
-                    batch_rows=self._stream_out.get("batch_rows", 0),
-                    expose_rowid=self._stream_out.get("expose_rowid", False),
-                    plan_stats=self.plan_stats,
+                    batch_rows=stream_request["batch_rows"],
+                    expose_rowid=stream_request["expose_rowid"],
+                    plan_stats=plan_stats,
+                    explain=command.explain,
+                    explain_options=command.explain_options,
                 )
-                self.timer.capture_and_reset_timing(event="EXECUTING_QUERY")
+                timer.capture_and_reset_timing(event="EXECUTING_QUERY")
 
                 # Monitoring for a streamed read is written when the stream
                 # CLOSES, not here: the row count does not exist yet. Without
                 # this a streaming query would be invisible to monitoring —
                 # exactly the long-running read you most want to see.
-                handle = self._stream_out["handle"]
-                qpm, timer, stats = (self.query_plan_manager, self.timer,
-                                     self.plan_stats)
-                lp = self._lp
-
                 def _record(rows: int, cols: int) -> None:
                     try:
                         extend_execution_plan(
-                            query_plan_manager=qpm,
+                            query_plan_manager=query_plan_manager,
                             role_name=role_name,
                             timing=timer.timings,
-                            plan_stats=stats,
+                            plan_stats=plan_stats,
                             status=str(Status.OK.value),
                             message="streamed",
                             result_shape=(rows, cols),
                         )
                     except Exception as e:
-                        logger.error(lp(f"extend_execution_plan (stream): {e}"))
+                        logger.error(f"{log_prefix}extend_execution_plan (stream): {e}")
 
                 if handle is not None:
                     handle.on_close = _record
@@ -876,36 +852,36 @@ class DataReader:
                 engine=exec_engine,
                 reflection=reflection,
                 parser=parser,
-                query_manager=self.query_plan_manager,
-                timer=self.timer,
-                plan_stats=self.plan_stats,
-                log_prefix=self._lp(""),
+                query_manager=query_plan_manager,
+                timer=timer,
+                plan_stats=plan_stats,
+                log_prefix=log_prefix,
                 explain=command.explain,
                 explain_options=command.explain_options,
             )
             status = Status.OK
         except Exception as e:
             message = str(e)
-            logger.error(self._lp(f"Exception: {e}"))
+            logger.error(f"{log_prefix}Exception: {e}")
             result_df = pl.DataFrame()
 
         # Extend plan + timings
-        self.timer.capture_and_reset_timing(event="EXECUTING_QUERY")
+        timer.capture_and_reset_timing(event="EXECUTING_QUERY")
         try:
             extend_execution_plan(
-                query_plan_manager=self.query_plan_manager,
+                query_plan_manager=query_plan_manager,
                 role_name=role_name,
-                timing=self.timer.timings,
-                plan_stats=self.plan_stats,
+                timing=timer.timings,
+                plan_stats=plan_stats,
                 status=str(status.value),
                 message=message,
                 result_shape=result_df.shape,
             )
         except Exception as e:
-            logger.error(self._lp(f"extend_execution_plan exception: {e}"))
+            logger.error(f"{log_prefix}extend_execution_plan exception: {e}")
 
-        self.timer.capture_and_reset_timing(event="EXTENDING_PLAN")
-        self.timer.capture_duration(event="TOTAL_EXECUTE")
+        timer.capture_and_reset_timing(event="EXTENDING_PLAN")
+        timer.capture_duration(event="TOTAL_EXECUTE")
         return result_df, status, message
 
     def stream(
@@ -933,23 +909,29 @@ class DataReader:
         """
         from supertable.engine.engine_enum import Engine as _Engine
 
-        self._stream_out = {"handle": None, "batch_rows": batch_rows,
-                            "expose_rowid": expose_rowid}
+        stream_request = {"handle": None, "batch_rows": batch_rows,
+                          "expose_rowid": expose_rowid}
         try:
-            _, status, message = self.execute(
+            _, status, message = self._run(
                 role_name=role_name,
                 engine=engine if engine is not None else _Engine.AUTO,
-                with_scan=False,
                 fullscan=fullscan,
+                stream_request=stream_request,
             )
-            if not str(status).endswith("OK"):
+            if status is not Status.OK:
                 raise RuntimeError(f"stream failed: {message}")
-            handle = self._stream_out.get("handle")
+            handle = stream_request["handle"]
             if handle is None:
                 raise RuntimeError(f"stream produced no reader: {message}")
             return handle
-        finally:
-            self._stream_out = None
+        except BaseException:
+            handle = stream_request["handle"]
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception as error:
+                    logger.warning(f"Could not close the failed read stream: {error}")
+            raise
 
 
 def _ensure_sql_limit(sql: str, default_limit: int) -> str:
@@ -1155,7 +1137,12 @@ def query_sql(
     #   distinction this function deliberately preserves. It looks identical on
     #   a frame with no nulls and no large integers, which is how it passes a
     #   naive check.
-    rows = list(map(list, result_df.rows()))
+    from supertable.engine.arrow_result import NoPythonValue, as_python
+
+    try:
+        rows = list(map(list, as_python(result_df)))
+    except NoPythonValue as error:
+        raise RuntimeError(f"Query execution failed: {error}") from error
 
     # Create basic column metadata
     columns_meta = [

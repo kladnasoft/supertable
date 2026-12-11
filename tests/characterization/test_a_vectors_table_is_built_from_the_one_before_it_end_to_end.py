@@ -83,7 +83,8 @@ class Lake:
 
     def parts(self):
         snapshot = SimpleTable(SuperTable(self.sup, ORG), T).get_simple_table_snapshot()[0]
-        return processing.tombstone_parts(snapshot.get("tombstone"))
+        return [self.writer.super_table.storage.absolute_path(part)
+                for part in processing.tombstone_parts(snapshot.get("tombstone"))]
 
 
 def test_the_read_after_a_delete_reads_the_part_the_delete_added(monkeypatch):

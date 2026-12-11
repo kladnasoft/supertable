@@ -11,6 +11,7 @@ import time
 import weakref
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import groupby
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -29,6 +30,7 @@ from supertable.utils.engine_reading import (
 )
 from supertable.utils.sql_compat import (
     is_cte_reference,
+    normalize_and_parse,
     table_reading_keys,
     written_table,
 )
@@ -37,6 +39,11 @@ from supertable.utils.sql_compat import (
 # =========================================================
 # SQL helpers
 # =========================================================
+
+def quote_identifier(name: str) -> str:
+    """Write a SQL identifier with its spelling preserved."""
+    return '"' + name.replace('"', '""') + '"'
+
 
 def quote_if_needed(col: str) -> str:
     """A column name as the library writes it into SQL: in double quotes.
@@ -62,10 +69,9 @@ def quote_if_needed(col: str) -> str:
     as it does a bare one, and names the column in the result as the file
     does.
     """
-    col = col.strip()
     if col == "*" or not col:
         return col
-    return '"' + col.replace('"', '""') + '"'
+    return quote_identifier(col)
 
 
 def sanitize_sql_string(value_sql: str) -> str:
@@ -658,11 +664,11 @@ def _names_as_compared(names: Optional[Any], but_not: Optional[Any] = None) -> L
     taken = {name_as_compared(n) for n in (but_not or []) if n}
     return sorted({
         name_as_compared(n) for n in (names or [])
-        if n and str(n).strip() and name_as_compared(n) not in taken
+        if n and name_as_compared(n) not in taken
     })
 
 
-def _is_one_of(names: List[str]) -> str:
+def _is_one_of(names: List[str], *, negate: bool = False) -> str:
     """What a ``COLUMNS(c -> ...)`` asks of a column's name for it to be one
     of *names* (as ``_names_as_compared`` gives them).
 
@@ -675,7 +681,8 @@ def _is_one_of(names: List[str]) -> str:
     named ``"É"`` without its table read the column the role may not see.
     """
     listed = ", ".join("encode('" + n.replace("'", "''") + "')" for n in names)
-    return f"encode({_NAME_AS_COMPARED_SQL}) IN ({listed})"
+    operator = "NOT IN" if negate else "IN"
+    return f"encode({_NAME_AS_COMPARED_SQL}) {operator} ({listed})"
 
 
 def _reflection_select_cols(
@@ -687,7 +694,7 @@ def _reflection_select_cols(
     With no explicit ``columns`` this is a bare ``*``. With an explicit
     projection the public columns are listed by name while the system
     columns (``__rowid__`` / ``__timestamp__``) are pulled via a tolerant
-    ``COLUMNS(c -> c IN (...))`` tail rather than by name — so pre-migration
+    ``COLUMNS`` filter rather than by name, so pre-migration
     parquet that predates ``__rowid__`` does not raise "Referenced column
     not found"; the absent system column is simply omitted from the scan.
 
@@ -718,12 +725,12 @@ def _reflection_select_cols(
     if not columns:
         return "*"
     system = {ROWID_COL, TIMESTAMP_COL}
-    public = [c for c in columns if c and c.strip() and c not in system]
+    public = [c for c in columns if c and c not in system]
     wants_system = any(c in system for c in columns)
-    parts = [quote_if_needed(c) for c in public]
+    parts = [quote_identifier(c) for c in public]
     asked = []
     if wants_system:
-        asked.append(f"c IN ('{ROWID_COL}', '{TIMESTAMP_COL}')")
+        asked.append(_is_one_of([ROWID_COL, TIMESTAMP_COL]))
     where_held = _names_as_compared(possible, but_not=columns)
     if where_held:
         asked.append(_is_one_of(where_held))
@@ -768,12 +775,46 @@ def shown_as_read(relation: str, columns: Optional[Any] = None) -> str:
     for name in names:
         once_each.setdefault(name_as_compared(name), name)
     replaced = ", ".join(
-        f"{_as_read_together(quote_if_needed(name))} AS {quote_if_needed(name)}"
+        f"{_as_read_together(quote_identifier(name))} AS {quote_identifier(name)}"
         for name in once_each.values())
     return f"(SELECT * REPLACE ({replaced}) FROM {relation})"
 
 
-def files_read(files: List[str], several: Optional[Any] = None) -> str:
+def files_scanned(
+        files: List[str],
+        *,
+        file_projections: Optional[Dict[int, str]] = None,
+        decimal_projections: Optional[Dict[int, Tuple[str, tuple]]] = None,
+) -> str:
+    """Scan in snapshot order, coercing individual layouts before union."""
+    def scan(paths, *, union_by_name: bool = True) -> str:
+        listed = ", ".join(f"'{escape_parquet_path(path)}'" for path in paths)
+        union = "union_by_name=TRUE, " if union_by_name else ""
+        return f"parquet_scan([{listed}], {union}HIVE_PARTITIONING=FALSE)"
+
+    if not file_projections and not decimal_projections:
+        return scan(files)
+    names = file_projections or {}
+    decimals = decimal_projections or {}
+
+    def layout(position: int):
+        # A legacy projection uses positional references to one physical file.
+        return position if position in names else None, decimals.get(position)
+
+    parts = []
+    for (legacy, decimal), indexes in groupby(range(len(files)), key=layout):
+        paths = [files[position] for position in indexes]
+        source = scan(paths, union_by_name=legacy is None)
+        if legacy is not None:
+            source = f"(SELECT {names[legacy]} FROM {source})"
+        select = decimal[0] if decimal else "*"
+        parts.append(f"SELECT {select} FROM {source}")
+    return "(" + " UNION ALL BY NAME ".join(parts) + ")"
+
+
+def files_read(
+        files: List[str], several: Optional[Any] = None, **scan_options,
+) -> str:
     """What a reflection reads its rows FROM: the scan of *files*, and for
     the columns *several* the scan with each of them read through an
     expression of its own value.
@@ -822,9 +863,7 @@ def files_read(files: List[str], several: Optional[Any] = None) -> str:
     column's bounds, and the comparison is made row by row.  Which reads
     need it is ``DuckDBEngine._dates_compared_as_read``'s to say.
     """
-    listed = ", ".join(f"'{escape_parquet_path(f)}'" for f in files)
-    scan = f"parquet_scan([{listed}], union_by_name=TRUE, HIVE_PARTITIONING=FALSE)"
-    return shown_as_read(scan, several)
+    return shown_as_read(files_scanned(files, **scan_options), several)
 
 
 def create_reflection_table(
@@ -834,6 +873,7 @@ def create_reflection_table(
         columns: Optional[List[str]] = None,
         column_types: Optional[Dict[str, str]] = None,
         possible: Optional[List[str]] = None,
+        **scan_options,
 ) -> None:
     """CREATE TABLE ... AS SELECT ... FROM parquet_scan(...).
 
@@ -851,16 +891,9 @@ def create_reflection_table(
         con.execute(f"CREATE TABLE {table_name} AS SELECT {empty_select} WHERE 1=0;")
         return
 
-    parquet_files_str = ", ".join(f"'{escape_parquet_path(f)}'" for f in files)
     select_cols = _reflection_select_cols(columns, possible)
-
-    sql = (
-        f"CREATE TABLE {table_name} AS "
-        f"SELECT {select_cols} "
-        f"FROM parquet_scan([{parquet_files_str}], "
-        f"union_by_name=TRUE, HIVE_PARTITIONING=FALSE);"
-    )
-    con.execute(sql)
+    relation = files_scanned(files, **scan_options)
+    con.execute(f"CREATE TABLE {table_name} AS SELECT {select_cols} FROM {relation};")
 
 
 def create_reflection_table_with_presign_retry(
@@ -872,6 +905,7 @@ def create_reflection_table_with_presign_retry(
         log_prefix: str = "",
         column_types: Optional[Dict[str, str]] = None,
         possible: Optional[List[str]] = None,
+        **scan_options,
 ) -> bool:
     """
     Create a reflection table with automatic presign fallback on HTTP errors.
@@ -882,7 +916,9 @@ def create_reflection_table_with_presign_retry(
     # Handed on only when there is something to hand on, as ``over`` is in
     # the view's twin below: what stands in for the function it calls is
     # called as it always was.
-    more = {"possible": possible} if possible else {}
+    more = dict(scan_options)
+    if possible:
+        more["possible"] = possible
 
     try:
         create_reflection_table(con, table_name, files, columns, column_types, **more)
@@ -925,11 +961,14 @@ def create_reflection_table_with_presign_retry(
 _DUCKDB_TYPE_BY_POLARS_BASE: Dict[str, str] = {
     "int8": "TINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64": "BIGINT",
     "uint8": "UTINYINT", "uint16": "USMALLINT", "uint32": "UINTEGER", "uint64": "UBIGINT",
-    "float32": "FLOAT", "float64": "DOUBLE",
+    "float16": "FLOAT", "float32": "FLOAT", "float64": "DOUBLE",
     "boolean": "BOOLEAN", "bool": "BOOLEAN",
     "date": "DATE", "time": "TIME", "duration": "BIGINT",
     "utf8": "VARCHAR", "string": "VARCHAR", "categorical": "VARCHAR", "enum": "VARCHAR",
     "binary": "BLOB", "null": "INTEGER",
+    "byte": "TINYINT", "short": "SMALLINT", "integer": "INTEGER", "long": "BIGINT",
+    "bigint": "BIGINT", "float": "FLOAT", "double": "DOUBLE",
+    "varchar": "VARCHAR", "timestamp": "TIMESTAMP",
 }
 
 #: Fallback for a type this mapping does not know. VARCHAR is the conservative
@@ -964,7 +1003,7 @@ def _top_level_parts(text: str) -> List[str]:
     return [part.strip() for part in parts if part.strip()]
 
 
-def _struct_type_for_polars(inside: str) -> Optional[str]:
+def _struct_type_for_polars(inside: str, *, strict: bool) -> Optional[str]:
     """``STRUCT(a BIGINT, ...)`` for the fields polars writes as
     ``{'a': Int64, ...}``; ``None`` when they cannot be read."""
     import ast
@@ -996,13 +1035,13 @@ def _struct_type_for_polars(inside: str) -> Optional[str]:
             return None
         if not isinstance(name, str) or not name:
             return None
-        fields.append(f"{quote_if_needed(name)} {duckdb_type_for_polars(rest[1:])}")
+        fields.append(f"{quote_identifier(name)} {duckdb_type_for_polars(rest[1:], strict=strict)}")
     if not fields:
         return None                           # DuckDB has no struct of nothing
     return "STRUCT(" + ", ".join(fields) + ")"
 
 
-def duckdb_type_for_polars(polars_type: Optional[str]) -> str:
+def duckdb_type_for_polars(polars_type: Optional[str], *, strict: bool = False) -> str:
     """Translate a declared polars type name into a DuckDB type.
 
     Only the type *class* has to survive: this types a zero-row relation, so no
@@ -1015,9 +1054,14 @@ def duckdb_type_for_polars(polars_type: Optional[str]) -> str:
     ``st.a``, where the same queries the day before read a list and a field.
     A fixed-size ``Array`` is read from a file as a list, and is one here.
     """
+    def unknown() -> str:
+        if strict:
+            raise ValueError(f"unrecognized declared type {polars_type!r}")
+        return _DUCKDB_TYPE_FALLBACK
+
     text = (polars_type or "").strip()
     if not text:
-        return _DUCKDB_TYPE_FALLBACK
+        return unknown()
 
     base = text.split("(", 1)[0].strip().lower()
     inside = text.split("(", 1)[1] if "(" in text else ""
@@ -1027,11 +1071,23 @@ def duckdb_type_for_polars(polars_type: Optional[str]) -> str:
     if base in ("list", "array"):
         parts = _top_level_parts(inside)
         if not parts:
-            return _DUCKDB_TYPE_FALLBACK
-        return f"{duckdb_type_for_polars(parts[0])}[]"
+            return unknown()
+        dimensions = 1
+        if base == "array" and len(parts) == 2:
+            import ast
+
+            try:
+                shape = ast.literal_eval(parts[1].removeprefix("shape="))
+            except (SyntaxError, ValueError):
+                return unknown()
+            if isinstance(shape, tuple) and shape and all(isinstance(n, int) for n in shape):
+                dimensions = len(shape)
+            elif not isinstance(shape, int):
+                return unknown()
+        return duckdb_type_for_polars(parts[0], strict=strict) + "[]" * dimensions
 
     if base == "struct":
-        return _struct_type_for_polars(inside) or _DUCKDB_TYPE_FALLBACK
+        return _struct_type_for_polars(inside, strict=strict) or unknown()
 
     if base == "decimal":
         # ``Decimal(precision=18, scale=2)`` is how the type is recorded, and
@@ -1042,7 +1098,7 @@ def duckdb_type_for_polars(polars_type: Optional[str]) -> str:
         match = re.search(
             r"^\s*(?:precision\s*=\s*)?(\d+|None)\s*,\s*(?:scale\s*=\s*)?(\d+)\s*\)", inside)
         if not match:
-            return "DECIMAL(38,9)"
+            return unknown() if strict else "DECIMAL(38,9)"
         precision = "38" if match.group(1) == "None" else match.group(1)
         return f"DECIMAL({precision},{match.group(2)})"
 
@@ -1058,7 +1114,9 @@ def duckdb_type_for_polars(polars_type: Optional[str]) -> str:
         unit = re.search(r"time_unit\s*=\s*'(\w+)'", text)
         return "TIMESTAMP_NS" if unit and unit.group(1) == "ns" else "TIMESTAMP"
 
-    return _DUCKDB_TYPE_BY_POLARS_BASE.get(base, _DUCKDB_TYPE_FALLBACK)
+    if base in _DUCKDB_TYPE_BY_POLARS_BASE:
+        return _DUCKDB_TYPE_BY_POLARS_BASE[base]
+    return unknown()
 
 
 def _empty_relation_select(
@@ -1080,19 +1138,34 @@ def _empty_relation_select(
     if not declared:
         return None
 
-    wanted = [c for c in (columns or []) if c and str(c).strip()]
+    names = {}
+    for column in declared:
+        names.setdefault(name_as_compared(column), []).append(column)
+    wanted = list(dict.fromkeys(name_as_compared(c) for c in (columns or ()) if c))
     if wanted:
-        where_held = set(_names_as_compared(possible, but_not=wanted))
-        wanted += [c for c in declared if name_as_compared(c) in where_held]
+        where_held = set(_names_as_compared(possible, but_not=columns))
+        wanted += [name for name in names if name in where_held]
     else:
-        wanted = list(declared)
+        wanted = list(names)
     # Keep only columns the snapshot actually declares: a projection may name a
     # system column (__rowid__) that an empty table never wrote, and inventing
     # one here would put a column in the relation that the real table lacks.
-    parts = [
-        f"CAST(NULL AS {duckdb_type_for_polars(declared[c])}) AS {quote_if_needed(c)}"
-        for c in wanted if c in declared
-    ]
+    parts = []
+    for name in dict.fromkeys(wanted):
+        matching = names.get(name, [])
+        if not matching:
+            continue
+        if len(matching) > 1:
+            raise ValueError(f"column {name!r} has ambiguous spellings in the empty table schema: {matching}")
+        column = matching[0]
+        try:
+            kind = duckdb_type_for_polars(declared[column], strict=True)
+        except ValueError as error:
+            raise ValueError(
+                f"empty table column {column!r} has unsupported declared type "
+                f"{declared[column]!r}; correct the stored schema before reading this column"
+            ) from error
+        parts.append(f"CAST(NULL AS {kind}) AS {quote_identifier(column)}")
     return ", ".join(parts) if parts else None
 
 
@@ -1103,6 +1176,7 @@ def reflection_view_select(
         column_types: Optional[Dict[str, str]] = None,
         possible: Optional[List[str]] = None,
         several: Optional[Any] = None,
+        **scan_options,
 ) -> str:
     """The SELECT a reflection view stands for: *columns* of *files*, and
     each of *possible* that the files hold (``_reflection_select_cols``).
@@ -1123,7 +1197,7 @@ def reflection_view_select(
         return f"SELECT {empty_select} WHERE 1=0"
 
     select_cols = _reflection_select_cols(columns, possible)
-    return f"SELECT {select_cols} FROM {files_read(files, several)}"
+    return f"SELECT {select_cols} FROM {files_read(files, several, **scan_options)}"
 
 
 def create_reflection_view(
@@ -1135,6 +1209,7 @@ def create_reflection_view(
         over: Optional[Callable[[str], str]] = None,
         possible: Optional[List[str]] = None,
         several: Optional[Any] = None,
+        **scan_options,
 ) -> None:
     """CREATE OR REPLACE VIEW ... AS SELECT ... FROM parquet_scan(...).
 
@@ -1170,7 +1245,9 @@ def create_reflection_view(
     """
     # Handed on only when there are any, like *possible* and *over* by the
     # callers of this function.
-    more = {"several": several} if several else {}
+    more = dict(scan_options)
+    if several:
+        more["several"] = several
     select = reflection_view_select(view_name, files, columns, column_types, possible, **more)
     body = select if over is None else over(select)
     con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {body};")
@@ -1196,6 +1273,7 @@ def create_reflection_view_with_presign_retry(
         over: Optional[Callable[[str], str]] = None,
         possible: Optional[List[str]] = None,
         several: Optional[Any] = None,
+        **scan_options,
 ) -> bool:
     """
     Create a lazy reflection VIEW with automatic presign fallback on HTTP errors.
@@ -1224,7 +1302,9 @@ def create_reflection_view_with_presign_retry(
     """
     # Each handed on only when there is something to hand on: what stands in
     # for the function called here is called as it always was.
-    more: Dict[str, Any] = {"possible": possible} if possible else {}
+    more: Dict[str, Any] = dict(scan_options)
+    if possible:
+        more["possible"] = possible
     if reflections_are_materialised():
         if over is not None:
             raise ValueError(
@@ -1376,7 +1456,10 @@ def _parse_to_rewrite(original_sql: str) -> exp.Expression:
         # out as DATE_DIFF('2024-03-15', d, CAST('day' AS DATE)) — argument order
         # and types both wrong — and DuckDB then failed on an invalid date
         # conversion. A reparse must name the dialect the text was written in.
-        return sqlglot.parse_one(original_sql, read="duckdb")
+        _, statements = normalize_and_parse(original_sql, "duckdb")
+        if len(statements) != 1:
+            raise ValueError("the query must contain one executable statement")
+        return statements[0]
     except Exception as e:
         raise ValueError(
             f"could not parse the query to rewrite it for execution: {e}"
@@ -2034,8 +2117,7 @@ def _load_httpfs_before_lock(con: duckdb.DuckDBPyConnection) -> None:
 def _file_access_directories(con: duckdb.DuckDBPyConnection) -> List[str]:
     """The local directories a locked connection still reads and writes.
 
-    The application home holds a LOCAL lake (its keys are relative, and the
-    package makes the home the working directory at import), DuckDB's pinned
+    The application home holds the files of a LOCAL lake, DuckDB's pinned
     home with its extensions, and the default spill and cache directories.
     The connection's own spill directory and a configured cache directory are
     named besides, for when they lie elsewhere, and so is whatever
@@ -2180,24 +2262,6 @@ def lock_file_access(
             f"Underlying error: {e}"
         ) from e
 
-    if not remote:
-        # A LOCAL lake's keys are relative paths.  The package makes the
-        # application home the working directory at import; a process that
-        # has since moved reads its lake from where it now stands, and DuckDB
-        # will refuse those files.
-        try:
-            cwd = os.getcwd()
-            outside = not any(_within(cwd, d) for d in directories)
-        except OSError:
-            outside = False     # the working directory itself is gone
-        if outside:
-            logger.warning(
-                f"[duckdb.lock] the working directory '{cwd}' is outside "
-                f"SUPERTABLE_HOME '{get_app_home()}': LOCAL storage keys "
-                f"resolve against the working directory, and DuckDB will "
-                f"refuse them unless SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES "
-                f"names it."
-            )
     logger.info(
         f"[duckdb.lock] file access locked to {directories}"
         + (f" and {schemes}" if schemes else " (no URLs: httpfs is not loaded)")
@@ -2543,9 +2607,10 @@ def _row_filter_columns_cached(clause: str) -> Optional[tuple]:
             node = node.parent
         if nested:
             continue
-        if name.lower() in seen:
+        folded = name_as_compared(name)
+        if folded in seen:
             continue
-        seen.add(name.lower())
+        seen.add(folded)
         out.append(name)
     return tuple(out)
 
@@ -2585,14 +2650,14 @@ def widen_projection_for_row_filter(
         # still binds.  RBAC's own column list keeps masking it.
         return [], []
 
-    known = {str(c).lower() for c in (table_columns or [])}
+    known = {name_as_compared(str(c)) for c in (table_columns or [])}
     system = {ROWID_COL, TIMESTAMP_COL}
-    have = {c.lower() for c in columns}
+    have = {name_as_compared(c) for c in columns}
     widened = list(columns)
     filter_only: List[str] = []
 
     for ref in refs:
-        low = ref.lower()
+        low = name_as_compared(ref)
         if low in have or low in system:
             continue
         if known and low not in known:
@@ -2621,8 +2686,11 @@ def rbac_view_select(
     that writes the statement, so that a view can be told from its SELECT
     whether one like it already exists (``KeptViews``).
     """
-    hidden = {c.lower() for c in (filter_only_columns or [])}
-    reflected = [c for c in (projected_columns or []) if c.lower() not in hidden]
+    hidden = _names_as_compared(
+        list(filter_only_columns or []) + list(getattr(rbac_view_def, "excluded_columns", None) or [])
+    )
+    hidden_names = set(hidden)
+    reflected = [c for c in (projected_columns or []) if name_as_compared(c) not in hidden_names]
     # System columns are always appended to a narrowed projection, so they are
     # not what makes one narrowed — but they stay *available* to the allowed
     # list, which is how an OData role that grants __rowid__ keeps it.
@@ -2634,20 +2702,23 @@ def rbac_view_select(
             # Same trick as create_tombstone_view: thread the extra column
             # through for the WHERE, then drop it by name.  COLUMNS() keeps
             # the source order, so the output is what it would have been had
-            # the filter column never been added.  lower() rather than a bare
-            # comparison because the projection carries the TABLE's spelling.
-            lits = ", ".join(
-                "'" + c.replace("'", "''") + "'" for c in sorted(hidden)
-            )
-            select_cols = f"COLUMNS(c -> lower(c) NOT IN ({lits}))"
+            # the filter column never been added. Compare identifiers the
+            # way DuckDB does, independently of the connection's collation.
+            select_cols = f"COLUMNS(c -> {_is_one_of(hidden, negate=True)})"
         else:
             select_cols = "*"
     else:
-        allowed = list(rbac_view_def.allowed_columns)
+        allowed = [
+            c for c in rbac_view_def.allowed_columns
+            if name_as_compared(c) not in hidden_names
+        ]
+        if not allowed:
+            raise PermissionError("No column is visible under the table's column policy.")
+        may_see = {name_as_compared(c) for c in allowed}
         keep: List[str] = []
         if public:
-            available = {c.lower() for c in reflected}
-            keep = [c for c in allowed if c.lower() in available]
+            available = {name_as_compared(c) for c in reflected}
+            keep = [c for c in allowed if name_as_compared(c) in available]
             # An empty intersection means the query asked for nothing this
             # role may see.  Keep the old shape so it fails closed at bind
             # time rather than emitting an empty projection.
@@ -2659,15 +2730,14 @@ def rbac_view_select(
         # together with the columns listed until now, which are there (the
         # reflection names each, or it would not have been made), so that
         # the ``COLUMNS(...)`` finds a column.
-        may_see = {name_as_compared(c) for c in rbac_view_def.allowed_columns}
         where_held = [
-            n for n in _names_as_compared(possible_columns, but_not=keep + sorted(hidden))
+            n for n in _names_as_compared(possible_columns, but_not=keep + hidden)
             if n in may_see]
         if keep and where_held:
             shown = _names_as_compared(keep) + where_held
             select_cols = f"COLUMNS(c -> {_is_one_of(shown)})"
         else:
-            select_cols = ", ".join(quote_if_needed(c) for c in allowed)
+            select_cols = ", ".join(quote_identifier(c) for c in allowed)
 
     # Row filter
     where_sql = ""
@@ -2761,9 +2831,8 @@ def tombstone_select(
     # a literal ``EXCLUDE`` list would raise. In an ANTI JOIN only the left
     # table's columns reach the output, so the unqualified ``COLUMNS()`` never
     # picks up the deletion-vector's ``__rowid__``.
-    hidden = (f"'{TIMESTAMP_COL}'" if expose_rowid
-              else f"'{ROWID_COL}', '{TIMESTAMP_COL}'")
-    live_cols = f"COLUMNS(c -> c NOT IN ({hidden}))"
+    hidden = [TIMESTAMP_COL] if expose_rowid else [ROWID_COL, TIMESTAMP_COL]
+    live_cols = f"COLUMNS(c -> {_is_one_of(hidden, negate=True)})"
     rid = quote_if_needed(ROWID_COL)
 
     if dv_table:
@@ -2856,9 +2925,8 @@ def create_tombstone_view(
     Two responsibilities, applied to every reflected table:
 
       1. **Strip system columns** — ``__rowid__`` and ``__timestamp__`` are
-         removed from the projection via a static DuckDB
-         ``COLUMNS(c -> c NOT IN ('__rowid__', '__timestamp__'))`` so they
-         never leak into user query results.  The predicate is fixed (no
+         removed by a DuckDB ``COLUMNS`` predicate using the engine's ASCII
+         identifier comparison. The predicate is fixed (no
          per-query schema introspection) yet tolerant: a column that is
          absent — e.g. pre-migration parquet that predates ``__rowid__`` —
          is simply not matched, instead of raising as a literal

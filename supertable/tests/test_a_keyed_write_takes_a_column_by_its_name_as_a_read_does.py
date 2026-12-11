@@ -170,26 +170,26 @@ def test_key_and_version_both_spelled_in_another_case(tmp_path, _local_storage):
 # ---------------------------------------------------------------------------
 
 def test_a_frame_that_has_every_wanted_column_is_handed_back_itself():
-    frame = pl.DataFrame({"id": [1], "ID": [2], ROWID_COL: [10]})
+    frame = pl.DataFrame({"id": [1], ROWID_COL: [10]})
 
     assert _columns_bound_by_name(frame, ["id", ROWID_COL]) is frame
     assert _columns_bound_by_name(frame, []) is frame
 
 
-def test_a_column_under_its_own_name_is_that_column_whatever_else_is_there():
-    """Wanted ``id``, and the file has ``ID`` and ``id``: the one that is named so."""
+def test_a_key_with_two_live_physical_values_is_ambiguous():
     frame = pl.DataFrame({"ID": [1], "id": [2]})
 
-    assert _columns_bound_by_name(frame, ["id"]).get_column("id").to_list() == [2]
+    with pytest.raises(ValueError, match="multiple physical columns"):
+        _columns_bound_by_name(frame, ["id"])
 
 
-def test_the_first_of_several_spellings_is_the_column_as_for_a_read():
-    frame = pl.DataFrame({"v": [0], "ID": [1], "Id": [2]})
+def test_disjoint_spellings_are_coalesced_under_the_requested_name():
+    frame = pl.DataFrame({"v": [0, 0], "ID": [1, None], "Id": [None, 2]})
 
     bound = _columns_bound_by_name(frame, ["id"])
 
-    assert bound.columns == ["v", "id", "Id"]
-    assert bound.get_column("id").to_list() == [1]
+    assert bound.columns == ["v", "id"]
+    assert bound.get_column("id").to_list() == [1, 2]
 
 
 def test_a_column_wanted_under_its_own_name_is_not_given_to_another():
@@ -220,8 +220,9 @@ def test_a_column_asked_for_in_another_case_is_read_under_the_files_spelling():
     project = StorageInterface._project_columns
 
     assert project(["ID", "v", ROWID_COL], ["id", ROWID_COL]) == [ROWID_COL, "ID"]
-    assert project(["v", "ID", "Id"], ["id"]) == ["ID"], "the first, as for a read"
-    assert project(["ID", "id"], ["id"]) == ["id"], "its own name first"
+    assert project(["v", "ID", "Id"], ["id"]) == ["ID", "Id"]
+    assert project(["ID", "id"], ["id"]) == ["id", "ID"], "its own name first"
+    assert project(["id", "__ROWID__"], ["id", ROWID_COL]) == ["id"]
     assert project(["ID"], ["ID", "id"]) == ["ID"]
     assert project(["ID"], ["id", "Id"]) == ["ID"], "once"
     assert project(["É"], ["é"]) is None, "another column: none of what was asked for is there"

@@ -68,13 +68,15 @@ A result holds no number it cannot show. A `Duration('us')` holds 106,751,991 da
 
 `execute()` settles each column's type on all of the result: `Int64` where every whole number fits, the exact `DECIMAL(38, 0)` otherwise. It used to take the type a stream settles on its first batch, so a result whose first number past 2^63 lay in a later batch was an error in one row order and an answer in another. `stream()` still has its types from its first batch, and says so when a later batch does not fit.
 
-Three more values are not changed on the way to a frame. A `MAP` that is NULL is NULL (it came back as an empty list). A `TIME` of `24:00:00`, which DuckDB has and a frame has not, is refused (it came back as NULL). A value of a type that has no form outside the engine (a `BIGNUM`) is refused, for a frame and for a stream (it came back as raw bytes). Types that change and keep their values: a `MAP` is a list of key/value structs, `TIMESTAMP_S` is milliseconds, `TIME` nanoseconds, `TIMETZ` a time of day, `UUID` text, `BIT` binary, an `ENUM` categorical. An empty result has the types of a result that fits: a `DECIMAL(38, 0)` column without rows is `Int64`.
+A NULL `MAP` remains NULL. `execute()` refuses a `TIME` of `24:00:00`. DuckDB reads refuse `TIMETZ` before Arrow export would discard the offset, including inside nested values. Cast an offset-bearing time to `VARCHAR` to return it with its offset. Results also refuse `BIGNUM`. Supported conversions include a `MAP` to a list of key/value structs, `TIMESTAMP_S` to milliseconds, `TIME` to nanoseconds, `UUID` to text, `BIT` to binary and `ENUM` to categorical. An empty `DECIMAL(38, 0)` column returns as `Int64`.
+
+A materialized frame refuses DATE and TIMESTAMP infinities, and temporal seconds that would overflow when converted to milliseconds. An Arrow stream preserves the underlying temporal counts. A finite date outside Python's supported years can still be returned in a frame. `query_sql()` reports a `RuntimeError` when it cannot convert such a value to a Python row. Cast it to text in SQL to return its calendar spelling.
 
 What is refused of a column's own values is refused of the values inside it: the elements of a `LIST` or an `ARRAY`, the fields of a `STRUCT`, the keys and values of a `MAP`, the members of a `UNION`, to any depth. `SELECT [TIME '24:00:00']` came back as `[NULL]`, `SELECT [340282366920938463463374607431768211455::UHUGEINT]` as `[-1]`, `list(md5_number(txt))` with half of its numbers negative, a `HUGEINT` of 39 digits in a list rounded when the frame handed it to Python, and a `BIGNUM` in a struct as bytes. The error names the column; cast the part that does not fit (`list(md5_number(txt)::VARCHAR)`). A number of up to 38 digits inside a list or a struct is returned as it was, as a `DECIMAL(38, 0)`. What lies under a list, a struct or a map that is NULL is no value of the result and is not asked. `stream()` refuses the numbers and the `BIGNUM` in the same way; a `TIME` of `24:00:00` it hands on as Arrow has it, inside a column as at the top of one. An `INTERVAL` inside a list or a struct is refused by `execute()` whatever it holds, as a type a frame does not have.
 
 `stream()` and `execute()` differ in two more things: a stream keeps repeated column names where `execute()` adds `_1`, and `query_sql` turns NaN into NULL and, through its rows, drops nanoseconds.
 
-A table with no file left is read as an empty relation typed from its recorded schema, with the types DuckDB gives the table's files: a list is a list of what it holds, a struct has its fields, a polars `Duration` is its count (`BIGINT`), a column of nothing but nulls a 32-bit integer.
+A table with no file left is read as an empty relation with its declared column names and the types DuckDB gives the table's files. Nested arrays retain their dimensions, Float16 maps to FLOAT, and a Polars `Duration` maps to its count as BIGINT. A read of an unsupported declared type reports the affected column.
 
 AUTO can select Spark when a registered cluster meets the estimated size threshold. A Spark result is materialized the same way, from the stream handle described in [Query engine](09_query_engine.md#5-spark-execution).
 
@@ -94,11 +96,11 @@ The read gate permits one read statement and rejects writes, multiple statements
 
 The SQL role is supplied directly by the caller. `DataReader` does not authenticate a username, select a user's role, or verify a bearer token. An application exposing it must resolve the caller's permitted role before invoking this API.
 
-After the table preflight the role is read from Redis in one round trip (`restrict_read_access`, through `RedisCatalog.rbac_access_read`) on Redis 7 and later, and in the four it always took on an older Redis; see [RBAC](11_rbac.md#6-enforcement-during-reads-and-writes). A query makes 5 round trips to Redis, 4 with monitoring off, whatever the number of its tables in one lake: whether the lake and the tables are there, with the root for the replica the lake may be, in one transaction (`RedisCatalog.root_and_leaves_exist`); the role; the root and the tables' entries in one transaction (`RedisCatalog.get_root_and_leaf_items`), after which the lake objects do not ask for the root again; the engine's configuration; and the monitoring record. Each further lake adds three (the third is its own role: a table is read under the role of its own SuperTable, see [RBAC](11_rbac.md)), and a replica adds two, its tables being its source's. `SHOW STATS` makes 4, the table's entry being fetched by itself. The commands are the ones that were sent one at a time (three round trips for each table before the role; two, and one for each table, after it), and they are sent at the same two points of a query, so nothing is read on the other side of the role check from where it was read. The separate calls are made, from the first of them, whenever one of the two reads is not to be had: the catalog or the lake object is not the library's own (a subclass, a test double, a call replaced on it, `exists` or `get` replaced on the Redis client), a table name no key can be built from, or a failure of the read; and a lake that has to be listed (a table named like its SuperTable, a table without a snapshot under its name) is asked for its root after the listing, as before. `tests/characterization/test_the_round_trips_of_a_query_to_redis.py` pins the sequence.
+After the table preflight the role is read from Redis in one round trip (`restrict_read_access`, through `RedisCatalog.rbac_access_read`) on Redis 7 and later, and in the four it always took on an older Redis; see [RBAC](11_rbac.md#6-enforcement-during-reads-and-writes). A query makes 5 round trips to Redis, 4 with monitoring off, whatever the number of its tables in one lake: whether the lake and the tables are there, with the root for the replica the lake may be, in one transaction (`RedisCatalog.root_and_leaves_exist`); the role; the root and the tables' entries in one transaction (`RedisCatalog.get_root_and_leaf_items`), after which the lake objects do not ask for the root again; the engine's configuration; and the monitoring record. Each further lake adds three (the third is its own role: a table is read under the role of its own SuperTable, see [RBAC](11_rbac.md)), and a replica adds two, its tables being its source's. `SHOW STATS` makes 4, the table's entry being fetched by itself. The commands are the ones that were sent one at a time (three round trips for each table before the role; two, and one for each table, after it), and they are sent at the same two points of a query, so nothing is read on the other side of the role check from where it was read. The separate calls are made, from the first of them, whenever one of the two reads is not to be had: the catalog or the lake object is not the library's own (a subclass, a test double, a call replaced on it, `exists` or `get` replaced on the Redis client), a table name no key can be built from, or a failure of the read; and a lake that has to be listed (a named table whose snapshot was unavailable from the point lookup) is asked for its root after the listing, as before. `tests/characterization/test_the_round_trips_of_a_query_to_redis.py` pins the sequence.
 
 ## 3. EXPLAIN and SHOW STATS
 
-Use materialized `execute()` for these commands.
+Use `execute()` or `stream()` for explanations and `execute()` for `SHOW STATS`.
 
 ```python
 explain_reader = DataReader(
@@ -112,7 +114,7 @@ plan, status, message = explain_reader.execute(
 )
 ```
 
-`EXPLAIN SELECT ...` and `EXPLAIN ANALYZE SELECT ...` pass through the same table preflight and RBAC checks as the inner query. `EXPLAIN` forces DuckDB execution even if another engine was requested. `ANALYZE` executes the query while gathering its explanation. `WITH` is also accepted after the EXPLAIN prefix.
+`EXPLAIN SELECT ...` and `EXPLAIN ANALYZE SELECT ...` pass through the same table preflight and RBAC checks as the inner query. `EXPLAIN` forces DuckDB execution even if another engine was requested. `ANALYZE` executes the query while gathering its explanation. `WITH` is also accepted after the EXPLAIN prefix. Both forms require the tables to have no effective row filters, column masks or deletion vectors. A permitted stream returns the plan columns `explain_key` and `explain_value`.
 
 ```python
 stats_reader = DataReader(
@@ -127,9 +129,8 @@ stats, status, message = stats_reader.execute(role_name="sales_reader")
 
 Statistics contain file paths, row-group IDs, column names, physical/logical types, typed minima/maxima, null counts, row-group row counts, compressed bytes, availability, and exactness flags. If no statistics are present, the command returns `Status.OK` with an empty DataFrame whose statistics columns are UTF-8 strings.
 
-The current implementation checks read authorization but does not apply the returned row/column restriction views to statistics. Thus a restricted role that passes READ checks can receive raw statistics for columns or rows outside its query projection. Do not treat `SHOW STATS` as a row-filtered data result.
+`SHOW STATS` applies the role's column policy and the snapshot's share masks to the stored statistics. It withholds stored value bounds when a role or share filters rows or the snapshot has a deletion vector. File and row-group layout metadata remains available. Older statistics with ambiguous nested column ownership are withheld where the role cannot read every possible owner.
 
-`stream()` does not implement these command results correctly: SHOW STATS produces no stream handle, and the streaming branch does not pass the EXPLAIN flag into the executor. Use `execute()` for both commands.
 
 ## 4. Read Arrow batches
 
@@ -237,7 +238,7 @@ finished = store.get("example_org", job.job_id)
 print(finished.state if finished else "expired metadata")
 ```
 
-`submit_and_run(..., background=True, deadline_sec=None, batch_rows=0, fullscan=False, store=None)` starts a daemon thread by default. `background=False` runs in the caller. The job runner invokes `DataReader.stream()` with AUTO; this helper has no engine argument.
+`submit_and_run(..., background=True, deadline_sec=None, batch_rows=0, fullscan=False, store=None)` starts a daemon thread by default. `background=False` runs in the caller. The job runner invokes `DataReader.stream()` with AUTO. It registers a cancellable handle after the stream opens. `EXPLAIN ANALYZE` and blocking aggregate statements can finish executing while the handle opens.
 
 Job states are `pending`, `running`, `done`, `failed`, `cancelled`, and `expired`. Chunk paths are `<organization>/_query_jobs/<job_id>/chunk-000000.arrow`, with zero-based chunk indices. The record tracks rows, serialized bytes, chunk count, acknowledgement position, owner, deadline, error, and serialized Arrow schema.
 

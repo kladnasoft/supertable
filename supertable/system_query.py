@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional, Tuple
 
-from supertable.utils.sql_compat import normalize_and_parse
+from supertable.utils.sql_compat import normalize_and_parse, texts_and_statements
 
 
 class CommandKind(Enum):
@@ -139,6 +139,7 @@ _ENGINE_STATE_FUNCTIONS = frozenset({
     "current_setting", "getenv", "getvariable", "which_secret",
     "pg_get_viewdef", "pg_get_constraintdef", "get_block_size", "write_log",
     "input_file_name", "input_file_block_start", "input_file_block_length",
+    "stats", "current_query", "json_serialize_plan",
 })
 
 #: Spark's (and Hive's) ways to call into the JVM from SQL.
@@ -253,11 +254,9 @@ def assert_read_only(sql: str):
 def _admit_read_sql(sql: str) -> Tuple[Any, str]:
     """Admission-check *sql* and return ``(root_ast, admitted_sql)``.
 
-    ``admitted_sql`` is the text the AST was parsed from, which is *not*
-    necessarily the input: :func:`normalize_read_sql` first rewrites constructs
-    the installed SQLGlot cannot parse but the engine accepts (see
-    ``supertable.utils.sql_compat``). The caller must pass that text downstream,
-    not the original, so the AST and the executed SQL stay the same query.
+    ``admitted_sql`` is the DuckDB source after compatible token translations.
+    SQLGlot can use an extra grouping wrapper to build the planning tree.
+    Executing the source preserves the caller's SELECT and result names.
 
     The whole contract of :func:`assert_read_only` applies here — this exists
     only so ``classify_query`` can get the normalized text without normalizing
@@ -278,7 +277,7 @@ def _admit_read_sql(sql: str) -> Tuple[Any, str]:
         # node, and counting that made "SELECT ...; -- note" look like a
         # two-statement chain and refused it. A comment is not a statement; a
         # real second statement still parses as one.
-        normalized, statements = normalize_and_parse(text)
+        normalized, _parser_text, statements = texts_and_statements(text)
     except ParseError as e:
         # Unparseable SQL is refused here rather than handed to the engine:
         # "the parser could not read it" must not mean "let DuckDB try".

@@ -51,6 +51,8 @@ Each table entry supports:
 | --- | --- | --- |
 | `columns` | `["*"]` | All columns, or an explicit list of allowed columns |
 | `filters` | `["*"]` | All rows, or a structured row predicate |
+| `exclude_columns` | `[]` | Exact column names to remove from the read projection |
+| `access` | `allow` | `deny` refuses table access, even if a wildcard grants other tables |
 
 The key `"*"` grants a default table definition. A table-specific entry is chosen before that wildcard entry; the two definitions are not merged. Access-control lookup uses the simple table name, not a `super.table` key.
 
@@ -76,7 +78,7 @@ A stored legacy list of table names is accepted by access checks as unrestricted
 
 ### Administrative read behavior
 
-`admin` and `superadmin` bypass table, row, and column restrictions in `restrict_read_access()`. Their READ permission is still required and a disabled role is still rejected. Their WRITE, CONTROL, and META checks continue to require a matching table grant.
+`superadmin` bypasses role table policy in SQL reads. The legacy `admin` bypass applies to roles without configured table denials or column exclusions. Both still require READ permission and an enabled role. WRITE, CONTROL and META checks require a matching table grant.
 
 Non-admin roles with only one unrestricted `"*"` entry also require no restriction views. Otherwise each physical table is checked and restricted views are built per SQL alias.
 
@@ -128,7 +130,7 @@ Accepted operator names are `=`, `!=`, `<>`, `<`, `>`, `<=`, `>=`, `LIKE`, `NOT 
 
 Column names in predicates must match an ASCII letter or underscore followed by ASCII letters, digits, or underscores. Values escape single quotes and reject semicolons and SQL comment delimiters. ILIKE/NOT ILIKE value operands can also specify `escape`.
 
-`["*"]` is the explicit unrestricted filter. Empty lists, empty objects, malformed operands, and unknown operators fail to produce a usable read policy. Role creation normalizes and hashes the definition; full filter compilation occurs when the role is used for reading, so creation alone does not establish that a row predicate is executable.
+`["*"]` is the explicit unrestricted filter. Malformed or empty elements in a configured filter fail validation, even beside a valid condition. Creating or updating a role validates its filter structure. A read binds the resulting predicate against the table and refuses an unusable stored policy.
 
 ## 4. Create and update roles
 
@@ -248,13 +250,13 @@ The engine places restrictions before user SQL:
 1. Read the selected Parquet resources.
 2. Remove deletion-vector row IDs and hide internal columns.
 3. Apply allowed columns and the role's row predicate.
-4. Execute the rewritten user query against those views.
+4. Execute the rewritten query against the projected views or policy-filtered relations.
 
-DuckDB widens its internal projection when a role filter references a column absent from the user's projection, and removes columns used only for that filter from the public view. If a required filter column is known to be absent, view preparation fails. Spark translates filter expressions from DuckDB syntax to Spark syntax and raises if that translation fails; it does not intentionally discard the predicate.
+DuckDB carries columns needed by the policy and omits filter-only columns from the public projection. It materializes rows of an effective policy in a separate statement before it evaluates caller SQL. Large filtered reads can use more memory or spill space. AUTO uses DuckDB for row filters and column exclusions. Explicit Spark execution refuses those policies.
 
 A table payload's share `_row_filter` is combined with the role predicate using AND. Administrative READ bypass does not remove that separate share filter. The filter is admitted before it is used: it has to be a single SQL expression over the row, with no subquery and no function the read gate refuses, and a filter that is not text or is not admitted fails the read instead of being skipped or run; see [share predicates](10_data_reader.md#4-read-arrow-batches). Unusable configured role filters cause permission errors. Exceptions that escape the per-table deletion-control lookup cause a read error, including a Redis error from the catalog's leaf getter, which raises rather than returning `None`. The deletion vector and the share filter are taken from the snapshot the table's files were listed from, whether the leaf holds it inline or only its path.
 
-WRITE, CONTROL, and RBAC operations also consult the root's `read_only` flag. A true flag blocks those operations for replicas, read-only clones, or locked roots; READ and META do not use that guard. The guard propagates explicit permission failures, refuses unexpected lookup failures, but currently returns without a read-only decision on a Redis-specific `RedisError` from `get_root()`, relying on the role lookup that follows to fail as well. This check alone is therefore not a guarantee of immutability during Redis failures.
+WRITE, CONTROL, and RBAC operations also consult the root's `read_only` flag. A true flag blocks those operations for replicas, read-only clones, or locked roots. Table mutations also refuse roots that redirect reads to a live replica source. READ and META use their own access checks. The guard propagates explicit permission failures, refuses unexpected lookup failures, but currently returns without a read-only decision on a Redis-specific `RedisError` from `get_root()`, relying on the role lookup that follows to fail as well. This check alone is therefore not a guarantee of immutability during Redis failures.
 
 `check_write_access` makes the guard's decision and the role's on one read of Redis. `RedisCatalog.rbac_access_read()` reads, in one Lua script, the root's text, whether the role store's meta key exists, the superadmin ids listed, and the document of the role the name stands for; `RoleManager.read_for_access_check()` hands the root and the role over when the role store is initialised (the meta key is there and a superadmin is listed, with no empty id beside it), which is when constructing a `RoleManager` would only look and change nothing. The checks made on them are the ones the separate reads lead to, in the same order: the read-only flag first (an unreadable root document refuses the write), then the role's existence and `enabled` field, its type's `WRITE` permission, and the table grant. Nothing is remembered between two checks: a role changed, disabled or deleted decides the next write.
 
@@ -274,11 +276,11 @@ Role/user mutations attempt to emit audit events when the audit package is avail
 
 A linked share narrows a read by a row filter (`_row_filter`) and a list of the columns that may be read (`_allowed_columns`), both taken from the snapshot the read takes its files from: the catalog entry's payload when it holds the snapshot, the snapshot file the entry names otherwise. The column list is a mask like a role's (`["*"]` is every column, an empty list none; beside a role's own list the columns both allow are left); nothing on the read path used to look at it. Written on the entry itself, or in a payload that holds no snapshot, neither can be applied, and the read is refused; such a read used to return the whole table.
 
-`SELECT *` under a role's column list returns the columns in alphabetical order (the role's list is stored sorted), not in the order the role was written in. `EXPLAIN ANALYZE` under a role returns the engine's plan as it is: data-file paths, the name of the deletion-vector table and per-operator row counts.
+`SELECT *` under a role's column list follows the stored order of the role's permitted columns. EXPLAIN commands require every referenced table to have no effective row filter, column mask or deletion vector.
 
 - Supply role names only after application authentication and assignment checks. Direct use of manager getters, catalog methods, or stored-job helpers is not a replacement for an application authorization layer.
-- Treat `admin` and `superadmin` as unrestricted readers regardless of table policy fields.
+- Use an explicit deny to hide a table in metadata listings and aggregates. The role policy accompanies cached aggregate metadata.
 - A query may name a table of another SuperTable. The role name the reader was given is then looked up in that SuperTable too, and its tables are read as that role reads them there. Users are assigned to roles in each SuperTable separately: before a query with qualified table names is let through, check that the caller holds the role of that name in every SuperTable it names, or refuse qualified names.
-- Validate configured predicates by exercising an authorized read; filter compilation is deferred until that read.
-- `SHOW STATS` authorizes reading the table but returns raw statistics without applying the role's row/column views; it can expose values or columns outside the normal query result.
+- Exercise an authorized read to verify that a saved, structurally valid policy binds to its table.
+- `SHOW STATS` applies role and share column policy. It withholds stored value bounds when a row policy or deletion vector limits the snapshot's visible rows.
 - Read policy is evaluated for each invocation, not continuously rechecked for every batch of an already-open stream. OData's policy fingerprint helpers can detect changes between service requests, as described in [Data reader](10_data_reader.md#7-odata-service-helpers).

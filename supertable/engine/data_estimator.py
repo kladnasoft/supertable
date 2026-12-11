@@ -6,7 +6,7 @@ import os
 import re
 import sys
 from collections import defaultdict
-from typing import Iterable, Set, List, Dict, Optional, Tuple
+from typing import Collection, Iterable, Set, List, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 import polars
@@ -15,7 +15,7 @@ from supertable.config.defaults import logger
 from supertable.config.settings import settings
 from supertable.data_classes import Reflection, SuperSnapshot
 from supertable.super_table import SuperTable
-from supertable.utils.helper import dict_keys_to_lowercase, fold_column_name
+from supertable.utils.helper import fold_column_name
 from supertable.engine.plan_stats import PlanStats
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler
@@ -25,12 +25,15 @@ from supertable.utils.sql_parser import TableDefinition
 from supertable.processing import (
     columns_of_dates_and_zones,
     columns_of_several_types,
+    legacy_file_candidates,
     load_stats,
     order_files_by_stats,
     prune_files_by_predicates,
     session_timezone_is_utc,
     stats_derived,
+    uncertified_float_columns,
     ROWID_COL,
+    SAFE_FLOAT_STATISTICS,
     TIMESTAMP_COL,
 )
 
@@ -98,7 +101,7 @@ def get_missing_columns(
             available_index[key] = set()
         # s.columns is a Set[str]; guard if it's empty/None
         for c in (s.columns or []):
-            available_index[key].add(c.lower())
+            available_index[key].add(fold_column_name(c))
 
     results: List[Tuple[str, str, Set[str]]] = []
 
@@ -111,7 +114,7 @@ def get_missing_columns(
         if not t.columns:
             continue
 
-        requested_lower = {c.lower() for c in t.columns}
+        requested_lower = {fold_column_name(c) for c in t.columns}
         available_lower = available_index.get(key)
 
         if available_lower is None:
@@ -123,7 +126,7 @@ def get_missing_columns(
 
         if missing_lower:
             # Preserve original casing for reporting
-            missing_original = {c for c in t.columns if c.lower() in missing_lower}
+            missing_original = {c for c in t.columns if fold_column_name(c) in missing_lower}
             if missing_original:
                 results.append((t.super_name, t.simple_name, missing_original))
 
@@ -430,7 +433,8 @@ class DataEstimator:
                 try:
                     url = fn(probe_key)
                     if isinstance(url, str) and url:
-                        logger.info(f"[estimate.resolve] storage.{attr} → {url}")
+                        if "://" in url:
+                            logger.info(f"[estimate.resolve] storage.{attr} → {url}")
 
                         def _helper_plan(k: str, _fn=fn, _attr=attr) -> str:
                             try:
@@ -506,7 +510,8 @@ class DataEstimator:
                 try:
                     url = fn(key)  # key in, URL out (not presigned)
                     if isinstance(url, str) and url:
-                        logger.info(f"[estimate.resolve] storage.{attr} → {url}")
+                        if "://" in url:
+                            logger.info(f"[estimate.resolve] storage.{attr} → {url}")
                         return url
                 except Exception as e:
                     logger.debug(f"[estimate.resolve] storage.{attr} failed: {e}")
@@ -622,9 +627,13 @@ class DataEstimator:
         )
 
     def _filter_snapshots(self, super_name, simple_name, snapshots: List[Dict]) -> List[Dict]:
-        if super_name.lower() == simple_name.lower():
-            return [s for s in snapshots if not (s["table_name"].startswith("__") and s["table_name"].endswith("__"))]
-        return [s for s in snapshots if s["table_name"].lower() == simple_name.lower()]
+        matches = [s for s in snapshots if s["table_name"].lower() == simple_name.lower()]
+        if len(matches) > 1:
+            exact = [s for s in matches if s["table_name"] == simple_name.lower()]
+            if len(exact) != 1:
+                raise RuntimeError(f"Multiple catalog snapshots for {super_name}.{simple_name}")
+            return exact
+        return matches
 
     def _named_snapshots(
         self, organization, super_name, simple_names: List[str],
@@ -643,9 +652,8 @@ class DataEstimator:
             leaf key is built by ``redis_keys``, which admits lowercase names
             only.  The one leaf that can match a name is therefore the one
             named by its lowercase form, and that is the key fetched.
-          * a table named like its SuperTable is the legacy way to ask for
-            EVERY table of the lake.  Only the listing answers that, so a query
-            using it is not answered here at all.
+          * a table named like its SuperTable resolves to the same named
+            leaf as every other table.
 
         All of a query's tables in the lake are answered, or none: ``None``
         sends the caller to the listing, which then decides as it always did.
@@ -653,14 +661,10 @@ class DataEstimator:
         document that is not a leaf, and a leaf written into Redis under a
         name ``redis_keys`` would not have built.
 
-        One state reads differently, and no writer can produce it: such a
-        hand-written leaf whose name differs only in case from a real table's.
-        The listing matched both and merged their files into one read; the
-        real table is found by name here, so the other is not looked for.
+        A hand-written leaf whose name differs only in case from a valid
+        table name does not share the valid table's snapshot.
         """
         lowered = [name.lower() for name in simple_names]
-        if super_name.lower() in lowered:
-            return None
         fetch = getattr(self.catalog, "get_leaf_items", None)
         if not callable(fetch):
             return None
@@ -717,6 +721,10 @@ class DataEstimator:
         raw_keys: List[str],
         stats_df: Optional["polars.DataFrame"],
         profiler: Optional[Profiler] = None,
+        *,
+        rows_of: Optional[Dict[str, int]] = None,
+        never_ruled_out: Collection[str] = (),
+        unsafe_float_files: Collection[str] = (),
     ) -> List[str]:
         """Narrow *raw_keys* to those that could satisfy the query predicates.
 
@@ -749,6 +757,8 @@ class DataEstimator:
         try:
             return prune_files_by_predicates(
                 raw_keys, stats_df, occurrences, profiler=profiler,
+                rows_of=rows_of, never_ruled_out=never_ruled_out,
+                unsafe_float_files=unsafe_float_files,
             )
         except Exception as e:
             logger.warning(f"[estimate.prune] pruning skipped for {super_name}.{simple_name}: {e}")
@@ -792,16 +802,15 @@ class DataEstimator:
         for ``SuperSnapshot``; ``(None, None)`` where the statistics do not
         say.
 
-        A timestamp of which the statistics do not record whether it has a
-        zone (a file described before the exact type) is taken for one
-        without only where the snapshot's schema says so; and a column the
-        schema gives a zone has one, whatever the statistics hold of it.
+        A timestamp whose zone is missing from older statistics may have a
+        zone. The declaration describes the last write and can differ from
+        the actual file type.
         """
         told = columns_of_dates_and_zones(files, stats_df)
         if told is None:
             return None, None
         dates, with_zone, not_recorded = told
-        zoned = set(with_zone)
+        zoned = set(with_zone) | not_recorded
         types = {fold_column_name(str(name)): str(kind) for name, kind in (schema_types or {}).items()}
 
         def has_a_zone(kind: str) -> bool:
@@ -809,10 +818,6 @@ class DataEstimator:
             # also inside a struct or a list
             return _A_ZONE_IN_A_TYPE.search(kind) is not None
 
-        for name in not_recorded:
-            kind = types.get(name, "")
-            if has_a_zone(kind) or "time_zone=None" not in kind:
-                zoned.add(name)
         for name, kind in types.items():
             if has_a_zone(kind):
                 zoned.add(name)
@@ -878,7 +883,7 @@ class DataEstimator:
             if not t.columns:          # [] => SELECT * / t.* => whole table
                 return None
             for c in t.columns:
-                cl = c.lower()
+                cl = fold_column_name(c)
                 if cl not in (ROWID_COL, TIMESTAMP_COL):
                     selected.add(cl)
         if not matched or not selected:
@@ -1016,13 +1021,20 @@ class DataEstimator:
                 # estimate has just found it: see _open_lake.
                 super_table = self._open_lake(super_name)
 
-                schema: Set[str] = set()
+                declared_types: Dict[str, str] = {}
                 schema_types: Dict[str, str] = {}
                 raw_keys: List[str] = []
                 key_size: Dict[str, int] = {}
+                uncertified = {}
+                has_predicate = bool(
+                    self.predicate_constraints.get((super_name.lower(), simple_name.lower()))
+                )
+                uses_pruning = has_predicate and not self.fullscan and settings.SUPERTABLE_READ_PRUNING_ENABLED
+                rows_of = {} if uses_pruning else None
                 stats_file: Optional[str] = None
 
                 current_version = 0
+                current_snapshot_data = None
                 for snapshot in snapshots:
                     ts = int(snapshot.get("last_updated_ms", 0))
                     if ts > max_freshness_ms:
@@ -1039,12 +1051,11 @@ class DataEstimator:
 
                     current_version = current_snapshot_data.get("snapshot_version", 0)
                     current_schema = self._schema_to_dict(current_snapshot_data.get("schema", {}))
-                    lowered_schema = dict_keys_to_lowercase(current_schema)
-                    schema.update(lowered_schema.keys())
                     # Retain name->type for the projection ratio fallback. First
                     # writer wins for a given column (schemas are stable per table).
-                    for _cname, _ctype in lowered_schema.items():
-                        schema_types.setdefault(_cname, _ctype)
+                    for column, kind in current_schema.items():
+                        declared_types.setdefault(column, kind)
+                        schema_types.setdefault(fold_column_name(column), kind)
                     sf = current_snapshot_data.get("stats_file")
                     if sf:
                         stats_file = sf
@@ -1056,6 +1067,10 @@ class DataEstimator:
                             continue
                         raw_keys.append(file_key)
                         key_size[file_key] = int(resource.get("file_size", 0))
+                        if resource.get("float_statistics") != SAFE_FLOAT_STATISTICS:
+                            uncertified[file_key] = resource.get("columns")
+                        if rows_of is not None:
+                            rows_of[file_key] = resource.get("rows")
 
                 # Which columns does the query actually read? None => SELECT *
                 # (whole table, no projection savings).
@@ -1063,9 +1078,6 @@ class DataEstimator:
                 need_projection = (
                     selected_cols is not None
                     and settings.SUPERTABLE_READ_PROJECTION_SIZING_ENABLED
-                )
-                has_predicate = bool(
-                    self.predicate_constraints.get((super_name.lower(), simple_name.lower()))
                 )
 
                 # The column the query takes its first rows by, when it has
@@ -1089,6 +1101,7 @@ class DataEstimator:
                                    or len(raw_keys) > 1
                                    or (dates_matter and raw_keys)):
                     stats_df = load_stats(stats_file, allow_cache=True, profiler=prune_profiler)
+                legacy_names = legacy_file_candidates(current_snapshot_data, stats_df)
 
                 # Read-path pruning: drop raw keys whose stats prove they cannot
                 # satisfy the query's WHERE before resolving them to scan URLs.
@@ -1097,7 +1110,9 @@ class DataEstimator:
                 with prune_profiler.span("read.prune"):
                     survivors = self._prune_files(
                         super_name, simple_name, raw_keys, stats_df,
-                        profiler=prune_profiler,
+                        profiler=prune_profiler, rows_of=rows_of,
+                        never_ruled_out=legacy_names,
+                        unsafe_float_files=uncertified,
                     )
                 files_before_prune += len(raw_keys)
                 files_pruned += len(raw_keys) - len(survivors)
@@ -1146,10 +1161,18 @@ class DataEstimator:
                 # confusing the executor's snapshots_by_key lookup.
                 if snapshots:
                     super_snapshot = SuperSnapshot(super_name=super_name, simple_name=simple_name,
-                                                   simple_version=current_version, files=parquet_files, columns=schema,
+                                                   simple_version=current_version, files=parquet_files,
+                                                   columns=set(declared_types),
                                                    # Carried only so a resource-free table can still be
                                                    # given a typed empty relation; see all_have_files below.
-                                                   column_types=dict(schema_types))
+                                                   column_types=declared_types)
+                    if legacy_names:
+                        super_snapshot.files_to_check_names = {
+                            path: key for key, path in zip(survivors, parquet_files) if key in legacy_names
+                        }
+                    if uncertified:
+                        super_snapshot.unsafe_float_columns = uncertified_float_columns(
+                            stats_df, {key: uncertified[key] for key in survivors if key in uncertified})
                     if in_read_order is not None:
                         # Resolved as the listed files are (a key resolves to
                         # one path: the listed list's own entry).
@@ -1160,12 +1183,18 @@ class DataEstimator:
                     # handed them names them; None where the statistics do
                     # not say (processing.columns_of_several_types).
                     read_in_turn = in_read_order if in_read_order is not None else survivors
+                    decimal_metadata = {}
                     super_snapshot.columns_of_several_types = columns_of_several_types(
-                        read_in_turn, stats_df)
+                        read_in_turn, stats_df, decimal_metadata=decimal_metadata)
+                    if decimal_metadata:
+                        super_snapshot.decimal_scan_metadata = {
+                            path: (key, decimal_metadata[key])
+                            for key, path in zip(survivors, parquet_files)
+                        }
                     if dates_matter:
                         (super_snapshot.columns_of_dates,
                          super_snapshot.columns_with_a_zone) = self._dates_and_zones(
-                            read_in_turn, stats_df, schema_types)
+                            read_in_turn, stats_df, declared_types)
                     supers.append(super_snapshot)
 
                     # Keep the snapshot these files were listed from, for the
@@ -1179,12 +1208,8 @@ class DataEstimator:
                     # every row deleted so far came back (or a row just
                     # upserted went missing) for that one read.
                     #
-                    # Only when the files came from exactly one snapshot, and
-                    # it is this table's own.  The legacy "table named like its
-                    # SuperTable" branch of ``_filter_snapshots`` lists the
-                    # files of OTHER tables under this name, one or many; no
-                    # snapshot of this table describes that, and the reader
-                    # keeps its own lookup for it.
+                    # Attach controls only to the same named snapshot that
+                    # supplied the file list.
                     if (len(snapshots) == 1
                             and isinstance(current_snapshot_data, dict)
                             and str(snapshots[0].get("table_name", "")).lower()

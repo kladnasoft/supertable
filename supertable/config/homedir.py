@@ -11,6 +11,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 # ---------- lazy home directory resolution ----------
 _resolved_home: str | None = None
+_unwritable_home: str | None = None
 
 def _is_writable_dir(path: str) -> bool:
     """Create *path* if needed and verify we can actually write a file in it.
@@ -40,7 +41,7 @@ def _resolve_app_home() -> str:
     to ``<tempdir>/supertable`` with a loud warning rather than returning a
     path that only looks valid.
     """
-    global _resolved_home
+    global _resolved_home, _unwritable_home
     if _resolved_home is not None:
         return _resolved_home
 
@@ -49,6 +50,7 @@ def _resolve_app_home() -> str:
 
     if _is_writable_dir(expanded):
         logger.debug(f"Ensured app home directory exists: {expanded}")
+        _unwritable_home = None
         _resolved_home = expanded
         return _resolved_home
 
@@ -59,6 +61,7 @@ def _resolve_app_home() -> str:
             f"{fallback!r}. Set SUPERTABLE_HOME to a writable directory to "
             f"silence this — DuckDB temp/spill, cache and extensions live under it."
         )
+        _unwritable_home = expanded
         _resolved_home = fallback
         return _resolved_home
 
@@ -94,3 +97,9 @@ app_home = _app_home
 def get_app_home() -> str:
     """Return the fully expanded, absolute application home directory."""
     return _resolve_app_home()
+
+
+def unwritable_app_home() -> str | None:
+    """Return the configured directory when the process had to fall back."""
+    _resolve_app_home()
+    return _unwritable_home

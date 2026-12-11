@@ -165,20 +165,23 @@ def _zoned_ns(*values) -> pl.Series:
     return pl.Series(list(values), dtype=pl.Int64).cast(pl.Datetime("ns")).dt.replace_time_zone("UTC")
 
 
-def test_keys_a_nanosecond_apart_with_a_zone(lake):
-    """The scan matched them cut to the microsecond: a delete of T + 1 ns
-    deleted nothing, and a delete of T both."""
-    lake.write(pl.DataFrame({"k": _zoned_ns(T_NS, T_NS + 1, T_NS + 10 ** 12), "v": ["T", "T+1ns", "far"]}))
+def test_keys_a_nanosecond_apart_with_a_zone(lake, monkeypatch):
+    """A fine delete key can address an exact legacy value."""
+    with monkeypatch.context() as legacy:
+        legacy.setattr(data_writer, "_refuse_instants_no_read_returns", lambda _frame: None)
+        lake.write(pl.DataFrame({"k": _zoned_ns(T_NS, T_NS + 1, T_NS + 10 ** 12), "v": ["T", "T+1ns", "far"]}))
 
     assert lake.write(pl.DataFrame({"k": _zoned_ns(T_NS + 1)}), keys=["k"], delete_only=True) == (0, 1)
     assert lake.rows("v") == [("T",), ("far",)]
 
 
-def test_a_version_newer_by_nanoseconds_with_a_zone(lake):
-    lake.write(pl.DataFrame({"k": [1], "rev": _zoned_ns(T_NS + 900), "v": ["newer, already there"]}))
+def test_an_older_fine_version_does_not_delete_a_legacy_row(lake, monkeypatch):
+    with monkeypatch.context() as legacy:
+        legacy.setattr(data_writer, "_refuse_instants_no_read_returns", lambda _frame: None)
+        lake.write(pl.DataFrame({"k": [1], "rev": _zoned_ns(T_NS + 900), "v": ["newer, already there"]}))
 
     done = lake.write(pl.DataFrame({"k": [1], "rev": _zoned_ns(T_NS + 500), "v": ["older, incoming"]}),
-                      keys=["k"], newer_than="rev")
+                      keys=["k"], newer_than="rev", delete_only=True)
 
     assert done == (0, 0)
     assert lake.rows("v") == [("newer, already there",)]

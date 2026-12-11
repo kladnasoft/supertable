@@ -28,7 +28,7 @@ import pytest
 from supertable.errors import LockLostError, SnapshotSupersededError
 from supertable.redis_catalog import RedisCatalog, _as_a_tables_first_commit
 from supertable.tests.test_a_commit_checks_the_lock_and_bumps_the_root_in_one_script import (  # noqa: F401
-    LAKE, LEAF, LEAVES, LOCK, NOW, ORG, PATH, ROOT, ROOTS, SNAPSHOT, TABLE, TOKEN,
+    COMMIT_KEYS, LAKE, LEAF, LEAVES, LOCK, NOW, ORG, PATH, ROOT, ROOTS, SNAPSHOT, TABLE, TOKEN,
     _one_call, _run, side, twin,
 )
 
@@ -62,7 +62,7 @@ def test_it_leaves_what_creating_the_table_and_committing_to_it_left(twin, root)
     assert now == was
     assert now[0] == "returned" and now[1][0] == 1, "the version a table's first commit has always had"
     assert now_side.state() == was_side.state(), "byte for byte"
-    assert now_side.trips == [("EVALSHA", (LEAF, ROOT, LOCK))], "one round trip"
+    assert now_side.trips == [("EVALSHA", COMMIT_KEYS)], "one round trip"
 
 
 @pytest.mark.parametrize("root", ["no root", "a root", "a root with flags"])
@@ -126,7 +126,7 @@ def test_over_an_entry_that_is_there_it_writes_nothing(side, leaf, path_only):
     assert side.state() == before, "neither the entry nor the root"
     assert refused.value.built_from_no_table is True
     assert "built from no table, found an entry of version" in str(refused.value)
-    assert side.trips == [("EVALSHA", (LEAF, ROOT, LOCK))]
+    assert side.trips == [("EVALSHA", COMMIT_KEYS)]
 
 
 def test_the_empty_table_of_an_earlier_release_is_such_an_entry(side):
@@ -203,7 +203,7 @@ def test_without_a_token_only_the_entry_is_asked(side):
 def test_the_first_entry_is_stored_by_the_lines_that_store_every_entry():
     """With the version given, where they count it from the entry that is
     there: not a second way of writing an entry."""
-    with_payload, without = RedisCatalog._LUA_LEAF_PAYLOAD_CAS_SET, RedisCatalog._LUA_LEAF_CAS_SET
+    with_payload, without = RedisCatalog._LUA_LEAF_PAYLOAD_DOCUMENT, RedisCatalog._LUA_LEAF_PATH_DOCUMENT
     counted, given = "local new_version = old_version + 1", "local new_version = 1"
     script = RedisCatalog._LUA_LEAF_COMMIT_FENCED
 

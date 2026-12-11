@@ -186,10 +186,38 @@ def test_a_table_that_holds_such_a_file_from_before_goes_on_taking_frames(lake, 
 
     assert lake.write({"ID": [2], "v": ["new"]}) == (1, 0)
 
-    after = lake.read(f"SELECT * FROM {T} ORDER BY ID")
+    after = lake.read(f"SELECT * FROM {T} ORDER BY v DESC")
     assert after.columns == was.columns and after.rows() == [(1, 10, "old"), (2, None, "new")]
+    with pytest.raises(AssertionError, match="multiple physical columns"):
+        lake.read(f"SELECT ID FROM {T}")
     with pytest.raises(ValueError, match="'ID' and 'id'"):
         lake.write({"ID": [3], "id": [30], "v": ["refused"]})
+
+
+def test_disjoint_legacy_spellings_are_read_and_matched_as_one_column(lake_each_way, monkeypatch):
+    lake = lake_each_way
+    with monkeypatch.context() as before:
+        before.setattr(DataWriter, "_refuse_columns_a_read_takes_for_one", staticmethod(lambda columns: None))
+        lake.write({"k": [1, 2], "v": [None, 7], "V": [5, None]})
+
+    assert lake.read(f"SELECT k, V FROM {T} ORDER BY k").rows() == [(1, 5), (2, 7)]
+    assert lake.write({"k": [1], "v": [3]}, keys=["k"], newer_than="v") == (0, 0)
+    lake.writer.compact(role_name=ROLE, simple_name=T, small_only=False)
+    assert lake.read(f"SELECT k, v FROM {T} ORDER BY k").rows() == [(1, 5), (2, 7)]
+
+
+def test_the_vector_uses_the_physical_system_row_id(lake_each_way, monkeypatch):
+    lake = lake_each_way
+    with monkeypatch.context() as before:
+        before.setattr(DataWriter, "_refuse_columns_a_read_takes_for_one", staticmethod(lambda columns: None))
+        lake.write({"k": [1, 2, 3], "__ROWID__": [3, 1, 2]})
+
+    assert lake.write({"k": [2]}, keys=["k"], delete_only=True) == (0, 1)
+    frame = lake.read(f"SELECT * FROM {T} ORDER BY k")
+    assert frame.columns == ["k", "__ROWID___1"] and frame.rows() == [(1, 3), (3, 2)]
+    lake.writer.compact(role_name=ROLE, simple_name=T, small_only=False)
+    assert lake.write({"k": [3]}, keys=["k"], delete_only=True) == (0, 1)
+    assert lake.read(f"SELECT * FROM {T}").rows() == [(1, 3)]
 
 
 # ---------------------------------------------------------------------------

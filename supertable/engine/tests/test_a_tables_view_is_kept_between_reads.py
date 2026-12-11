@@ -505,7 +505,7 @@ def test_a_roles_view_is_created_with_the_select_it_is_found_by(role, projected,
     assert select.startswith("SELECT ") and " FROM st_x_q1" in select
 
 
-def test_the_statement_of_a_roles_view_is_the_one_it_was():
+def test_the_statement_of_a_roles_view_folds_names_as_the_engine_does():
     con = _Recorder()
     ec.create_rbac_view(
         con, "st_x_q1", "rbac_v", RbacViewDef(allowed_columns=["id", "amount"],
@@ -517,8 +517,9 @@ def test_the_statement_of_a_roles_view_is_the_one_it_was():
     ec.create_rbac_view(con, "st_x_q1", "rbac_u", RbacViewDef())
     assert con.sql == [
         "CREATE OR REPLACE VIEW rbac_v AS SELECT \"id\" FROM st_x_q1 WHERE region = 'eu';",
-        "CREATE OR REPLACE VIEW rbac_w AS SELECT COLUMNS(c -> lower(c) NOT IN ('b')) "
-        "FROM st_x_q1 WHERE a > 1;",
+        "CREATE OR REPLACE VIEW rbac_w AS SELECT COLUMNS(c -> "
+        "encode(translate(c, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')) "
+        "NOT IN (encode('b'))) FROM st_x_q1 WHERE a > 1;",
         "CREATE OR REPLACE VIEW rbac_u AS SELECT * FROM st_x_q1;",
     ]
 
@@ -795,11 +796,11 @@ def test_a_table_read_after_its_vector_changed_does_not_see_the_deleted_rows_aga
     assert len(con.created()) == 3
 
 
-def test_a_roles_view_is_kept_over_the_tables_view(lake):
+def test_a_column_mask_view_is_kept_over_the_tables_view(lake):
     engine, con = _engine(lake)
-    role = RbacViewDef(allowed_columns=["id", "amount"], where_clause="region = 'eu'")
+    role = RbacViewDef(allowed_columns=["id", "amount"])
     query = "SELECT id, amount FROM emp ORDER BY id"
-    expected = [{"id": n, "amount": n * 10} for n in (2, 4, 5, 6, 7, 8)]
+    expected = [{"id": n, "amount": n * 10} for n in range(1, 11)]
     for _ in range(3):
         assert _read(engine, lake, query, role=role) == expected
     assert len(con.created()) == 2 and con.sent("DROP VIEW") == []
@@ -812,7 +813,7 @@ def test_a_roles_view_is_kept_over_the_tables_view(lake):
         _read(engine, lake, "SELECT region FROM emp", role=role)
 
 
-def test_each_role_reads_through_its_own_view_of_the_same_table(lake):
+def test_each_row_policy_materializes_its_own_table(lake):
     engine, con = _engine(lake)
     europe = RbacViewDef(allowed_columns=["id", "amount"], where_clause="region = 'eu'")
     states = RbacViewDef(allowed_columns=["id", "amount"], where_clause="region = 'us'")
@@ -821,10 +822,12 @@ def test_each_role_reads_through_its_own_view_of_the_same_table(lake):
         assert [row["id"] for row in _read(engine, lake, query, role=europe)] == [2, 4, 5, 6, 7, 8]
         assert [row["id"] for row in _read(engine, lake, query, role=states)] == [1, 3]
     created = con.created()
-    assert len(created) == 3                                           # the table's view, and a role's twice
+    assert len(created) == 1
     assert sum("parquet_scan(" in sql for sql in created) == 1
-    assert sum("WHERE region = 'eu'" in sql for sql in created) == 1
-    assert sum("WHERE region = 'us'" in sql for sql in created) == 1
+    policies = con.sent("CREATE TABLE rbac_")
+    assert sum("WHERE region = 'eu'" in sql for sql in policies) == 3
+    assert sum("WHERE region = 'us'" in sql for sql in policies) == 3
+    assert len(con.sent("DROP TABLE IF EXISTS rbac_")) == 6
 
 
 def test_a_role_never_reads_through_what_a_reader_without_one_left(lake):
@@ -849,13 +852,14 @@ def test_a_table_named_twice_is_read_through_one_kept_view(lake):
     assert len(con.created()) == 1 and len(_views(con)) == 1
     (held,) = _held(engine).values()
     assert held["ref_count"] == 0                                      # taken once, handed back once
-    # and with a role: one view of the table, one of the role, however often named
+    # A row-filter table can be reused by aliases within the same query.
     role = RbacViewDef(allowed_columns=["id"], where_clause="id < 6")
     for _ in range(2):
         assert _read(engine, lake, join, vector=lake.parts, cache_key="k", role=role) \
             == [{"id": 1, "other": 1}]
-    assert len(con.created()) == 2
-    assert sorted(entry["ref_count"] for entry in _held(engine).values()) == [0, 0]
+    assert len(con.created()) == 1
+    assert len(con.sent("CREATE TABLE rbac_")) == len(con.sent("DROP TABLE IF EXISTS rbac_")) == 2
+    assert [entry["ref_count"] for entry in _held(engine).values()] == [0]
 
 
 def test_two_reads_open_at_once_share_the_view_and_neither_takes_it_from_the_other(lake):
@@ -918,13 +922,14 @@ def test_a_view_is_never_created_under_the_name_of_a_kept_one(lake, monkeypatch)
 
 def test_a_roles_view_is_never_created_under_the_name_of_a_kept_one(lake, monkeypatch):
     engine, con = _engine(lake)
-    europe = RbacViewDef(allowed_columns=["id"], where_clause="region = 'eu'")
-    states = RbacViewDef(allowed_columns=["id"], where_clause="region = 'us'")
+    ids = RbacViewDef(allowed_columns=["id"])
+    amounts = RbacViewDef(allowed_columns=["amount"])
     monkeypatch.setattr(engine_duckdb, "_uuid", _SameSuffix(times=2))
-    assert [row["id"] for row in _read(engine, lake, IDS, role=europe)] == [2, 4, 5, 6, 7, 8]
-    assert [row["id"] for row in _read(engine, lake, IDS, role=states)] == [1, 3]
-    assert [row["id"] for row in _read(engine, lake, IDS, role=europe)] == [2, 4, 5, 6, 7, 8]
-    assert [row["id"] for row in _read(engine, lake, IDS, role=states)] == [1, 3]
+    for _ in range(2):
+        assert _read(engine, lake, "SELECT * FROM emp ORDER BY 1", role=ids) == [
+            {"id": n} for n in range(1, 11)]
+        assert _read(engine, lake, "SELECT * FROM emp ORDER BY 1", role=amounts) == [
+            {"amount": n * 10} for n in range(1, 11)]
     created = [sql.split()[4] for sql in con.created()]
     assert len(created) == 3 and len(set(created)) == 3 and len(_views(con)) == 3
 
@@ -1056,7 +1061,8 @@ def test_switched_off_every_read_makes_its_view_and_drops_it(lake, changes):
         assert len(_read(engine, lake, IDS, vector=lake.parts, cache_key="k")) == 7
         assert len(_read(engine, lake, IDS, role=role)) == 6
         assert _views(con) == [] and _held(engine) == {}
-    assert len(con.created()) == 9 and len(con.sent("DROP VIEW")) == 9
+    assert len(con.created()) == 6 and len(con.sent("DROP VIEW")) == 6
+    assert len(con.sent("CREATE TABLE rbac_")) == len(con.sent("DROP TABLE IF EXISTS rbac_")) == 3
     assert [entry["ref_count"] for entry in engine._tombstone_cache.snapshot()] == [0]
 
 
@@ -1157,15 +1163,15 @@ def test_nothing_is_worked_out_for_a_roles_view_over_a_view_that_is_not_kept(lak
     real = engine_duckdb.rbac_view_select
     monkeypatch.setattr(engine_duckdb, "rbac_view_select",
                         lambda *args, **kwargs: asked.append(args) or real(*args, **kwargs))
-    role = RbacViewDef(allowed_columns=["id"], where_clause="region = 'eu'")
+    role = RbacViewDef(allowed_columns=["id"])
     for _ in range(2):
-        assert len(_read(engine, lake, IDS, role=role)) == 6
+        assert len(_read(engine, lake, IDS, role=role)) == 10
     assert asked == [] and _held(engine) == {} and _views(con) == []
     # ... and over a kept view it is written, to find the role's view by
     _settings(lake.monkeypatch)
     engine, con = _engine(lake)
     for _ in range(2):
-        assert len(_read(engine, lake, IDS, role=role)) == 6
+        assert len(_read(engine, lake, IDS, role=role)) == 10
     assert len(asked) == 2 and len(_held(engine)) == 2
 
 

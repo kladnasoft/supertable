@@ -42,6 +42,9 @@ PATH = "acme/sales/tables/orders/snapshots/1795000000001_ab12_tables.json"
 NOW = 1_795_000_000_001
 TOKEN = "0123456789abcdef0123456789abcdef"
 LEAF, ROOT, LOCK = RK.meta_leaf(ORG, LAKE, TABLE), RK.meta_root(ORG, LAKE), RK.lock_leaf(ORG, LAKE, TABLE)
+COMMIT_KEYS = (LEAF, ROOT, LOCK, RK.meta_table_deletion_intent(ORG, LAKE, TABLE),
+               RK.meta_namespace_deletion_intent(ORG, LAKE))
+CREATE_KEYS = (LEAF, ROOT, *COMMIT_KEYS[3:])
 LOGGER = redis_catalog.logger.name
 
 SNAPSHOT = {
@@ -253,15 +256,15 @@ def test_three_round_trips_became_one(twin):
     _one_call(now_side.catalog, SNAPSHOT)
 
     assert was_side.trips == [("GET", LOCK), ("EVALSHA", (LEAF,)), ("EVALSHA", (ROOT,))]
-    assert now_side.trips == [("EVALSHA", (LEAF, ROOT, LOCK))]
+    assert now_side.trips == [("EVALSHA", COMMIT_KEYS)]
 
 
 def test_the_script_is_made_of_the_two_it_replaces():
     """Not a copy of them: a change to either is a change to this one."""
     script = RedisCatalog._LUA_LEAF_COMMIT_FENCED
 
-    assert RedisCatalog._LUA_LEAF_PAYLOAD_CAS_SET in script
-    assert RedisCatalog._LUA_ROOT_BUMP in script
+    assert RedisCatalog._LUA_LEAF_PAYLOAD_DOCUMENT in script
+    assert RedisCatalog._LUA_ROOT_DOCUMENT in script
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +294,7 @@ def test_a_token_that_does_not_hold_the_lock_commits_nothing(twin, held_by):
     assert now == was
     assert now[:2] == ("raised", "LockLostError")
     assert now_side.state() == before, "neither the leaf nor the root was touched"
-    assert now_side.trips == [("EVALSHA", (LEAF, ROOT, LOCK))]
+    assert now_side.trips == [("EVALSHA", COMMIT_KEYS)]
 
 
 def test_the_error_is_the_one_the_writer_raised(side):
@@ -388,7 +391,7 @@ def test_a_commit_over_the_entry_it_was_built_from_is_the_commit_it_was(twin, le
 
     assert compared == plain == ("returned", (VERSIONS[leaf] + 1, 8))
     assert with_it.state() == without.state()
-    assert with_it.trips == [("EVALSHA", (LEAF, ROOT, LOCK))], "still one round trip"
+    assert with_it.trips == [("EVALSHA", COMMIT_KEYS)], "still one round trip"
 
 
 @pytest.mark.parametrize("off_by", [-1, 1, 7])
@@ -405,7 +408,7 @@ def test_a_commit_over_any_other_entry_writes_nothing(side, leaf, off_by):
     assert (raised.value.organization, raised.value.super_name, raised.value.simple_name) == (
         ORG, LAKE, TABLE)
     assert side.state() == before, "neither the leaf nor the root was touched"
-    assert side.trips == [("EVALSHA", (LEAF, ROOT, LOCK))]
+    assert side.trips == [("EVALSHA", COMMIT_KEYS)]
 
 
 def test_the_refusal_is_a_lost_lock_to_whoever_catches_one(side):
@@ -475,7 +478,7 @@ def test_without_payload_it_leaves_what_the_three_calls_leave(twin, leaf, root):
 
     assert now == was
     assert now[0] == "returned" and type(now[1]) is tuple and len(now[1]) == 2
-    assert now_side.trips == [("EVALSHA", (LEAF, ROOT, LOCK))]
+    assert now_side.trips == [("EVALSHA", COMMIT_KEYS)]
     assert now_side.state() == was_side.state(), "byte for byte"
     assert "payload" not in json.loads(now_side.state()[LEAF])
 
@@ -704,7 +707,7 @@ def test_a_first_entry_is_what_the_leaf_script_stores_over_nothing(twin):
 
     assert (was, now) == (0, True)
     assert now_side.state() == was_side.state(), "byte for byte"
-    assert now_side.trips == [("EVALSHA", (LEAF,))], "one round trip, as it was"
+    assert now_side.trips == [("EVALSHA", CREATE_KEYS)], "one round trip, including the root check"
 
 
 @pytest.mark.parametrize("leaf", sorted(set(LEAVES) - {"no leaf", "an empty value"}))
@@ -734,6 +737,16 @@ def test_the_root_is_not_touched_by_a_first_entry(side):
     side.catalog.create_leaf_if_absent(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW)
 
     assert json.loads(side.client.get(ROOT)) == _FLAGS
+
+
+@pytest.mark.parametrize("leaf", [None, LEAVES["a leaf this release wrote"]])
+def test_a_replica_cannot_create_an_own_leaf(side, leaf):
+    side.put(leaf, json.dumps({"clone_type": "replica", "cloned_from": "upstream"}))
+
+    with pytest.raises(PermissionError, match="live replica"):
+        side.catalog.create_leaf_if_absent(ORG, LAKE, TABLE, EMPTY, FIRST, now_ms=NOW)
+    assert side.client.get(LEAF) == leaf
+    assert side.trips[0] == ("EVALSHA", CREATE_KEYS)
 
 
 def test_a_first_entry_redis_cannot_be_asked_for_raises(side, caplog):

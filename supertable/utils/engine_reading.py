@@ -139,10 +139,12 @@ import copy
 import functools
 import hashlib
 import json
+import math
 import os
 import secrets
 import threading
 from dataclasses import dataclass
+from datetime import date, timedelta
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from supertable.system_query import (
@@ -244,6 +246,15 @@ class EngineTable:
 
 
 @dataclass(frozen=True)
+class EngineSelect:
+    """Direct tables and admissible WHERE evidence of one SELECT."""
+    tables: Tuple[Tuple[str, str, str], ...]
+    alone: bool
+    bounded: FrozenSet[Tuple[str, str, str]]
+    conditions: FrozenSet[str]
+
+
+@dataclass(frozen=True)
 class EngineReading:
     """What DuckDB reads in a query, and the query written back by DuckDB with
     a placeholder for each table."""
@@ -264,6 +275,8 @@ class EngineReading:
     #: Something in the query is, or may give, a value with a zone (see
     #: "A value with a zone").  ``True`` for a reading that does not say.
     may_hold_a_zone: bool = True
+    makes_date: bool = False
+    selects: Tuple[EngineSelect, ...] = ()
 
     def names_for(self, alias_or_name: str) -> FrozenSet[str]:
         """Every name that could be a column of the table the query knows
@@ -426,6 +439,18 @@ def _ask(statement: str, *parameters: str) -> Tuple[Any, ...]:
         _give_back(cursor, made_of, usable)
 
 
+def offsets_of_zone(name: str, year: int) -> Tuple[date, Tuple[timedelta, ...]]:
+    """Offsets DuckDB uses at midnight across a zone's calendar year."""
+    first = date(year - 1, 12, 31) if year > 1 else date.min
+    last = date(year + 1, 1, 1) if year < date.max.year else date.max
+    offsets, = _ask(
+        "SELECT list(epoch_us(day) - epoch_us(timezone(?::VARCHAR, day)) ORDER BY day) "
+        "FROM generate_series(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL 1 DAY) dates(day)",
+        name, first.isoformat(), last.isoformat(),
+    )
+    return first, tuple(timedelta(microseconds=offset) for offset in offsets)
+
+
 def reset_engine_reading() -> None:
     """Forget every reading and let the parsing connections go (tests).
 
@@ -533,28 +558,19 @@ def _digest(node: Any) -> str:
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
 
 
-def _conditions_of(node: Any, found: set) -> None:
-    """The digest of every condition of every WHERE under *node*: what a
-    WHERE holds, cut at its ANDs."""
-    if isinstance(node, list):
-        for item in node:
-            _conditions_of(item, found)
-        return
-    if not isinstance(node, dict):
-        return
-    where = node.get("where_clause")
-    if isinstance(where, dict) and node.get("type") == "SELECT_NODE":
-        pending = [where]
-        while pending:
-            condition = pending.pop()
-            if (isinstance(condition, dict)
-                    and condition.get("class") == "CONJUNCTION"
-                    and condition.get("type") == "CONJUNCTION_AND"):
-                pending.extend(condition.get("children") or [])
-            elif isinstance(condition, dict):
-                found.add(_digest(condition))
-    for value in node.values():
-        _conditions_of(value, found)
+def _where_digests(where: Any) -> FrozenSet[str]:
+    """Digest this SELECT's WHERE, split only at its top-level ANDs."""
+    found = set()
+    pending = [where]
+    while pending:
+        condition = pending.pop()
+        if not isinstance(condition, dict):
+            continue
+        if condition.get("class") == "CONJUNCTION" and condition.get("type") == "CONJUNCTION_AND":
+            pending.extend(condition.get("children") or [])
+        else:
+            found.add(_digest(condition))
+    return frozenset(found)
 
 
 #: text of a condition -> DuckDB's reading of it (``None``: not one
@@ -655,6 +671,8 @@ _ZONED_FUNCTIONS_BY_NAME = frozenset({
     "now", "get_current_timestamp", "transaction_timestamp", "current_timestamp",
     "get_current_time", "current_time", "to_timestamp", "make_timestamptz",
     "timezone", "strptime", "try_strptime", "uuid_extract_timestamp",
+    "ago", "pg_conf_load_time", "pg_postmaster_start_time",
+    "json_transform", "json_transform_strict", "from_json", "from_json_strict",
 })
 #: Read as a column, and taken for the function when no table has one.
 _ZONED_WHEN_NO_COLUMN = frozenset({"current_timestamp", "current_time"})
@@ -662,8 +680,10 @@ _ZONED_FUNCTIONS: Optional[FrozenSet[str]] = None
 
 _ASK_FOR_ZONED_FUNCTIONS = (
     "SELECT list(DISTINCT lower(function_name)) FROM duckdb_functions() "
-    "WHERE return_type LIKE '%WITH TIME ZONE%' AND NOT list_contains("
-    "list_transform(parameter_types, x -> x LIKE '%WITH TIME ZONE%'), true)"
+    "WHERE (return_type LIKE '%WITH TIME ZONE%' AND NOT list_contains("
+    "list_transform(parameter_types, x -> x LIKE '%WITH TIME ZONE%'), true)) "
+    "OR (function_type = 'macro' AND "
+    "regexp_matches(lower(macro_definition), 'current_timestamp|now\\(\\)|timestamptz'))"
 )
 
 
@@ -726,25 +746,66 @@ def _may_hold_a_zone(node: Any, functions: FrozenSet[str]) -> bool:
     return any(_may_hold_a_zone(value, functions) for value in node.values())
 
 
-#: text of a condition -> whether it may hold a value with a zone.
-_ZONE_OF_CONDITIONS: Dict[str, bool] = {}
+_DATE_FUNCTIONS = frozenset({"today", "current_date", "make_date", "last_day", "date_trunc"})
+
+
+def _names_a_date(node: Any) -> bool:
+    if isinstance(node, list):
+        return any(_names_a_date(item) for item in node)
+    if isinstance(node, dict):
+        return node.get("id") == "DATE" or any(_names_a_date(value) for value in node.values())
+    return False
+
+
+def _makes_a_date(node: Any, *, comparison_operand: bool = False) -> bool:
+    """Whether an expression can produce DATE statistics for DuckDB to propagate."""
+    if isinstance(node, list):
+        return any(_makes_a_date(item, comparison_operand=comparison_operand) for item in node)
+    if not isinstance(node, dict):
+        return False
+    expression = node.get("class")
+    if expression == "CAST" and _names_a_date(node.get("cast_type")):
+        child = node.get("child")
+        # A scalar DATE literal directly compared with a column has no
+        # per-row statistics to propagate. A DATE derived from an expression
+        # or turned into a column of a subquery does.
+        return not (comparison_operand and isinstance(child, dict)
+                    and child.get("class") == "CONSTANT")
+    if expression == "CONSTANT":
+        return not comparison_operand and _names_a_date(node.get("value"))
+    name = node.get("function_name")
+    if isinstance(name, str) and name.casefold() in _DATE_FUNCTIONS:
+        return True
+    if expression == "COLUMN_REF" and node.get("column_names") == ["current_date"]:
+        return True
+    is_comparison = expression in {"BETWEEN", "COMPARISON"}
+    return any(_makes_a_date(value, comparison_operand=is_comparison)
+               for value in node.values())
+
+
+#: text of a condition -> whether it may hold a zoned value or produce a DATE.
+_ZONE_OF_CONDITIONS: Dict[str, Tuple[bool, bool]] = {}
 
 
 def condition_may_hold_a_zone(text: Any) -> bool:
     """Whether the condition *text* (the row filter of a role or of a share)
     holds something that is, or may give, a value with a zone.  ``True`` for
     a text DuckDB does not read as one expression.  Nothing is run."""
+    return temporal_types_of_condition(text)[0]
+
+
+def temporal_types_of_condition(text: Any) -> Tuple[bool, bool]:
     if not isinstance(text, str) or not text.strip():
-        return False
+        return False, False
     with _CONDITIONS_LOCK:
         known = _ZONE_OF_CONDITIONS.get(text)
     if known is not None:
         return known
     try:
         statement = _statement_of(_ask(_READ, f"SELECT ({text})")[0], "a condition")
-        answer = _may_hold_a_zone(statement, _zoned_functions())
+        answer = _may_hold_a_zone(statement, _zoned_functions()), _makes_a_date(statement)
     except Exception:
-        answer = True
+        answer = True, True
     if len(text) <= _REMEMBERED_CHARS:
         with _CONDITIONS_LOCK:
             _ZONE_OF_CONDITIONS[text] = answer
@@ -767,8 +828,9 @@ def _pattern(kind: str) -> Dict[str, Any]:
     fields that version gives such a node."""
     with _PATTERNS_LOCK:
         if kind not in _PATTERNS:
-            statement = _statement_of(
-                _ask(_READ, "SELECT CAST('0' AS DOUBLE) LIMIT 7")[0], "a pattern")
+            statement = _statement_of(_ask(
+                _READ, "SELECT CAST('0' AS DOUBLE), mark, mark_fn(mark_l, mark_r) LIMIT 7"
+            )[0], "a pattern")
             node = statement.get("node") or {}
             cast = (node.get("select_list") or [None])[0]
             limits = [m for m in (node.get("modifiers") or [])
@@ -782,6 +844,7 @@ def _pattern(kind: str) -> Dict[str, Any]:
                     f"writes a query from; {_REFUSED}")
             _PATTERNS["cast"] = cast
             _PATTERNS["limit"] = limits[0]
+            _PATTERNS["column_mark"], _PATTERNS["function_mark"] = node["select_list"][1:]
             # DuckDB's reading of its own writing of a VALUES list: a
             # subquery named as the list is, that is ``SELECT *`` of it.
             wrapped = _without_locations(_statement_of(_ask(
@@ -878,14 +941,65 @@ def _written_as_it_is_read(constant: Dict[str, Any]) -> Optional[Dict[str, Any]]
 # The walk: what is read, where, and whether the read path admits it
 # ---------------------------------------------------------------------------
 
+def _literal_text(constant: Dict[str, Any]) -> Optional[str]:
+    held = constant.get("value")
+    if not isinstance(held, dict):
+        return None
+    kind = held.get("type") or {}
+    value = held.get("value")
+    if kind.get("id") == "DOUBLE" and isinstance(value, (int, float)) and math.isfinite(value):
+        text = repr(float(value))
+        return text if "e" in text else text + "e0"
+    if kind.get("id") != "DECIMAL":
+        return None
+    info = kind.get("type_info") or {}
+    if info.get("scale") != 0:
+        return None
+    if isinstance(value, dict) and {"upper", "lower"} <= value.keys():
+        value = (value["upper"] << 64) + value["lower"]
+    if isinstance(value, int):
+        return ("-" if value < 0 else "") + str(abs(value)).zfill(info["width"]) + "."
+    return None
+
+
+def _truth_test(node: Any) -> Optional[str]:
+    """Recognize the canonical tree DuckDB makes for IS [NOT] TRUE/FALSE."""
+    if (not isinstance(node, dict) or node.get("class") != "COMPARISON"
+            or node.get("type") not in {"COMPARE_DISTINCT_FROM", "COMPARE_NOT_DISTINCT_FROM"}):
+        return None
+    left, right = node.get("left"), node.get("right")
+    if (not isinstance(left, dict) or left.get("class") != "CAST" or left.get("try_cast")
+            or left.get("alias") or (left.get("cast_type") or {}).get("id") != "BOOLEAN"
+            or not isinstance(right, dict) or right.get("class") != "CONSTANT" or right.get("alias")):
+        return None
+    value = (right.get("value") or {}).get("value")
+    if not isinstance(value, bool):
+        return None
+    modifier = " NOT" if node["type"] == "COMPARE_DISTINCT_FROM" else ""
+    return f"IS{modifier} {'TRUE' if value else 'FALSE'}"
+
+
+def _has_positional_names(query: Any, aliases: Any) -> bool:
+    if not aliases or not isinstance(query, dict):
+        return False
+    node = query.get("node", query)
+    if node.get("type") == "SELECT_NODE":
+        columns = node.get("select_list") or ()
+        return (len(aliases) >= len(columns)
+                and all(column.get("class") != "STAR" for column in columns))
+    return _has_positional_names(node.get("left"), aliases)
+
+
 class _Frame:
     """One SELECT: the tables its FROM names, and what it asks of them."""
 
-    __slots__ = ("tables", "every_column")
+    __slots__ = ("tables", "every_column", "can_prune", "other_sources")
 
     def __init__(self) -> None:
         self.tables: List[int] = []                  # positions in ``_Walk.tables``
         self.every_column = False
+        self.can_prune = True
+        self.other_sources = False
 
 
 class _Walk:
@@ -906,10 +1020,13 @@ class _Walk:
         # ORDER BY items that are a name of the result, not of a row: see
         # ``_names_of_the_result``.
         self.result_names: set = set()
+        self.selects: List[Tuple[_Frame, FrozenSet[str]]] = []
+        self.output_names_matter = False
+        self.name_sensitive_rewrites = set()
         # (where it stands, its key or position there, the constant, what is
         # written in its place): see ``_written_as_it_is_read``.  Made after
         # the walk, so that the tree can be had with and without them.
-        self.replacements: List[Tuple[Any, Any, Dict[str, Any], Dict[str, Any]]] = []
+        self.replacements: List[Tuple[Any, Any, Dict[str, Any], Optional[Dict[str, Any]]]] = []
 
     # -- relations ---------------------------------------------------------
 
@@ -947,6 +1064,8 @@ class _Walk:
             raise ValueError(
                 f"{str(kind or '?').upper()} is not permitted on the read path; "
                 f"only named tables may be queried")
+        if frame is not None and ref.get("sample"):
+            frame.can_prune = False
 
         if kind == "BASE_TABLE":
             name = ref.get("table_name")
@@ -971,6 +1090,10 @@ class _Walk:
             return
 
         if kind == "JOIN":
+            if frame is not None and str(ref.get("ref_type") or "").upper() in {
+                "ASOF", "POSITIONAL",
+            }:
+                frame.can_prune = False
             before = len(self.tables)
             self.relation(ref.get("left"), ctes, frame)
             self.relation(ref.get("right"), ctes, frame)
@@ -997,11 +1120,27 @@ class _Walk:
 
         # A subquery, VALUES, a row generator, or no FROM at all: what it
         # holds is walked like everything else.
+        if frame is not None and kind not in {"EMPTY", "EMPTY_FROM"}:
+            frame.other_sources = True
         if isinstance(ref.get("alias"), str) and ref.get("alias"):
             self._stands_for_a_relation(ref["alias"])
-        self.others(ref, ctes, frame, skip=())
+        if kind == "SUBQUERY":
+            query = ref.get("subquery")
+            named = _has_positional_names(query, ref.get("column_name_alias"))
+            self.named_query(query, ctes, not named)
+            self.others(ref, ctes, frame, skip=("subquery",))
+        else:
+            self.others(ref, ctes, frame, skip=())
 
     # -- queries -----------------------------------------------------------
+
+    def named_query(self, value: Any, ctes: FrozenSet[str], names_matter: bool) -> None:
+        previous = self.output_names_matter
+        self.output_names_matter = names_matter
+        try:
+            self.walk(value, ctes, None)
+        finally:
+            self.output_names_matter = previous
 
     def _names_of_the_result(self, node: Dict[str, Any]) -> None:
         """Mark the ORDER BY items of *node* that name a column of its result.
@@ -1055,8 +1194,10 @@ class _Walk:
                 raise EngineReadingError(
                     f"DuckDB reads a CTE this module does not know; {_REFUSED}")
             self._stands_for_a_relation(name)
-            self.walk(query, frozenset(visible), None)
-            self.walk(child, frozenset(visible | {name_as_compared(name)}), None)
+            self.named_query(query, frozenset(visible),
+                             not _has_positional_names(query, node.get("aliases")))
+            self.named_query(child, frozenset(visible | {name_as_compared(name)}),
+                             self.output_names_matter)
             self.others(node, frozenset(visible), None,
                         skip=("query", "child", "ctename", "cte_name", "type"))
             return
@@ -1080,7 +1221,8 @@ class _Walk:
             within = set(visible)
             if isinstance(inner, dict) and inner.get("type") == "RECURSIVE_CTE_NODE":
                 within.add(name_as_compared(name))
-            self.walk(value, frozenset(within), None)
+            self.named_query(value, frozenset(within),
+                             not _has_positional_names(value.get("query"), value.get("aliases")))
             visible.add(name_as_compared(name))
             self._stands_for_a_relation(name)
         if cte_map is not None and entries is None and cte_map not in ({}, []):
@@ -1090,17 +1232,36 @@ class _Walk:
 
         if kind == "SELECT_NODE":
             frame = _Frame()
+            frame.can_prune = not bool(node.get("sample"))
             source = node.get("from_table")
             if source is not None:
                 self.relation(source, ctes, frame)
-            self.others(node, ctes, frame, skip=("cte_map", "from_table", "type"))
+            items = node.get("select_list") or []
+            for index, item in enumerate(items):
+                first_table, first_rewrite = len(self.tables), len(self.replacements)
+                self.walk_slot(items, index, item, ctes, frame)
+                if (self.output_names_matter and isinstance(item, dict)
+                        and not item.get("alias") and item.get("class") != "STAR"):
+                    if any(not is_cte for is_cte in self.is_cte[first_table:]):
+                        raise EngineReadingError(
+                            "an unnamed column contains a subquery on a stored table; "
+                            "give the column an alias so the enclosing query can name it"
+                        )
+                    self.name_sensitive_rewrites.update(
+                        id(original) for _, _, original, _ in self.replacements[first_rewrite:]
+                    )
+            self.others(node, ctes, frame, skip=("cte_map", "from_table", "select_list", "type"))
             if frame.every_column:
                 for position in frame.tables:
                     self.all_columns[position] = True
+            self.selects.append((frame, _where_digests(node.get("where_clause"))))
             return
 
         # A set operation or a recursive CTE: each side is a query of its own.
-        self.others(node, ctes, None, skip=("cte_map", "type"))
+        by_name = str(node.get("setop_type") or "").endswith("BY_NAME")
+        self.named_query(node.get("left"), ctes, by_name or self.output_names_matter)
+        self.named_query(node.get("right"), ctes, by_name)
+        self.others(node, ctes, None, skip=("cte_map", "left", "right", "type"))
 
     # -- everything else ---------------------------------------------------
 
@@ -1109,9 +1270,15 @@ class _Walk:
         for key, value in node.items():
             if key in skip or key == "query_location":
                 continue
-            replaced = self.walk(value, ctes, frame)
-            if replaced is not None:
-                self.replacements.append((node, key, value, replaced))
+            self.walk_slot(node, key, value, ctes, frame)
+
+    def walk_slot(self, container, key, value, ctes: FrozenSet[str],
+                  frame: Optional[_Frame]) -> None:
+        replaced = self.walk(value, ctes, frame)
+        if (replaced is not None or _truth_test(value) is not None
+                or isinstance(value, dict) and value.get("class") == "CONSTANT"
+                and _literal_text(value) is not None):
+            self.replacements.append((container, key, value, replaced))
 
     def walk(self, node: Any, ctes: FrozenSet[str],
              frame: Optional[_Frame]) -> Optional[Dict[str, Any]]:
@@ -1119,9 +1286,7 @@ class _Walk:
         anything; nothing is replaced here."""
         if isinstance(node, list):
             for position, item in enumerate(node):
-                replaced = self.walk(item, ctes, frame)
-                if replaced is not None:
-                    self.replacements.append((node, position, item, replaced))
+                self.walk_slot(node, position, item, ctes, frame)
             return None
         if not isinstance(node, dict):
             return None
@@ -1151,7 +1316,20 @@ class _Walk:
             # DuckDB, so a name is refused here wherever DuckDB would find
             # the refused function under it, and in a few places more.
             _refuse_function(name.casefold())
+            qualifier = [
+                name_as_compared(part) for part in (node.get("catalog"), node.get("schema"))
+                if isinstance(part, str) and part
+            ]
+            if qualifier:
+                # The binder may resolve x.f() or t.x.f() as a call on x.
+                self.columns.append((qualifier, frame))
+                if len(qualifier) == 1:
+                    self.single_names.add(qualifier[0])
 
+        if expression == "SUBQUERY":
+            self.named_query(node.get("subquery"), ctes, False)
+            self.others(node, ctes, frame, skip=("subquery",))
+            return None
         if expression == "COLUMN_REF":
             parts = [name_as_compared(p) for p in (node.get("column_names") or [])
                      if isinstance(p, str)]
@@ -1187,7 +1365,12 @@ class _Walk:
         elif expression not in _KNOWN_EXPRESSIONS:
             self.every_column_everywhere = True
 
+        first_rewrite = len(self.replacements)
         self.others(node, ctes, frame, skip=())
+        if isinstance(name, str) and name.casefold() == "alias":
+            self.name_sensitive_rewrites.update(
+                id(original) for _, _, original, _ in self.replacements[first_rewrite:]
+            )
         return None
 
 
@@ -1293,15 +1476,12 @@ def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
     if not isinstance(node, dict) or node.get("type") not in _QUERY_NODES:
         raise ValueError("only SELECT queries are permitted on the read path")
 
-    # Taken before anything is replaced in the tree: these are compared with
-    # DuckDB's reading of conditions as they are written.
-    conditions: set = set()
-    _conditions_of(node, conditions)
     # And whether the query can hold a value with a zone, as it is written.
     try:
         may_hold_a_zone = _may_hold_a_zone(statement, _zoned_functions())
     except Exception:                                      # pragma: no cover
         may_hold_a_zone = True
+    makes_date = _makes_a_date(statement)
 
     walk = _Walk()
     walk.query(node, frozenset())
@@ -1374,6 +1554,17 @@ def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
             table["alias"] = name
     expected = {placeholder: sum(1 for t in tables if t.placeholder == placeholder)
                 for placeholder in placeholders.values()}
+    selects = []
+    for frame, digests in walk.selects:
+        physical = [at for at in frame.tables if not tables[at].is_cte]
+        if physical:
+            selects.append(EngineSelect(
+                tables=tuple(sorted(tables[at].written for at in physical)),
+                alone=len(frame.tables) == 1 and not frame.other_sources,
+                bounded=frozenset(tables[at].written for at in physical
+                                  if frame.can_prune and not walk.tables[at].get("column_name_alias")),
+                conditions=digests,
+            ))
 
     # The query with its tables replaced, and nothing else changed: what any
     # writing of it has to be read back as.
@@ -1381,22 +1572,32 @@ def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
 
     # DuckDB's own writing, of the tree with the constants and the names that
     # make DuckDB read it back as it is (see the module text).
-    for container, key, _constant, replacement in walk.replacements:
-        container[key] = replacement
-    try:
-        template = _written_by_duckdb(statement, expected)
-    except EngineReadingError as unfaithful:
-        template = _written_by_sqlglot(sql, placeholders, as_it_is, expected, row_cap)
-        if template is None:
-            raise unfaithful
+    template = _written_with_literals(statement, walk, as_it_is, expected)
+    if template is None:
+        if walk.name_sensitive_rewrites:
+            raise EngineReadingError(
+                "DuckDB cannot rewrite an unnamed expression while keeping its name; "
+                "give the column an alias"
+            )
+        for container, key, _constant, replacement in walk.replacements:
+            if replacement is not None:
+                container[key] = replacement
+        try:
+            template = _written_by_duckdb(statement, expected)
+        except EngineReadingError as unfaithful:
+            template = _written_by_sqlglot(sql, placeholders, as_it_is, expected, row_cap)
+            if template is None:
+                raise unfaithful
 
     return EngineReading(
         template=template,
         tables=tuple(tables),
         names=frozenset(anywhere),
         names_of=tuple(sorted((known, frozenset(names)) for known, names in asked_of.items())),
-        conditions=frozenset(conditions),
+        conditions=frozenset().union(*(digests for _, digests in walk.selects)),
         may_hold_a_zone=may_hold_a_zone,
+        makes_date=makes_date,
+        selects=tuple(selects),
     )
 
 
@@ -1405,6 +1606,75 @@ def _placed(written: str, expected: Dict[str, int]) -> bool:
     stands for."""
     return all(written.count(placeholder) == count
                for placeholder, count in expected.items())
+
+
+def _column_mark(mark: str, alias: str = "") -> Dict[str, Any]:
+    node = _pattern("column_mark")
+    node["column_names"] = [mark]
+    node["alias"] = alias
+    return node
+
+
+def _written_with_literals(statement, walk, wanted, expected) -> Optional[str]:
+    """Write literals without changing their bound type or implicit name.
+
+    The formatter writes exponent literals as decimals, and some numeric
+    predicates as casts. Replace placeholders in its output and validate the
+    whole statement with DuckDB once more before the caller can execute it.
+    """
+    if not walk.replacements:
+        return None
+    truth_operands = {id(original["right"]) for _, _, original, _ in walk.replacements
+                      if _truth_test(original) is not None}
+    changed = []
+    substitutions = {}
+    try:
+        for index, (container, key, original, _) in enumerate(walk.replacements):
+            if id(original) in truth_operands:
+                continue
+            mark = f"__st_{_NONCE}_literal_{index}__"
+            alias = original.get("alias") or ""
+            truth = _truth_test(original)
+            if truth is not None:
+                end = mark + "end"
+                marked = _pattern("function_mark")
+                marked["alias"] = alias
+                marked["function_name"] = mark
+                marked["children"] = [original["left"]["child"], _column_mark(end)]
+                substitutions[f"{mark}("] = "(("
+                substitutions[f", {end})"] = f") {truth})"
+            else:
+                literal = _literal_text(original)
+                if literal is None:
+                    return None
+                marked = _column_mark(mark, alias)
+                substitutions[mark] = f"({literal})" if literal.startswith("-") else literal
+            changed.append((container, key, original))
+            container[key] = marked
+        document = json.dumps({"error": False, "statements": [statement]})
+        written = _ask("SELECT json_deserialize_sql(?::JSON)", document)[0]
+    except Exception:
+        return None
+    finally:
+        for container, key, original in reversed(changed):
+            container[key] = original
+
+    if not isinstance(written, str):
+        return None
+    for mark, literal in substitutions.items():
+        if written.count(mark) != 1:
+            return None
+        written = written.replace(mark, literal)
+    if not _placed(written, expected):
+        return None
+    try:
+        read_back = _statement_of(_ask(_READ, written)[0], "the literal-preserving query")
+        observed = _without_locations(read_back)
+        if _first_difference(_values_as_they_are(wanted), _values_as_they_are(observed)):
+            return None
+    except Exception:
+        return None
+    return written
 
 
 def _written_by_duckdb(statement: Dict[str, Any], expected: Dict[str, int]) -> str:

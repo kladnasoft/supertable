@@ -344,7 +344,8 @@ def test_nothing_changed_is_no_commit(lake):
     lake.delta("a")
     lake.delta("a", version=40)
 
-    assert lake.commits() == [0] and lake.copied == [] and lake.state("delta") == record
+    assert lake.commits() == [0] and lake.copied == []
+    assert lake.state("delta") == {**record, "snapshot_version": 40}
 
 
 def test_the_commits_count_on_whatever_the_tables_versions_are(lake):
@@ -1003,7 +1004,8 @@ def test_iceberg_nothing_changed_writes_nothing(lake):
     lake.iceberg("a")
     lake.iceberg("a", version=30)
 
-    assert lake.metadata_files() == files and lake.state("iceberg") == record and lake.copied == []
+    assert lake.metadata_files() == files and lake.copied == []
+    assert lake.state("iceberg") == {**record, "snapshot_version": 30}
 
 
 def test_the_metadata_folder_keeps_the_newest_version_and_the_one_before_it(lake):
@@ -1239,8 +1241,9 @@ class _Stored:
 
 def test_a_local_file_is_named_by_its_whole_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    uri = mirror_iceberg._storage_path_to_uri(LocalStorage(), "org/lake/iceberg/t/data/f.parquet")
-    assert uri == f"file://{tmp_path}/org/lake/iceberg/t/data/f.parquet"
+    storage = LocalStorage(root=tmp_path / "lake files")
+    uri = mirror_iceberg._storage_path_to_uri(storage, "org/lake/iceberg/t/data/f.parquet")
+    assert uri == f"file://{tmp_path}/lake files/org/lake/iceberg/t/data/f.parquet"
 
 
 def test_an_object_is_named_by_its_bucket_and_its_whole_key():

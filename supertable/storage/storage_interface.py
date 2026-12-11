@@ -226,25 +226,22 @@ class StorageInterface(abc.ABC):
         """
         if not columns:
             return None
+        from supertable.legacy_columns import SYSTEM_COLUMNS
+
         there = set(available)
         present = [c for c in columns if c in there]
-        if len(present) < len(columns):
-            # A requested column the file spells in another case is read
-            # under the file's spelling: to a read ``ID`` in one file and
-            # ``id`` in another are one column (``fold_column_name``), and a
-            # caller that matches rows by it must be handed it.  The first
-            # such column of the file, as for a read, and none that is
-            # requested by its own name.
-            first: Dict[str, str] = {}
-            for name in available:
-                first.setdefault(fold_column_name(name), name)
-            asked = set(columns)
-            for c in columns:
-                if c in there:
-                    continue
-                other = first.get(fold_column_name(c))
-                if other is not None and other not in asked and other not in present:
-                    present.append(other)
+        asked = set(columns)
+        keys = {fold_column_name(name) for name in asked} - SYSTEM_COLUMNS
+        lower = {name.lower() for name in keys}
+        variants: Dict[str, List[str]] = {}
+        for name in available:
+            if name not in asked and name.lower() in lower:
+                folded = fold_column_name(name)
+                if folded in keys:
+                    variants.setdefault(folded, []).append(name)
+        if variants:
+            for name in columns:
+                present.extend(variants.pop(fold_column_name(name), ()))
         return present or None
 
     # -------------------------

@@ -1,7 +1,10 @@
 # supertable/data_writer.py
 from __future__ import annotations
 
+import hashlib
 import io
+from collections.abc import Iterable
+from itertools import chain
 import json
 import os
 import time
@@ -12,6 +15,7 @@ import re
 
 import polars
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import redis
 from polars import DataFrame
@@ -19,8 +23,11 @@ from polars import DataFrame
 from supertable.config.defaults import logger
 from supertable.config.settings import settings
 from supertable.errors import (
+    CommitOutcome,
     CommitOutcomeUnknownError,
     LockLostError,
+    OperationReceiptError,
+    RowIdCounterUnstableError,
     RowsWithoutRowIdError,
     SnapshotSupersededError,
     SuperTableNotFoundError,
@@ -39,6 +46,8 @@ from supertable.simple_table import (
     schema_is_of_the_files,
 )
 from supertable.utils.helper import columns_read_as_one, fold_column_name
+from supertable.legacy_columns import names_need_attention, warn_legacy_share_columns, warn_legacy_writer
+from supertable.utils.schema import iter_arrow_arrays, iter_arrow_types
 from supertable.utils.arrow_maps import _holds_a_map, _list_of, _maps_as_lists, _without_maps  # noqa: F401
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler, get_null_profiler
@@ -58,6 +67,7 @@ from supertable.processing import (
     vector_is_vouched_for,
     mark_the_vector,
     statistics_are_to_be_filled,
+    legacy_file_candidates,
     record_files_not_described,
     build_stats_file,
     extract_stats_rows,
@@ -87,6 +97,7 @@ from supertable.processing import (
     columns_of_a_file,
     _max_tombstone_rows,
     _read_parquet_safe,
+    SnapshotFileMissing,
 )
 from supertable.rbac.access_control import check_write_access  # noqa: F401
 from supertable.odata import row_identity
@@ -95,9 +106,30 @@ from supertable.mirroring.mirror_formats import MirrorFormats
 from supertable.audit import emit as _audit_emit, EventCategory, Actions, Severity, make_detail
 
 
-class _LeftToTheNextWrite(Exception):
-    """Raised and caught inside ``DataWriter.write`` to pass over a step that
-    is made under the table lock, when the lock is not held any more."""
+class _CommitProgress:
+    """Publication state belongs to this invocation, even if an error is reused."""
+
+    def __init__(self, operation_id=None, role_name=None):
+        self.outcome: CommitOutcome | None = None
+        self.operation_id = operation_id
+        self.role_name = role_name.lower() if operation_id is not None else None
+
+    def __enter__(self):
+        return self
+
+    def annotate(self, error):
+        if self.operation_id is None:
+            error.__dict__.pop("supertable_operation_id", None)
+        else:
+            error.supertable_operation_id = self.operation_id
+        if self.outcome is None:
+            error.__dict__.pop("supertable_commit", None)
+        else:
+            error.supertable_commit = self.outcome
+
+    def __exit__(self, _kind, error, _traceback):
+        if error is not None:
+            self.annotate(error)
 
 
 def _safe_json(obj):
@@ -111,59 +143,250 @@ def _safe_json(obj):
             return "{}"
 
 
+def _operation_value_type(dtype):
+    """Use logical dictionary values in the receipt fingerprint."""
+    if dtype == polars.Categorical or isinstance(dtype, polars.Enum):
+        return polars.String
+    if isinstance(dtype, polars.Struct):
+        return polars.Struct([polars.Field(field.name, _operation_value_type(field.dtype)) for field in dtype.fields])
+    if isinstance(dtype, polars.List):
+        return polars.List(_operation_value_type(dtype.inner))
+    if isinstance(dtype, polars.Array):
+        return polars.Array(_operation_value_type(dtype.inner), dtype.size)
+    return dtype
+
+
+def _operation_fingerprint(kind, options, frame=None):
+    """Hash the validated operation before adding generated IDs or timestamps."""
+    schema = frame.schema if frame is not None else {}
+    types = [(name, str(dtype)) for name, dtype in schema.items()]
+    header = json.dumps(["supertable-operation-v1", kind, options, types], ensure_ascii=False,
+                        sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    digest = hashlib.sha256()
+    digest.update(len(header).to_bytes(8, "big"))
+    digest.update(header)
+    if frame is not None and frame.width:
+        # Materialize a fixed batch layout, including for sliced input and
+        # equivalent Arrow tables supplied as different record batches.
+        logical = {}
+        for name, dtype in schema.items():
+            target = _operation_value_type(dtype)
+            if target != dtype:
+                logical[name] = target
+        if logical:
+            frame = frame.with_columns(polars.selectors.by_name(name).cast(dtype) for name, dtype in logical.items())
+        table = frame.rechunk().to_arrow()
+
+        class DigestStream(io.RawIOBase):
+            def writable(self):
+                return True
+
+            def write(self, data):
+                digest.update(data)
+                return len(data)
+
+        with DigestStream() as stream, pa.ipc.new_stream(stream, table.schema) as writer:
+            for batch in table.to_batches(max_chunksize=65536):
+                positions = pa.array(range(batch.num_rows), type=pa.int64())
+                writer.write_batch(batch.take(positions))
+    return digest.hexdigest()
+
+
+def _operation_lineage(lineage):
+    return json.dumps(json.loads(_safe_json(lineage or {})), sort_keys=True, ensure_ascii=False)
+
+
+def _validate_table_name(simple_name, super_name):
+    if len(simple_name) == 0 or len(simple_name) > 128:
+        raise ValueError("SimpleTable name can't be empty or longer than 128")
+    if simple_name == super_name:
+        raise ValueError("SimpleTable name can't match with SuperTable name")
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", simple_name):
+        raise ValueError(
+            f"Invalid table name: '{simple_name}'. "
+            "Table names must start with a letter/underscore and contain only alphanumeric/underscore characters."
+        )
+
+
 def _holds_a_decimal_of_256_bits(arrow_type) -> bool:
-    """Whether *arrow_type* is a DECIMAL of more than 38 digits or has one inside it."""
-    if pa.types.is_decimal256(arrow_type):
-        return True
-    if pa.types.is_struct(arrow_type):
-        return any(_holds_a_decimal_of_256_bits(arrow_type.field(at).type)
-                   for at in range(arrow_type.num_fields))
-    if pa.types.is_map(arrow_type):
-        return (_holds_a_decimal_of_256_bits(arrow_type.key_type)
-                or _holds_a_decimal_of_256_bits(arrow_type.item_type))
-    return _list_of(arrow_type) is not None and _holds_a_decimal_of_256_bits(arrow_type.value_type)
+    """Whether *arrow_type* holds an Arrow decimal256."""
+    return any(pa.types.is_decimal256(kind) for kind in iter_arrow_types(arrow_type))
 
 
-def _as_a_frame(data):
-    """*data*, as ``DataWriter.write`` is handed it, as a polars frame.
+def _arrow_input(data):
+    """Give table-like Arrow inputs the same schema and value checks."""
+    if isinstance(data, (pa.Table, pa.RecordBatch, pa.Array, pa.ChunkedArray)):
+        return data
+    if isinstance(data, pa.RecordBatchReader):
+        return data.read_all()
+    if callable(getattr(data, "__arrow_c_array__", None)):
+        return pa.record_batch(data)
+    if callable(getattr(data, "__arrow_c_stream__", None)):
+        return pa.RecordBatchReader.from_stream(data).read_all()
+    if isinstance(data, Iterable) and not isinstance(data, (str, bytes, dict)):
+        items = list(data)
+        if items and all(isinstance(item, (pa.Table, pa.RecordBatch)) for item in items):
+            schema = items[0].schema
+            if any(not schema.equals(item.schema) for item in items[1:]):
+                raise ValueError("Arrow tables and record batches in one write must share one schema.")
+            batches = chain.from_iterable(
+                item.to_batches() if isinstance(item, pa.Table) else (item,) for item in items
+            )
+            return pa.Table.from_batches(batches, schema=schema)
+        return items
+    return data
 
-    ``polars.from_arrow`` with the three things it does not do:
 
-    * A column without a name.  polars names it ``column_<position>``, and
-      the engine reads the empty name of a polars frame as ``C<position>``:
-      the write reported success, the table had a column the caller never
-      named, and a keyed write on ``""`` was then refused for a column that
-      "is not present".  A frame with such a column is refused.
-    * An Arrow DECIMAL of more than 38 digits (``decimal256``).  polars has
-      no such type and panicked over it, and a panic reaches Python as a
-      ``BaseException``: it went past every handler of the write.  It is
-      refused by name before polars sees it.
-    * Any other panic of polars over what it is handed (a NULL inside a
-      fixed-size list of a filtered table is one) is raised as the
-      ``ValueError`` every other refusal of a frame is.
+_INT64_EDGE = 2 ** 63 - 1
+_MILLISECOND_LIMIT = _INT64_EDGE // 1_000
+_CLOCK_UNITS = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
+
+
+def _refuse_struct_collision(name, fields) -> None:
+    for group in columns_read_as_one(fields):
+        raise ValueError(
+            f"Column {name!r} contains conflicting Struct fields {', '.join(map(repr, group))}. "
+            "Rename the fields so each has a distinct name."
+        )
+
+
+def _polars_types(dtype):
+    yield dtype
+    if isinstance(dtype, (polars.List, polars.Array)):
+        yield from _polars_types(dtype.inner)
+    elif isinstance(dtype, polars.Struct):
+        for field in dtype.fields:
+            yield from _polars_types(field.dtype)
+
+
+def _timelike_before_polars(dtype):
+    return pa.types.is_time(dtype) or (
+        (pa.types.is_timestamp(dtype) or pa.types.is_duration(dtype)) and dtype.unit == "s"
+    )
+
+
+def _arrow_integer_bounds(value):
+    integers = value.view(pa.int32() if value.type.bit_width == 32 else pa.int64())
+    if len(integers) and not integers.null_count:
+        # Arrow can expose the physical values without copying the buffer.
+        values = integers.to_numpy(zero_copy_only=True)
+        return int(values.min()), int(values.max()), integers
+    bounds = pc.min_max(integers).as_py()
+    return bounds["min"], bounds["max"], integers
+
+
+def _check_arrow_times(column, name) -> None:
+    for value in iter_arrow_arrays(column):
+        kind = value.type
+        if not _timelike_before_polars(kind):
+            continue
+        low, high, _integers = _arrow_integer_bounds(value)
+        if low is None:
+            continue
+        if pa.types.is_time(kind):
+            if low < 0 or high >= 86_400 * _CLOCK_UNITS[kind.unit]:
+                raise ValueError(
+                    f"Column {name!r} holds a time of day outside the range 00:00:00 to 24:00:00 "
+                    "(exclusive). Supply a time inside the day or use a duration."
+                )
+        elif low < -_MILLISECOND_LIMIT or high > _MILLISECOND_LIMIT:
+            raise ValueError(
+                f"Column {name!r} holds a value in seconds that does not fit in milliseconds. "
+                f"Use NULL or a value between {-_MILLISECOND_LIMIT} and {_MILLISECOND_LIMIT} seconds."
+            )
+
+
+def _as_a_frame(data, uses_value=None):
+    """Convert writer input without losing names, map validity, or temporal values.
+
+    Check the values in columns that the operation stores or compares.
     """
-    if isinstance(data, (pa.Table, pa.RecordBatch)):
-        for field in data.schema:
-            if field.name == "":
-                raise ValueError(
-                    "A column has no name. Every column of a table is read by its name; give it one.")
-            if _holds_a_decimal_of_256_bits(field.type):
-                raise ValueError(
-                    f"Column '{field.name}' is a DECIMAL of more than 38 digits ({field.type}). "
-                    "A table holds decimals of up to 38 digits; cast the column to one, or to text.")
     try:
-        frame = polars.from_arrow(_maps_as_lists(data))
+        if isinstance(data, polars.DataFrame):
+            for name, dtype in data.schema.items():
+                if uses_value is not None and not uses_value(name):
+                    continue
+                if any(kind == polars.Object for kind in _polars_types(dtype)):
+                    raise ValueError(
+                        f"Column {name!r} holds Python objects. Convert it to a supported scalar "
+                        "type such as text or bytes before writing."
+                    )
+            frame = data
+        else:
+            data = _arrow_input(data)
+            if isinstance(data, (pa.Table, pa.RecordBatch)):
+                for position, field in enumerate(data.schema):
+                    if field.name == "":
+                        raise ValueError(
+                            "A column has no name. Every column of a table is read by its name; give it one."
+                        )
+                    check_values = False
+                    for kind in iter_arrow_types(field.type):
+                        if pa.types.is_decimal256(kind):
+                            raise ValueError(
+                                f"Column '{field.name}' is a DECIMAL of more than 38 digits ({field.type}). "
+                                "Cast it to a decimal128 column or to text."
+                            )
+                        if pa.types.is_struct(kind):
+                            _refuse_struct_collision(field.name, (nested.name for nested in kind))
+                        check_values |= _timelike_before_polars(kind)
+                    if check_values and (uses_value is None or uses_value(field.name)):
+                        _check_arrow_times(data.column(position), field.name)
+            frame = polars.from_arrow(_maps_as_lists(data))
     except BaseException as e:
-        if type(e).__name__ != "PanicException":
+        if type(e).__name__ != "PanicException" and not isinstance(e, polars.exceptions.ComputeError):
             raise
         raise ValueError(
             f"The frame holds a column that cannot be taken ({str(e)[:200]}). "
             "Cast it to a type a table holds before writing it."
         ) from None
-    if isinstance(frame, polars.DataFrame) and "" in frame.columns:
+    if not isinstance(frame, polars.DataFrame):
+        raise ValueError("A write requires named columns. Pass a DataFrame or an Arrow table.")
+    if "" in frame.columns:
         raise ValueError(
             "A column has no name. Every column of a table is read by its name; give it one.")
     return frame
+
+
+def _refuse_instants_no_read_returns(dataframe: DataFrame) -> None:
+    """Check that storing a finite timestamp or date preserves its value."""
+    for name, dtype in dataframe.schema.items():
+        if name in (ROWID_COL, TIMESTAMP_COL):
+            continue
+        if not any(kind == polars.Date or isinstance(kind, polars.Datetime) for kind in _polars_types(dtype)):
+            continue
+        series = dataframe.get_column(name)
+        column = series.to_arrow() if series.n_chunks() == 1 else series.to_frame().to_arrow().column(0)
+        for value in iter_arrow_arrays(column):
+            kind = value.type
+            timestamp = pa.types.is_timestamp(kind)
+            if not (timestamp or pa.types.is_date32(kind)):
+                continue
+            low, high, integers = _arrow_integer_bounds(value)
+            if low is None:
+                continue
+            edge = _INT64_EDGE if timestamp else 2 ** 31 - 1
+            negative_infinity = low == -edge or (low < -edge and pc.any(pc.equal(integers, -edge)).as_py())
+            if high == edge or negative_infinity:
+                raise ValueError(
+                    f"Column {name!r} holds a timestamp or date value the engine reads as infinity. "
+                    "Use NULL or a representable finite value."
+                )
+            if not timestamp:
+                continue
+            if kind.unit == "ms" and (low < -_MILLISECOND_LIMIT or high > _MILLISECOND_LIMIT):
+                raise ValueError(
+                    f"Column {name!r} holds a timestamp outside the engine's microsecond range. "
+                    "Use NULL or a timestamp in range."
+                )
+            if kind.unit == "ns" and kind.tz:
+                try:
+                    value.cast(pa.timestamp("us", tz=kind.tz))
+                except pa.ArrowInvalid:
+                    raise ValueError(
+                        f"Column {name!r} holds a zoned timestamp finer than a microsecond. "
+                        "Round or truncate it explicitly, or use a timezone-free nanosecond column."
+                    ) from None
 
 
 #: The whole numbers of 128 bits polars has, where it has them.
@@ -279,7 +502,7 @@ def _nulls_under(series) -> int:
     if isinstance(dtype, polars.Array):
         return _nulls_under(series.arr.explode())
     if isinstance(dtype, polars.Struct):
-        return sum(_nulls_under(series.struct.field(field.name)) for field in dtype.fields)
+        return sum(_nulls_under(field) for field in series.struct.unnest().get_columns())
     return series.null_count()
 
 
@@ -336,6 +559,8 @@ def _refuse_times_finer_than_a_microsecond(dataframe) -> None:
     time of day is asked nothing but its types.
     """
     for name, dtype in dataframe.schema.items():
+        if name in (ROWID_COL, TIMESTAMP_COL):
+            continue
         if not _holds_a_time(dtype):
             continue
         column = dataframe.get_column(name).to_arrow()
@@ -483,8 +708,9 @@ class DataWriter:
     #: the table lock is not this writer's any more: it was given up to learn
     #: what became of the commit, or had been lost by the time the commit
     #: turned out to be in.  The steps that follow a commit under the lock
-    #: (the schema record, the mirrors) are left to the next write then.
+    #: are recovered under a new lock for the current snapshot.
     PUBLISHED_WITHOUT_THE_LOCK = "published, without the lock"
+    _OUTPUT_RECOVERY_LOCK_TIMEOUT_S = 10
 
     #: How far back the table's snapshots are followed to find the one a write
     #: published (``_was_published``): each step past the first is a read of a
@@ -498,7 +724,8 @@ class DataWriter:
 
     def _publish_snapshot(self, simple_name: str, token, snapshot: dict,
                           snapshot_path: str, lp, profiler=None, base_version=None,
-                          base_path=None):
+                          base_path=None, progress: _CommitProgress | None = None,
+                          receipt=None):
         """Make *snapshot* the table's current one: lock check, leaf, root bump.
 
         One round trip to Redis.  The catalog's ``commit_leaf_and_bump_root``
@@ -543,14 +770,31 @@ class DataWriter:
         org, sup = self.super_table.organization, self.super_table.super_name
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         p = profiler if profiler is not None else get_null_profiler()
+        progress = progress if progress is not None else _CommitProgress()
 
         in_one_script = getattr(self.catalog, "commit_leaf_and_bump_root", None) if token else None
         if callable(in_one_script):
             with p.span("redis.set_leaf"):
-                published = self._commit_in_one_script(
-                    in_one_script, simple_name, token, snapshot, snapshot_path,
-                    now_ms, base_version, base_path, lp,
-                )
+                try:
+                    published = self._commit_in_one_script(
+                        in_one_script, simple_name, token, snapshot, snapshot_path,
+                        now_ms, base_version, base_path, lp, progress, receipt=receipt,
+                    )
+                except BaseException as interrupted:
+                    if (not isinstance(interrupted, Exception)
+                            and progress.outcome is CommitOutcome.UNKNOWN):
+                        try:
+                            self._settle_unanswered_commit(simple_name, token, snapshot_path,
+                                                           base_path, interrupted, lp, progress, receipt)
+                        except CommitOutcomeUnknownError:
+                            # The interruption keeps its type. Its caller gets the outcome.
+                            pass
+                        except BaseException as later:
+                            if later is not interrupted:
+                                progress.outcome = CommitOutcome.UNKNOWN
+                                progress.annotate(interrupted)
+                                raise
+                    raise
             if published:
                 # The root was bumped by the same script; the span is kept so
                 # that a write still reports both timings.
@@ -559,10 +803,14 @@ class DataWriter:
                 return (self.PUBLISHED_WITHOUT_THE_LOCK
                         if published is self.PUBLISHED_WITHOUT_THE_LOCK else None)
 
+        if receipt is not None:
+            raise OperationReceiptError("Operation IDs require atomic receipt publication")
+
         # --- The three steps -------------------------------------------------
         self._assert_lock_still_held(simple_name, token, lp)
 
         with p.span("redis.set_leaf"):
+            progress.outcome = CommitOutcome.UNKNOWN
             try:
                 self.catalog.set_leaf_payload_cas(
                     org, sup, simple_name, snapshot, snapshot_path, now_ms=now_ms,
@@ -572,13 +820,15 @@ class DataWriter:
                 self.catalog.set_leaf_path_cas(
                     org, sup, simple_name, snapshot_path, now_ms=now_ms,
                 )
+            progress.outcome = CommitOutcome.PUBLISHED
 
         with p.span("redis.bump_root"):
             self.catalog.bump_root(org, sup, now_ms=now_ms)
         return None
 
     def _commit_in_one_script(self, commit, simple_name: str, token, snapshot: dict,
-                              snapshot_path: str, now_ms: int, base_version, base_path, lp):
+                              snapshot_path: str, now_ms: int, base_version, base_path, lp,
+                              progress: _CommitProgress, receipt=None):
         """Publish with the catalog's one script; true once the snapshot is in.
 
         ``True`` when it is published and the lock is still this writer's,
@@ -614,6 +864,8 @@ class DataWriter:
         """
         org, sup = self.super_table.organization, self.super_table.super_name
         options = {"now_ms": now_ms, "lock_token": token}
+        if receipt is not None:
+            options["receipt"] = receipt
         if base_path is self.BUILT_FROM_NO_TABLE:
             # The first snapshot of a table that does not exist: published
             # only where the table has no entry, and that publication is what
@@ -626,30 +878,46 @@ class DataWriter:
         while True:
             attempt += 1
             try:
+                progress.outcome = CommitOutcome.UNKNOWN
                 versions = commit(org, sup, simple_name, snapshot, snapshot_path, **options)
             except LockLostError as refused:
                 # Redis answered (or the heartbeat had): this call published
                 # nothing.  One before it may have, its answer lost.
-                if unanswered is not None:
+                if unanswered is not None or receipt is not None:
                     return self._settle_unanswered_commit(
-                        simple_name, token, snapshot_path, base_path, refused, lp)
+                        simple_name, token, snapshot_path, base_path, refused, lp, progress, receipt)
                 if not isinstance(refused, SnapshotSupersededError):
+                    progress.outcome = CommitOutcome.NOT_PUBLISHED
                     raise
                 # Refused for the entry's version on the first sending: another
                 # writer's commit, or this very commit sent twice by the client.
                 published = self._was_published(simple_name, snapshot_path, base_path, lp)
                 if published is True:
+                    progress.outcome = CommitOutcome.PUBLISHED
                     logger.info(lp("the commit was in: its answer had been lost"))
                     return True
                 if published is None:
                     raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from refused
+                progress.outcome = CommitOutcome.NOT_PUBLISHED
+                raise
+            except OperationReceiptError as refused:
+                if unanswered is not None:
+                    return self._settle_unanswered_commit(
+                        simple_name, token, snapshot_path, base_path, refused, lp, progress, receipt)
+                progress.outcome = CommitOutcome.NOT_PUBLISHED
                 raise
             except LeafPayloadNotStorable:
                 # Refused before anything was sent: the entry cannot hold this
                 # snapshot.  Published as an entry without payload, by the same
                 # script and under the same two checks.
                 if options.get("path_only"):
+                    if unanswered is not None:
+                        return self._settle_unanswered_commit(
+                            simple_name, token, snapshot_path, base_path, unanswered, lp, progress, receipt)
+                    progress.outcome = CommitOutcome.NOT_PUBLISHED
                     raise
+                if unanswered is None:
+                    progress.outcome = CommitOutcome.NOT_PUBLISHED
                 options["path_only"] = True
                 attempt -= 1
                 continue
@@ -664,16 +932,17 @@ class DataWriter:
                             min(attempt, len(self._COMMIT_PAUSES_S)) - 1])
                         continue
                     return self._settle_unanswered_commit(
-                        simple_name, token, snapshot_path, base_path, error, lp)
-                if unanswered is not None:
+                        simple_name, token, snapshot_path, base_path, error, lp, progress, receipt)
+                if unanswered is not None or receipt is not None:
                     return self._settle_unanswered_commit(
-                        simple_name, token, snapshot_path, base_path, error, lp)
+                        simple_name, token, snapshot_path, base_path, error, lp, progress, receipt)
                 # Redis said no in its own words, or the call failed on this
                 # side, and no sending went unanswered: nothing is on its way.
                 # The script writes the leaf and then the root, so the entry
                 # is read all the same.
                 published = self._was_published(simple_name, snapshot_path, base_path, lp)
                 if published is True:
+                    progress.outcome = CommitOutcome.PUBLISHED
                     logger.warning(lp(
                         f"the commit is in although it reported an error ({error!s}); "
                         f"bumping the root"))
@@ -682,14 +951,26 @@ class DataWriter:
                     except Exception as bump_error:   # noqa: BLE001 - the snapshot is published
                         logger.error(lp(f"root not bumped after the commit: {bump_error!s}"))
                     return True
+                if (not isinstance(error, redis.RedisError)
+                        and callable(getattr(self.catalog, "give_up_simple_lock", None))):
+                    return self._settle_unanswered_commit(
+                        simple_name, token, snapshot_path, base_path, error, lp, progress)
+                if published is False:
+                    progress.outcome = CommitOutcome.NOT_PUBLISHED
                 raise
             else:
                 if type(versions) is tuple and len(versions) == 2:
+                    if unanswered is not None and receipt is not None:
+                        return self._settle_unanswered_commit(
+                            simple_name, token, snapshot_path, base_path, unanswered, lp, progress, receipt)
+                    progress.outcome = CommitOutcome.PUBLISHED
                     return True
+                progress.outcome = CommitOutcome.NOT_PUBLISHED
                 return False
 
     def _settle_unanswered_commit(self, simple_name: str, token, snapshot_path: str,
-                                  base_path, error: BaseException, lp):
+                                  base_path, error: BaseException, lp, progress: _CommitProgress,
+                                  receipt=None):
         """What became of a commit of which one sending got no answer.
 
         The lock is given up first: once Redis has released it (or has said
@@ -711,14 +992,29 @@ class DataWriter:
                 f"a sending of the commit got no answer (last: {error!s}) and the lock could "
                 f"not be given up ({release_error!s}): the outcome is not known"))
             raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from error
-        published = self._was_published(simple_name, snapshot_path, base_path, lp)
+        if receipt is None:
+            published = self._was_published(simple_name, snapshot_path, base_path, lp)
+        else:
+            operation_id, fingerprint, _ = receipt
+            try:
+                record = self.catalog.get_operation_receipt(org, sup, simple_name, progress.role_name, operation_id)
+            except Exception:
+                record = {}
+            published = None
+            if record.get("fingerprint") == fingerprint:
+                if record.get("state") == "published":
+                    published = record.get("snapshot_path") == snapshot_path
+                elif record.get("state") in ("fenced", "no_op"):
+                    published = False
         if published is True:
+            progress.outcome = CommitOutcome.PUBLISHED
             logger.warning(lp(
                 f"the commit is in although a sending of it got no answer (last: {error!s})"))
             return self.PUBLISHED_WITHOUT_THE_LOCK
         if published is None:
             raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from error
         # Nothing was published, and the lock is released.
+        progress.outcome = CommitOutcome.NOT_PUBLISHED
         raise error
 
     def _was_published(self, simple_name: str, snapshot_path: str, base_path, lp):
@@ -764,6 +1060,8 @@ class DataWriter:
         if base_path is None or path == base_path:
             return False
         held = entry.get("payload") if isinstance(entry.get("payload"), dict) else None
+        if held is not None and "previous_snapshot" not in held:
+            held = None
         for _step in range(self._PUBLISHED_CHAIN_STEPS):
             if held is None:
                 try:
@@ -771,13 +1069,77 @@ class DataWriter:
                 except Exception as e:   # noqa: BLE001 - not read, so not known
                     logger.warning(lp(f"snapshot {path} could not be read after the commit: {e!s}"))
                     return None
-            previous = held.get("previous_snapshot") if isinstance(held, dict) else None
+            if not isinstance(held, dict) or "previous_snapshot" not in held:
+                return None
+            previous = held["previous_snapshot"]
             if previous == snapshot_path:
                 return True
             if not previous or previous == base_path:
                 return False
             path, held = previous, None
         return None
+
+    def _sync_snapshot_outputs(self, simple_name, snapshot, footers, lp, *, tidy=False,
+                               store_schema=True, token=None, snapshot_path=None):
+        """Refresh secondary outputs while holding the table lock."""
+        enabled = None
+        if store_schema:
+            org, sup = self.super_table.organization, self.super_table.super_name
+            schema = snapshot.get("schema", {})
+            if isinstance(schema, list):
+                schema = {key: value for field in schema if isinstance(field, dict)
+                          for key, value in field.items()}
+            schema_json = json.dumps(schema if isinstance(schema, dict) else {}, ensure_ascii=False)
+            store = getattr(self.catalog, "store_schema_and_read_mirrors", None)
+            try:
+                if callable(store):
+                    try:
+                        formats = store(org, sup, simple_name, schema_json)
+                    except redis.RedisError:
+                        formats = store(org, sup, simple_name, schema_json)
+                    if isinstance(formats, list):
+                        enabled = formats
+                else:
+                    self.catalog.r.set(RK.schema(org, sup, simple_name), schema_json)
+                    self.catalog.r.sadd(RK.meta_table_names(org, sup), simple_name)
+            except Exception as error:
+                logger.error(lp(f"schema/table_names refresh failed after publication: {error}"))
+
+        options = {"mirrors": enabled} if enabled is not None else {}
+        if token and snapshot_path:
+            options["publication"] = (self.catalog, token, snapshot_path)
+        if tidy:
+            options["tidy"] = True
+        MirrorFormats.mirror_if_enabled(
+            super_table=self.super_table, table_name=simple_name,
+            simple_snapshot=snapshot, footers=footers, **options,
+        )
+
+    def _recover_snapshot_outputs(self, simple_name, footers, lp, *, tidy=False):
+        """Recover a published write's outputs from the latest fenced snapshot."""
+        org, sup = self.super_table.organization, self.super_table.super_name
+        token = self.catalog.acquire_simple_lock(org, sup, simple_name,
+                                                 timeout_s=self._OUTPUT_RECOVERY_LOCK_TIMEOUT_S)
+        if not token:
+            raise TimeoutError("Published snapshot outputs could not be refreshed under the table lock")
+        try:
+            leaf = self.catalog.get_own_leaf(org, sup, simple_name)
+            if leaf is None:
+                # The table was dropped after publication. It owns no outputs now.
+                return
+            snapshot = leaf.get("payload")
+            if isinstance(snapshot, dict) and isinstance(snapshot.get("snapshot"), dict):
+                snapshot = snapshot["snapshot"]
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("resources"), list):
+                snapshot = self.super_table.storage.read_json(leaf["path"])
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("resources"), list):
+                raise ValueError(f"Could not resolve current snapshot for {org}/{sup}/{simple_name}")
+            if not self.catalog.verify_simple_lock(org, sup, simple_name, token):
+                raise LockLostError(org, sup, simple_name)
+            self._sync_snapshot_outputs(simple_name, snapshot, footers, lp, tidy=tidy,
+                                        token=token, snapshot_path=leaf["path"])
+        finally:
+            self.catalog.release_simple_lock(org, sup, simple_name, token)
 
     @staticmethod
     def _files_that_stay(snapshot: dict, removed) -> list:
@@ -791,6 +1153,30 @@ class DataWriter:
             if path and path not in gone:
                 stay.append((path, int(resource.get("file_size") or 0)))
         return stay
+
+    @staticmethod
+    def _unchecked_column_name_files(snapshot, stats, sunset, new_resources, footers):
+        """Carry legacy candidates and check the new footers already in memory."""
+        pending = set(legacy_file_candidates(snapshot, stats)).difference(sunset)
+        for resource in new_resources:
+            path = resource.get("file")
+            if not path or path in sunset:
+                continue
+            footer = footers.get(path)
+            try:
+                if footer is None or names_need_attention(footer.schema.to_arrow_schema().names):
+                    pending.add(path)
+            except (TypeError, ValueError, pa.ArrowException):
+                pending.add(path)
+        return pending if len(pending) <= 1024 else None
+
+    def _warn_about_legacy_clients(self, simple_name, snapshot):
+        lake = self.super_table.super_name
+        if "_allowed_columns" in snapshot:
+            warn_legacy_share_columns(lake, simple_name)
+        writer = snapshot.get("written_by")
+        if isinstance(writer, dict) and writer.get("snapshot_version") != snapshot.get("snapshot_version"):
+            warn_legacy_writer(lake, simple_name)
 
     def _get_table_config(self, simple_name: str) -> dict:
         """Return table config from local cache, falling back to Redis once."""
@@ -834,32 +1220,37 @@ class DataWriter:
         For a snapshot that records no high-water mark.  The vector is asked
         as well as the files: it can name a row whose file is gone, and a new
         row given that id would be hidden by it.  Each file is asked for its
-        ``__rowid__`` column alone.  A file that cannot be read, or has no
-        such column, is passed over with a warning: what it holds is then not
-        known here, and a read of the table says what is wrong with it.
+        ``__rowid__`` column alone. Every named file and deletion-vector
+        part must be readable before new IDs can safely be allocated.
         """
-        say = lp or (lambda message: message)
         greatest = None
         for resource in snapshot.get("resources") or []:
             path = resource.get("file") if isinstance(resource, dict) else None
             if not path:
                 continue
             try:
-                frame = _read_parquet_safe(path, columns=[ROWID_COL])
-            except Exception as e:                                  # pragma: no cover
-                frame = None
-                logger.warning(say(f"the row ids of {path} could not be read: {e}"))
+                frame = _read_parquet_safe(path, columns=[ROWID_COL], must_exist=True)
+            except Exception as error:
+                message = (f"Cannot establish the row-id high-water mark from data file {path!r}. "
+                           "Restore the file and retry. If the file is lost, restore the table "
+                           "from backup or explicitly empty it before writing new rows.")
+                if isinstance(error, SnapshotFileMissing):
+                    raise SnapshotFileMissing(message) from error
+                raise RuntimeError(message) from error
             if frame is None or ROWID_COL not in frame.columns:
-                logger.warning(say(f"no row id could be read from {path}; it is passed over"))
                 continue
             held = frame.get_column(ROWID_COL).max()
             if held is not None and (greatest is None or int(held) > greatest):
                 greatest = int(held)
         try:
-            vector = load_tombstone(snapshot.get("tombstone"), allow_cache=True)
-        except Exception as e:
-            vector = None
-            logger.warning(say(f"the deletion vector could not be read for its row ids: {e}"))
+            vector = load_tombstone(snapshot.get("tombstone"), allow_cache=True, required=True)
+        except Exception as error:
+            message = ("Cannot establish the row-id high-water mark from the deletion vector. "
+                       "Restore all parts and retry. If a part is lost, restore the table "
+                       "from a verified backup before writing new rows.")
+            if isinstance(error, SnapshotFileMissing):
+                raise SnapshotFileMissing(message) from error
+            raise RuntimeError(message) from error
         if vector is not None and ROWID_COL in vector.columns and vector.height:
             held = vector.get_column(ROWID_COL).max()
             if held is not None and (greatest is None or int(held) > greatest):
@@ -890,13 +1281,18 @@ class DataWriter:
         start = int(self.catalog.reserve_rowids(org, sup, simple_name, count))
         if start > floor:
             return start, False
-        # The ids between this block's end and the floor: none when the block
-        # reaches past the floor itself.  Never negative: only ids of the
-        # block reserved next are used, and an id below its start may be
-        # another writer's, reserved between the two.
-        short = max(0, floor - (start + count - 1))
-        start = int(self.catalog.reserve_rowids(org, sup, simple_name, short + count))
-        return start + short, True
+        block_size = count
+        for _ in range(4):
+            short = max(0, floor - (start + block_size - 1))
+            block_size = short + count
+            start = int(self.catalog.reserve_rowids(org, sup, simple_name, block_size))
+            tail = start + short
+            if tail > floor:
+                return tail, True
+        raise RowIdCounterUnstableError(
+            f"The row-id counter of {org}/{sup}/{simple_name} could not reserve IDs above "
+            f"its high-water mark {floor}. Check Redis for counter eviction or resets and retry."
+        )
 
     def _build_compact_model_df(
         self, new_resources: list, last_snapshot: dict,
@@ -1332,7 +1728,42 @@ class DataWriter:
             waiting -= leaves_of[file]
         return not waiting
 
-    def write(self, role_name, simple_name, data, overwrite_columns, compression_level=1, newer_than=None, delete_only=False, lineage=None):
+    def prepare_operation(self, role_name: str, simple_name: str, operation: str = "write",
+                          *, ttl_seconds: int = 86400) -> str:
+        """Create an operation ID to save before a recoverable write or compaction."""
+        _validate_table_name(simple_name, self.super_table.super_name)
+        if operation not in ("write", "compact"):
+            raise ValueError("operation must be 'write' or 'compact'")
+        if type(ttl_seconds) is not int or ttl_seconds < 1:
+            raise ValueError("ttl_seconds must be a positive integer")
+        org, sup = self.super_table.organization, self.super_table.super_name
+        if operation == "compact" and not self.catalog.leaf_exists(org, sup, simple_name):
+            raise TableNotFoundError(org, sup, simple_name)
+        check_write_access(super_name=sup, organization=org, role_name=role_name, table_name=simple_name)
+        return self.catalog.prepare_operation(org, sup, simple_name, role_name.lower(), operation, ttl_seconds)
+
+    def get_operation_receipt(self, role_name: str, simple_name: str, operation_id: str) -> dict:
+        """Get the retained state and result of an operation under the caller's role."""
+        _validate_table_name(simple_name, self.super_table.super_name)
+        org, sup = self.super_table.organization, self.super_table.super_name
+        try:
+            check_write_access(super_name=sup, organization=org, role_name=role_name, table_name=simple_name)
+            return self.catalog.get_operation_receipt(org, sup, simple_name, role_name.lower(), operation_id)
+        except redis.RedisError:
+            return {"operation_id": operation_id, "state": "unknown"}
+
+    def _no_op_receipt(self, simple_name, token, progress, fingerprint, result):
+        if progress.operation_id is None:
+            return result
+        org, sup = self.super_table.organization, self.super_table.super_name
+        progress.outcome = CommitOutcome.NOT_PUBLISHED
+        recorded = self.catalog.complete_no_op(
+            org, sup, simple_name, token, progress.operation_id, fingerprint, result,
+        )
+        return tuple(recorded) if isinstance(result, tuple) else recorded
+
+    def write(self, role_name, simple_name, data, overwrite_columns, compression_level=1,
+              newer_than=None, delete_only=False, lineage=None, *, operation_id=None):
         """
         Writes an Arrow table into the target SimpleTable with overlap handling.
 
@@ -1356,7 +1787,18 @@ class DataWriter:
                     source_files    — list of upstream file paths/URIs
                     schema_version  — version tag of the incoming schema
                     tags            — free-form dict for filtering/grouping
+
+        Save an ID from ``prepare_operation`` and pass it as ``operation_id``
+        for recoverable retries with the same input.
+        If an interruption reaches publication, call ``commit_outcome(error)``
+        on the raised exception before retrying.
         """
+        with _CommitProgress(operation_id, role_name) as progress:
+            return self._write(role_name, simple_name, data, overwrite_columns,
+                               compression_level, newer_than, delete_only, lineage, progress)
+
+    def _write(self, role_name, simple_name, data, overwrite_columns, compression_level,
+               newer_than, delete_only, lineage, progress: _CommitProgress):
         qid = str(uuid.uuid4())
         lp = lambda msg: f"[write][qid={qid}][super={self.super_table.super_name}][table={simple_name}] {msg}"
 
@@ -1375,6 +1817,7 @@ class DataWriter:
             t_last = now
 
         token = None
+        fingerprint = None
         result_tuple = None
         stats_payload = None
 
@@ -1391,8 +1834,16 @@ class DataWriter:
             mark("access")
 
             # --- Convert input -------------------------------------------------
-            given = _as_a_frame(data)
-            dataframe: DataFrame = _wide_whole_numbers_as_decimals(given)
+            if delete_only:
+                used = list(overwrite_columns or ()) + ([newer_than] if isinstance(newer_than, str) else [])
+                uses_value = used.__contains__
+            else:
+                uses_value = lambda name: name not in (ROWID_COL, TIMESTAMP_COL)
+            given = _as_a_frame(data, uses_value)
+            empty_write = not delete_only and all(
+                name in (ROWID_COL, TIMESTAMP_COL) for name in given.columns
+            )
+            dataframe: DataFrame = given if empty_write else _wide_whole_numbers_as_decimals(given)
             # The columns that came as 128-bit whole numbers.
             made_decimals = [] if dataframe is given else [
                 name for name, dtype in given.schema.items() if dataframe.schema[name] != dtype]
@@ -1407,26 +1858,30 @@ class DataWriter:
             self.validation(dataframe, simple_name, overwrite_columns, newer_than, delete_only)
             mark("validate")
 
-            # --- A frame that brings nothing -----------------------------------
-            # A frame without columns has no rows either (``pl.DataFrame()``,
-            # ``pl.DataFrame([])`` for an empty batch of records, an Arrow
-            # table of no fields).  It brings nothing, and the table is left
-            # as it is: nothing is reserved, locked, created or published.
-            #
-            # It used to store a row.  The ``__timestamp__`` literal below has
-            # no column to take its height from in such a frame and makes it
-            # one row high, while no row id had been reserved for a frame of
-            # no rows: a file of one row holding only ``__timestamp__`` joined
-            # the table, a read showed a row of NULLs, no keyed delete could
-            # name it (it has no row id), and as the first write of a name it
-            # made a table no query could read.
-            #
-            # A keyed write of such a frame is refused above (it lacks its key
-            # columns), and a delete of everything takes no notice of what the
-            # frame holds and goes on.
-            if not delete_only and dataframe.width == 0:
-                logger.info(lp("the frame has no columns and no rows: nothing is written"))
-                return (0, 0, 0, 0)
+            if progress.operation_id is not None:
+                # Claim before allocating row IDs or staging files.
+                org, sup = self.super_table.organization, self.super_table.super_name
+                names = [name for name in dataframe.columns if uses_value(name)]
+                fingerprint = _operation_fingerprint("write", {
+                    "keys": list(overwrite_columns or ()), "newer_than": newer_than,
+                    "delete_only": bool(delete_only), "compression_level": compression_level,
+                    "lineage": _operation_lineage(lineage), "columns": incoming_columns,
+                    "made_decimals": [name for name in made_decimals if uses_value(name)],
+                }, dataframe.select(polars.selectors.by_name(*names)) if names else None)
+                token = self.catalog.acquire_simple_lock(org, sup, simple_name, ttl_s=30, timeout_s=60)
+                if not token:
+                    raise TimeoutError(f"Could not acquire lock for simple '{simple_name}'")
+                prior = self.catalog.claim_operation(
+                    org, sup, simple_name, progress.role_name, "write", token, progress.operation_id, fingerprint,
+                )
+                if prior is not None:
+                    return tuple(prior)
+
+            # System columns are populated by the writer. With no user
+            # columns, an append has no data to publish.
+            if empty_write:
+                logger.info(lp("the frame has no user columns: nothing is written"))
+                return self._no_op_receipt(simple_name, token, progress, fingerprint, (0, 0, 0, 0))
 
             # --- Assign table-unique __rowid__ --------------------------------
             # Reserve a contiguous block of ids from the per-table Redis
@@ -1473,12 +1928,13 @@ class DataWriter:
             mark("dedup_ts")
 
             # --- Per-simple Redis lock ----------------------------------------
-            token = self.catalog.acquire_simple_lock(
-                self.super_table.organization, self.super_table.super_name, simple_name,
-                ttl_s=30, timeout_s=60
-            )
-            if not token:
-                raise TimeoutError(f"Could not acquire lock for simple '{simple_name}'")
+            if token is None:
+                token = self.catalog.acquire_simple_lock(
+                    self.super_table.organization, self.super_table.super_name, simple_name,
+                    ttl_s=30, timeout_s=60
+                )
+                if not token:
+                    raise TimeoutError(f"Could not acquire lock for simple '{simple_name}'")
             mark("lock")
 
             # --- Read last snapshot (via leaf pointer) ------------------------
@@ -1510,7 +1966,9 @@ class DataWriter:
                     # read then refused ("No parquet files and no declared
                     # schema") where the name had been unknown.
                     logger.info(lp("table does not exist: a delete has nothing to delete, and creates none"))
-                    return (incoming_columns, 0, 0, 0)
+                    return self._no_op_receipt(
+                        simple_name, token, progress, fingerprint, (incoming_columns, 0, 0, 0),
+                    )
                 # The table comes into being with this write's commit, and
                 # not before it.  It used to be created here, empty, and
                 # taken back when the write failed: which a write cannot do
@@ -1533,6 +1991,7 @@ class DataWriter:
             # for (``processing.vector_is_vouched_for``): asked now, of the
             # snapshot as it was read.
             vector_vouched_for = vector_is_vouched_for(last_simple_table)
+            self._warn_about_legacy_clients(simple_name, last_simple_table)
             # The version of the catalog entry that snapshot was read from: the
             # commit names it, and Redis publishes only over that very entry.
             base_entry_version = getattr(simple_table, "snapshot_entry_version", None)
@@ -1636,6 +2095,7 @@ class DataWriter:
                 stats_file = last_simple_table.get("stats_file")
                 if stats_file:
                     stored_stats_df = load_stats(stats_file, allow_cache=True, profiler=profiler)
+                    legacy_names = legacy_file_candidates(last_simple_table, stored_stats_df)
                     if stored_stats_df is not None and stored_stats_df.height > 0:
                         probe = probe_ranges_from_df(dataframe, overwrite_columns)
                         _probe_desc = {
@@ -1653,6 +2113,11 @@ class DataWriter:
                                 c: dataframe.schema[c] for c in overwrite_columns if c in dataframe.columns},
                             also_walk=[newer_than] if newer_than else None,
                             kinds_out=stats_kinds_seen,
+                            rows_of={
+                                r["file"]: r.get("rows")
+                                for r in (last_simple_table.get("resources") or ()) if r.get("file")
+                            },
+                            never_ruled_out=legacy_names,
                         )
                         pruned = before - len(overlapping_files)
                         logger.debug(lp(
@@ -1667,6 +2132,7 @@ class DataWriter:
                             "step[stats-prune]: stats artifact empty → no pruning, all candidates retained"
                         ))
                 else:
+                    legacy_names = legacy_file_candidates(last_simple_table, None)
                     logger.debug(lp(
                         "step[stats-prune]: snapshot has no stats_file → no pruning, all candidates retained"
                     ))
@@ -1718,6 +2184,7 @@ class DataWriter:
                     without_rowid=rows_without_rowid,
                     statistics=stored_stats_df,
                     kinds_seen=stats_kinds_seen or None,
+                    never_ruled_out=legacy_names,
                 )
                 if rows_without_rowid:
                     raise RowsWithoutRowIdError(
@@ -1753,7 +2220,9 @@ class DataWriter:
                         logger.info(lp("newer_than: all incoming rows are stale — skipping write"))
                         mark("newer_than")
                         total_columns = incoming_columns
-                        result_tuple = (total_columns, 0, 0, 0)
+                        result_tuple = self._no_op_receipt(
+                            simple_name, token, progress, fingerprint, (total_columns, 0, 0, 0),
+                        )
                         stats_payload = {
                             "query_id": qid,
                             "recorded_at": datetime.now(timezone.utc).isoformat(),
@@ -2474,6 +2943,8 @@ class DataWriter:
                     keep_columns=bool(compaction_ran),
                     placed=_placed,
                     files_columns=files_columns,
+                    unchecked_name_files=self._unchecked_column_name_files(
+                        last_simple_table, stored_stats_df, sunset_files, new_resources, footer_md_cache),
                 )
                 mark("update_simple")
 
@@ -2484,88 +2955,29 @@ class DataWriter:
                 # TTL, key evicted, operator DEL), and until this check nothing
                 # told the writer.  Everything written so far is immutable and
                 # unreferenced, so aborting here leaks only harmless garbage.
+                result_tuple = (total_columns, total_rows, inserted, deleted)
+                receipt = ((progress.operation_id, fingerprint, result_tuple)
+                           if progress.operation_id is not None else None)
                 without_the_lock = self._publish_snapshot(
                     simple_name, token, new_snapshot_dict, new_snapshot_path, lp,
                     profiler=profiler, base_version=base_entry_version,
                     base_path=(self.BUILT_FROM_NO_TABLE if built_from_no_table
                                else last_simple_table_path),
+                    progress=progress, receipt=receipt,
                 ) is self.PUBLISHED_WITHOUT_THE_LOCK
                 # The table is there from here on, whoever asks this object.
                 if built_from_no_table:
                     simple_table.to_be_created = False
                 mark("bump_root")
 
-                # --- Store schema + table name in Redis (permanent, not cache) ---
-                # The schema record and the mirrors describe the table's
-                # current snapshot, and are written under the table lock so
-                # that two writers do not write them in the wrong order (a
-                # mirror removes the files its snapshot does not name).  A
-                # write that is published and no longer has the lock leaves
-                # them to the next write, which writes them for the snapshot
-                # that is current then; only the table's name is recorded.
-                enabled_mirrors = None
-                if without_the_lock:
-                    logger.warning(lp(
-                        "published without the table lock: the schema record and the mirrors "
-                        "are left to the next write"))
-                    try:
-                        self.catalog.r.sadd(RK.meta_table_names(
-                            self.super_table.organization, self.super_table.super_name), simple_name)
-                    except Exception as e:
-                        logger.debug(f"[data-writer] table_names Redis write failed: {e}")
                 try:
                     if without_the_lock:
-                        raise _LeftToTheNextWrite()
-                    schema_raw = new_snapshot_dict.get("schema", {})
-                    if isinstance(schema_raw, dict):
-                        schema_json = json.dumps(schema_raw, ensure_ascii=False)
-                    elif isinstance(schema_raw, list):
-                        merged = {}
-                        for item in schema_raw:
-                            if isinstance(item, dict):
-                                merged.update(item)
-                        schema_json = json.dumps(merged, ensure_ascii=False)
+                        self._recover_snapshot_outputs(simple_name, footer_md_cache, lp)
                     else:
-                        schema_json = "{}"
-                    _org, _sup = self.super_table.organization, self.super_table.super_name
-                    # One round trip for the two writes and for the read of
-                    # the lake's mirror formats that mirroring starts with.
-                    # A catalog without the method (an older one, a test
-                    # double) is sent the two writes as before.
-                    _store_and_read = getattr(
-                        self.catalog, "store_schema_and_read_mirrors", None)
-                    if callable(_store_and_read):
-                        _formats = _store_and_read(_org, _sup, simple_name, schema_json)
-                        if isinstance(_formats, list):
-                            enabled_mirrors = _formats
-                    else:
-                        self.catalog.r.set(RK.schema(_org, _sup, simple_name), schema_json)
-                        self.catalog.r.sadd(RK.meta_table_names(_org, _sup), simple_name)
-                except _LeftToTheNextWrite:
-                    pass
-                except Exception as e:
-                    logger.debug(f"[data-writer] schema/table_names Redis write failed: {e}")
-
-                # --- Optional mirroring -------------------------------------------
-                # The formats read above are handed over; without them (the
-                # writes failed, or the catalog has no such read) mirroring
-                # reads them itself, as it always did.  footers: of the files
-                # this write wrote; a mirror that states the table's columns
-                # takes them from there instead of reading the files back.
-                try:
-                    if without_the_lock:
-                        raise _LeftToTheNextWrite()
-                    MirrorFormats.mirror_if_enabled(
-                        super_table=self.super_table,
-                        table_name=simple_name,
-                        simple_snapshot=new_snapshot_dict,
-                        footers=footer_md_cache,
-                        **({} if enabled_mirrors is None else {"mirrors": enabled_mirrors}),
-                    )
-                except _LeftToTheNextWrite:
-                    pass
-                except Exception as e:
-                    logger.error(lp(f"mirroring failed: {e}"))
+                        self._sync_snapshot_outputs(simple_name, new_snapshot_dict, footer_md_cache, lp,
+                                                    token=token, snapshot_path=new_snapshot_path)
+                except Exception as error:
+                    logger.error(lp(f"mirroring failed after publication: {error}"))
                 mark("mirror")
 
                 # Prepare monitoring payload (NOT writing, only enqueue later)
@@ -2611,14 +3023,13 @@ class DataWriter:
                     )
                 )
 
-                result_tuple = (total_columns, total_rows, inserted, deleted)
-
         except BaseException as e:
             # Whatever ended the write: an error, Ctrl-C, a panic of the frame
             # library (which reaches Python as a ``BaseException``).  Nothing
             # is taken back here: a first write stores nothing for its table
             # before its commit, so there is nothing of it to remove.
-            logger.error(lp(f"write() failed: {e!s}"))
+            state = progress.outcome.value if progress.outcome is not None else "unattempted"
+            logger.error(lp(f"write() ended with commit outcome {state}: {e!s}"))
             raise
         finally:
             # Release per-simple lock first
@@ -2705,6 +3116,8 @@ class DataWriter:
         small_only: bool = True,
         compression_level: int = 1,
         lineage: dict | None = None,
+        *,
+        operation_id: str | None = None,
     ) -> dict:
         """Explicit, lock-protected compaction for one simple table.
 
@@ -2763,6 +3176,7 @@ class DataWriter:
             lineage: optional provenance dict — same conventions as
                 ``write``. If omitted a minimal compaction lineage is
                 auto-generated.
+            operation_id: ID returned by ``prepare_operation(..., operation="compact")``.
 
         Returns:
             ``dict`` with keys mirroring the ``write`` stats_payload
@@ -2774,7 +3188,16 @@ class DataWriter:
             TableNotFoundError: the simple table does not exist.
                 Compaction never bootstraps a missing table.
             PermissionError: RBAC check denied write access.
+
+        If an interruption reaches publication, call ``commit_outcome(error)``
+        on the raised exception before retrying.
         """
+        with _CommitProgress(operation_id, role_name) as progress:
+            return self._compact(role_name, simple_name, force_tombstones, small_only,
+                                 compression_level, lineage, progress)
+
+    def _compact(self, role_name, simple_name, force_tombstones, small_only,
+                 compression_level, lineage, progress: _CommitProgress) -> dict:
         qid = str(uuid.uuid4())
         lp = lambda msg: (
             f"[compact][qid={qid}]"
@@ -2793,6 +3216,7 @@ class DataWriter:
             t_last = now
 
         token = None
+        fingerprint = None
         stats_payload: dict | None = None
         result: dict = {
             "query_id": qid,
@@ -2834,7 +3258,7 @@ class DataWriter:
             sup = self.super_table.super_name
             if not self.catalog.root_exists(org, sup):
                 raise SuperTableNotFoundError(org, sup)
-            if not self.catalog.leaf_exists(org, sup, simple_name):
+            if progress.operation_id is None and not self.catalog.leaf_exists(org, sup, simple_name):
                 raise TableNotFoundError(org, sup, simple_name)
 
             # --- Access control ------------------------------------------------
@@ -2860,6 +3284,17 @@ class DataWriter:
                 raise TimeoutError(f"Could not acquire lock for simple '{simple_name}'")
             mark("lock")
 
+            if progress.operation_id is not None:
+                fingerprint = _operation_fingerprint("compact", {
+                    "force_tombstones": force_tombstones, "small_only": small_only,
+                    "compression_level": compression_level, "lineage": _operation_lineage(lineage),
+                })
+                prior = self.catalog.claim_operation(
+                    org, sup, simple_name, progress.role_name, "compact", token, progress.operation_id, fingerprint,
+                )
+                if prior is not None:
+                    return prior
+
             # --- Read last snapshot — refuse to bootstrap ---------------------
             # Compaction is an in-place operation on existing data, so we
             # pass ``create_if_missing=False``. A missing leaf raises
@@ -2875,6 +3310,7 @@ class DataWriter:
             base_entry_version = getattr(simple_table, "snapshot_entry_version", None)
             # As in ``write``: asked of the snapshot as it was read.
             vector_vouched_for = vector_is_vouched_for(last_simple_table)
+            self._warn_about_legacy_clients(simple_name, last_simple_table)
             table_config = self._get_table_config(simple_name)
             files_before = len(last_simple_table.get("resources") or [])
             result["files_before"] = files_before
@@ -2911,7 +3347,7 @@ class DataWriter:
             tombstone_df = (
                 load_tombstone_parts(
                     tombstone_parts(tombstone_path), required=True)
-                if tombstone_path else None
+                if tombstone_path is not None else None
             )
             tombstone_rows = (
                 tombstone_df.height if tombstone_df is not None else 0
@@ -2967,10 +3403,12 @@ class DataWriter:
             # What each file is, where the statistics say it of every
             # candidate: files of one kind are then merged together, and a
             # file no other may be merged with is not read.
+            source_stats = None
             try:
+                if last_simple_table.get("stats_file"):
+                    source_stats = load_stats(last_simple_table["stats_file"], allow_cache=True)
                 _merge_kinds = kinds_for_merging(
-                    load_stats(last_simple_table.get("stats_file"), allow_cache=True)
-                    if last_simple_table.get("stats_file") else None,
+                    source_stats,
                     [r.get("file") for r in (last_simple_table.get("resources") or []) if r.get("file")],
                     footers=footer_md_cache)
             except Exception as e:  # noqa: BLE001 - only what is read, and in which order
@@ -2986,6 +3424,7 @@ class DataWriter:
                     footer_md_out=footer_md_cache,
                     kinds=_merge_kinds,
                     placed=placed,
+                    include_files=legacy_file_candidates(last_simple_table, source_stats),
                 )
             )
             mark("small_file_compact")
@@ -3056,6 +3495,7 @@ class DataWriter:
                 result["files_after"] = files_before
                 result["duration"] = round(time.time() - t0, 6)
                 result["timings"] = {k: round(v, 6) for k, v in timings.items()}
+                result = self._no_op_receipt(simple_name, token, progress, fingerprint, result)
                 stats_payload = dict(result)
                 logger.info(lp(
                     f"compact: nothing to do (files_before={files_before})"
@@ -3199,8 +3639,18 @@ class DataWriter:
                     keep_columns=True,
                     placed=placed,
                     files_columns=files_columns,
+                    unchecked_name_files=self._unchecked_column_name_files(
+                        last_simple_table, combined_stats_df, all_sunset, all_new_resources, footer_md_cache),
                 )
                 mark("update_simple")
+
+                new_resources_list = new_snapshot_dict.get("resources") or []
+                result["files_after"] = len(new_resources_list)
+                receipt = None
+                if progress.operation_id is not None:
+                    result["duration"] = round(time.time() - t0, 6)
+                    result["timings"] = {k: round(v, 6) for k, v in timings.items()}
+                    receipt = (progress.operation_id, fingerprint, result)
 
                 # --- Fence + publish: lock still ours, leaf pointer, root bump ---
                 # Same hazard as write(): compaction sunsets files, so
@@ -3209,37 +3659,27 @@ class DataWriter:
                 without_the_lock = self._publish_snapshot(
                     simple_name, token, new_snapshot_dict, new_snapshot_path, lp,
                     base_version=base_entry_version, base_path=last_simple_table_path,
+                    progress=progress, receipt=receipt,
                 ) is self.PUBLISHED_WITHOUT_THE_LOCK
                 mark("bump_root")
 
-                # --- Mirroring ---------------------------------------------------
-                # Under the table lock only: see ``write``.
                 try:
                     if without_the_lock:
-                        logger.warning(lp(
-                            "published without the table lock: the mirrors are left to the next write"))
+                        self._recover_snapshot_outputs(simple_name, footer_md_cache, lp, tidy=True)
                     else:
-                        # tidy: a table that is no longer mirrored is rid
-                        # of what was made for its mirrors, and a mirror of
-                        # what its newest version does not name.
-                        # footers: of the files this compaction wrote.
-                        MirrorFormats.mirror_if_enabled(
-                            super_table=self.super_table,
-                            table_name=simple_name,
-                            simple_snapshot=new_snapshot_dict,
-                            tidy=True,
-                            footers=footer_md_cache,
-                        )
-                except Exception as e:
-                    logger.error(lp(f"mirroring failed: {e}"))
+                        self._sync_snapshot_outputs(simple_name, new_snapshot_dict, footer_md_cache,
+                                                    lp, tidy=True, store_schema=False,
+                                                    token=token, snapshot_path=new_snapshot_path)
+                except Exception as error:
+                    logger.error(lp(f"mirroring failed after publication: {error}"))
                 mark("mirror")
 
                 # --- Final stats payload -----------------------------------------
-                new_resources_list = new_snapshot_dict.get("resources") or []
-                result["files_after"] = len(new_resources_list)
-                result["duration"] = round(time.time() - t0, 6)
-                result["timings"] = {k: round(v, 6) for k, v in timings.items()}
                 stats_payload = dict(result)
+                stats_payload["duration"] = round(time.time() - t0, 6)
+                stats_payload["timings"] = {k: round(v, 6) for k, v in timings.items()}
+                if receipt is None:
+                    result.update(duration=stats_payload["duration"], timings=stats_payload["timings"])
 
                 logger.info(lp(
                     f"compact: files {files_before} → {len(new_resources_list)} "
@@ -3247,8 +3687,9 @@ class DataWriter:
                     f"duration={result['duration']:.3f}s)"
                 ))
 
-        except Exception as e:
-            logger.error(lp(f"compact() failed: {e!s}"))
+        except BaseException as e:
+            state = progress.outcome.value if progress.outcome is not None else "unattempted"
+            logger.error(lp(f"compact() ended with commit outcome {state}: {e!s}"))
             raise
         finally:
             # Release per-simple lock first
@@ -3353,19 +3794,17 @@ class DataWriter:
                 )
 
     def validation(self, dataframe: DataFrame, simple_name: str, overwrite_columns: list, newer_than: str = None, delete_only: bool = False):
-        if len(simple_name) == 0 or len(simple_name) > 128:
-            raise ValueError("SimpleTable name can't be empty or longer than 128")
-        if simple_name == self.super_table.super_name:
-            raise ValueError("SimpleTable name can't match with SuperTable name")
-        pattern = r"^[A-Za-z_][A-Za-z0-9_]*$"
-        if not re.match(pattern, simple_name):
-            raise ValueError(
-                f"Invalid table name: '{simple_name}'. "
-                "Table names must start with a letter/underscore and contain only alphanumeric/underscore characters."
-            )
+        _validate_table_name(simple_name, self.super_table.super_name)
         if isinstance(overwrite_columns, str):
             raise ValueError("overwrite columns must be list")
         self._refuse_columns_a_read_takes_for_one(dataframe.columns)
+        if not delete_only:
+            for name, dtype in dataframe.schema.items():
+                if name in (ROWID_COL, TIMESTAMP_COL):
+                    continue
+                for kind in _polars_types(dtype):
+                    if isinstance(kind, polars.Struct):
+                        _refuse_struct_collision(name, (field.name for field in kind.fields))
         if overwrite_columns and not all(col in dataframe.columns for col in overwrite_columns):
             raise ValueError("Some overwrite columns are not present in the dataset")
         # A write that stores rows gives each its own ``__rowid__`` and
@@ -3397,3 +3836,4 @@ class DataWriter:
         # written before holds.
         if not delete_only:
             _refuse_times_finer_than_a_microsecond(dataframe)
+            _refuse_instants_no_read_returns(dataframe)

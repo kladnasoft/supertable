@@ -4,6 +4,7 @@ import json
 import hashlib
 from typing import Dict, List, Optional
 
+from supertable.rbac.filter_builder import FilterBuilder
 from supertable.rbac.permissions import RoleType
 
 WILDCARD = "*"
@@ -15,12 +16,13 @@ def normalize_allowed_columns(columns) -> List[str]:
     ``None`` / key absent        → ``["*"]``   (the documented default)
     ``["*"]``                    → ``["*"]``   (the unrestricted sentinel)
     ``["id", "*"]``              → ``["id"]``  (the ``"*"`` never widens)
-    ``[]`` / only blanks         → ``[]``      (empty means none → deny)
+    ``[]`` / only empty strings  → ``[]``      (empty means none → deny)
 
     The mixed case is S7: ``allowed_columns=["id", "*"]`` reached the view
     builder verbatim and emitted ``SELECT id, *``, handing back every column
     the mask was supposed to hide.  ``"*"`` is not a real column name, so the
     only safe reading of a list that also names columns is *those columns*.
+    Spaces are part of the stored identifier.
     """
     if columns is None:
         return [WILDCARD]
@@ -29,7 +31,7 @@ def normalize_allowed_columns(columns) -> List[str]:
     if not isinstance(columns, (list, tuple, set)):
         raise ValueError(f"Invalid columns definition in RBAC role: {columns!r}")
 
-    cols = [str(c).strip() for c in columns]
+    cols = [str(c) for c in columns]
     if not cols:
         return []
     named = [c for c in cols if c and c != WILDCARD]
@@ -38,6 +40,17 @@ def normalize_allowed_columns(columns) -> List[str]:
     if all(c == WILDCARD for c in cols):
         return [WILDCARD]
     return []
+
+
+def normalize_excluded_columns(columns) -> List[str]:
+    """Read an exclusion list using the exact stored column spellings."""
+    if columns is None:
+        return []
+    if not isinstance(columns, (list, tuple, set)) or any(
+        not isinstance(name, str) or name in ("", WILDCARD) for name in columns
+    ):
+        raise ValueError("exclude_columns must be a list of nonempty column names")
+    return list(columns)
 
 
 class RowColumnSecurity:
@@ -112,11 +125,30 @@ class RowColumnSecurity:
         must say so with an explicit ``{"*": ...}`` entry.
         """
         for table_name, table_def in self.tables.items():
+            if not isinstance(table_def, dict):
+                raise ValueError(f"Invalid policy for table {table_name!r}: expected an object")
+            unknown = table_def.keys() - {"columns", "filters", "access", "exclude_columns"}
+            if unknown:
+                raise ValueError(f"Unknown policy keys for table {table_name!r}: {sorted(unknown)}")
+            access = table_def.get("access")
+            if access is not None:
+                if not isinstance(access, str) or access.strip().lower() not in ("allow", "deny"):
+                    raise ValueError(f"Invalid access for table {table_name!r}: use allow or deny")
+                table_def["access"] = access.strip().lower()
+            if table_def.get("exclude_columns") is not None:
+                table_def["exclude_columns"] = sorted(set(
+                    normalize_excluded_columns(table_def["exclude_columns"])
+                ))
             if "columns" not in table_def:
                 table_def["columns"] = ["*"]
             if "filters" not in table_def:
                 table_def["filters"] = ["*"]
             self._reject_mixed_wildcard(table_name, table_def["columns"])
+            if table_def["filters"] != ["*"]:
+                try:
+                    FilterBuilder("__check__", ["*"], table_def)
+                except (ValueError, KeyError, TypeError, AttributeError) as error:
+                    raise ValueError(f"Invalid filters for table {table_name!r}: {error}") from error
 
         self.sort_all()
         self.create_content_hash()
@@ -132,7 +164,7 @@ class RowColumnSecurity:
         """
         if not isinstance(columns, (list, tuple, set)):
             return
-        cols = [str(c).strip() for c in columns]
+        cols = [str(c) for c in columns]
         named = [c for c in cols if c and c != WILDCARD]
         if named and any(c == WILDCARD for c in cols):
             raise ValueError(

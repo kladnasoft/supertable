@@ -202,8 +202,8 @@ def test_the_estimator_asks_the_schema_where_the_statistics_do_not_record_the_zo
     schema = {"k": "Date", "at": "Datetime(time_unit='us', time_zone=None)",
               "seen": "Datetime(time_unit='us', time_zone='UTC')",
               "__timestamp__": "Datetime(time_unit='us', time_zone='UTC')"}
-    # ``at`` is without a zone by the schema; ``other`` is not in it, and is taken to have one
-    assert DataEstimator._dates_and_zones([a], old, schema) == (("k",), ("other", "seen"))
+    # A recent declaration cannot establish the zone of either legacy file.
+    assert DataEstimator._dates_and_zones([a], old, schema) == (("k",), ("at", "other", "seen"))
     assert DataEstimator._dates_and_zones([a], statistics(a), schema) == (("k",), ("seen",))
     assert DataEstimator._dates_and_zones([a], None, schema) == (None, None)
     # a struct with a field of each kind has a zone
