@@ -40,7 +40,7 @@ import time
 import threading
 import uuid
 from collections import OrderedDict
-from typing import Dict, Optional, Set, Tuple
+from typing import Callable, Dict, Optional, Set, Tuple
 
 import redis
 from supertable.config.defaults import logger
@@ -166,6 +166,7 @@ class RedisLocking:
         ttl_s: int = 30,
         timeout_s: int = 30,
         retry_interval: float = 0.05,
+        *, token: Optional[str] = None, try_acquire: Optional[Callable[[str, int], bool]] = None,
     ) -> Optional[str]:
         """
         Attempt to acquire a lock on *key* using SET NX EX.
@@ -177,23 +178,36 @@ class RedisLocking:
         A background heartbeat automatically extends the lock at half-TTL
         while it is held.  The ``ttl_s`` controls crash recovery time only.
         """
-        token = uuid.uuid4().hex
-        ttl_ms = max(1000, int(ttl_s) * 1000)
+        token = uuid.uuid4().hex if token is None else token
+        ttl = max(1, int(ttl_s))
+        ttl_ms = ttl * 1000
         deadline = time.time() + max(1, int(timeout_s))
-        while time.time() < deadline:
+        try:
+            while time.time() < deadline:
+                try:
+                    ok = (self.r.set(key, token, nx=True, ex=ttl) if try_acquire is None
+                          else try_acquire(token, ttl))
+                    if ok:
+                        with self._held_lock:
+                            self._held[key] = (token, ttl_ms)
+                            self._lost.pop((key, token), None)
+                            _note_holder(self)
+                            if self._hb_thread is None or not self._hb_thread.is_alive():
+                                self._start_heartbeat()
+                        return token
+                except redis.RedisError as e:
+                    logger.debug(f"[redis-lock] acquire error on {key}: {e}")
+                time.sleep(retry_interval)
+        except BaseException:
+            # Redis may have accepted the SET before the caller got its token.
             try:
-                ok = self.r.set(key, token, nx=True, ex=max(1, int(ttl_s)))
-                if ok:
-                    with self._held_lock:
-                        self._held[key] = (token, ttl_ms)
-                        self._lost.pop((key, token), None)
-                        _note_holder(self)
-                        if self._hb_thread is None or not self._hb_thread.is_alive():
-                            self._start_heartbeat()
-                    return token
-            except redis.RedisError as e:
-                logger.debug(f"[redis-lock] acquire error on {key}: {e}")
-            time.sleep(retry_interval)
+                try:
+                    self.release(key, token)
+                except BaseException:
+                    pass
+            finally:
+                self._forget_token(key, token)
+            raise
         return None
 
     # ------------------------------------------------------------------ ownership
@@ -249,35 +263,34 @@ class RedisLocking:
         renewing the lock, so that a caller can tell "the lock was not ours"
         from "nobody knows".
         """
-        failure: Optional[redis.RedisError] = None
         try:
             res = self._release_if_token(keys=[key], args=[token])
-            released = int(res or 0) == 1
+            return int(res or 0) == 1
         except redis.RedisError as e:
             logger.debug(f"[redis-lock] release error on {key}: {e}")
-            released = False
-            failure = e
+            if strict:
+                raise
+            return False
+        except BaseException:
+            # Repeating this token-checked delete cannot release a successor.
+            try:
+                self._release_if_token(keys=[key], args=[token])
+            except BaseException:
+                pass
+            raise
+        finally:
+            self._forget_token(key, token)
 
-        # Always remove from held tracking (even if Lua returned 0, the key
-        # may have expired — either way this instance no longer owns it).
-        # Decide whether to stop heartbeat inside the lock, but execute
-        # _stop_heartbeat outside to avoid deadlock (heartbeat thread also
-        # acquires _held_lock).
-        should_stop_hb = False
+    def _forget_token(self, key: str, token: str) -> None:
+        heartbeat = None
         with self._held_lock:
             held_entry = self._held.get(key)
             if held_entry is not None and held_entry[0] == token:
                 del self._held[key]
             if not self._held:
-                should_stop_hb = True
                 _forget_holder(self)
-
-        if should_stop_hb:
-            self._stop_heartbeat()
-
-        if strict and failure is not None:
-            raise failure
-        return released
+                heartbeat = self._detach_heartbeat_locked()
+        self._join_heartbeat(heartbeat)
 
     # ------------------------------------------------------------------ extend
 
@@ -298,17 +311,27 @@ class RedisLocking:
     # ------------------------------------------------------------------ heartbeat
 
     def _start_heartbeat(self) -> None:
-        self._hb_stop.clear()
-        self._hb_thread = threading.Thread(target=self._hb_loop, daemon=True)
+        self._hb_stop = threading.Event()
+        self._hb_thread = threading.Thread(target=self._hb_loop, args=(self._hb_stop,), daemon=True)
         self._hb_thread.start()
 
-    def _stop_heartbeat(self) -> None:
+    def _detach_heartbeat_locked(self) -> Optional[threading.Thread]:
         self._hb_stop.set()
-        if self._hb_thread is not None and self._hb_thread.is_alive():
-            self._hb_thread.join(timeout=2.0)
+        heartbeat = self._hb_thread
         self._hb_thread = None
+        return heartbeat
 
-    def _hb_loop(self) -> None:
+    @staticmethod
+    def _join_heartbeat(heartbeat: Optional[threading.Thread]) -> None:
+        if heartbeat is not None and heartbeat.is_alive():
+            heartbeat.join(timeout=2.0)
+
+    def _stop_heartbeat(self) -> None:
+        with self._held_lock:
+            heartbeat = self._detach_heartbeat_locked()
+        self._join_heartbeat(heartbeat)
+
+    def _hb_loop(self, stop: threading.Event) -> None:
         """
         Refresh all held locks at half their TTL.
 
@@ -316,7 +339,7 @@ class RedisLocking:
         held locks.  Uses ``Event.wait`` so ``_stop_heartbeat`` can interrupt
         immediately without waiting for the full interval.
         """
-        while not self._hb_stop.is_set():
+        while not stop.is_set():
             # Compute sleep interval from held locks
             with self._held_lock:
                 if not self._held:
@@ -325,8 +348,7 @@ class RedisLocking:
 
             # Sleep for half the shortest TTL
             interval_s = max(1.0, (min_ttl_ms / 1000.0) / 2.0)
-            self._hb_stop.wait(timeout=interval_s)
-            if self._hb_stop.is_set():
+            if stop.wait(timeout=interval_s):
                 break
 
             # Snapshot held locks under the lock, then extend outside of it

@@ -177,13 +177,16 @@ class TestAccessAndLock:
         dw = _build_writer()
         MockSimple.return_value = _mk_simple_mock(_snapshot([]))
         dw._get_table_config = MagicMock(return_value={})
+        dw.catalog.acquire_simple_lock.side_effect = lambda *args, token, **kwargs: token
 
         dw.compact("admin", "tbl")
 
+        token = dw.catalog.acquire_simple_lock.call_args.kwargs["token"]
+        assert isinstance(token, str) and token
         dw.catalog.acquire_simple_lock.assert_called_once_with(
-            "acme", "warehouse", "tbl", ttl_s=30, timeout_s=60,
+            "acme", "warehouse", "tbl", ttl_s=30, timeout_s=60, token=token, for_write=True,
         )
-        dw.catalog.release_simple_lock.assert_called_once()
+        dw.catalog.release_simple_lock.assert_called_once_with("acme", "warehouse", "tbl", token)
 
     @patch(_P_AUDIT)
     @patch(_P_MON_WRITER)

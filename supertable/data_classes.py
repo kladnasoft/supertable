@@ -103,6 +103,10 @@ class SuperSnapshot:
     decimal_scan_metadata: Dict[str, Tuple[str, Optional[tuple]]] = field(default_factory=dict)
     #: Columns whose Parquet bounds may omit NaNs. None means unknown columns.
     unsafe_float_columns: Optional[Tuple[str, ...]] = ()
+    #: Physical names to reserve when assigning aliases to legacy columns.
+    legacy_physical_names: frozenset[str] = frozenset()
+    #: Columns whose stored statistics record a zoned timestamp leaf.
+    confirmed_zoned_columns: frozenset[str] = frozenset()
 
 
 @dataclass

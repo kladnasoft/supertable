@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import json
 import os
 import threading
 import time
 import uuid as _uuid
 import weakref
-from typing import Dict, Optional, List
+from typing import Dict, Optional, List, Tuple
 
 import duckdb
 
@@ -24,6 +25,8 @@ from supertable.data_classes import Reflection
 from supertable.processing import ROWID_COL as ROWID_SYSTEM_COL, TIMESTAMP_COL as TIMESTAMP_SYSTEM_COL
 from supertable.processing import session_timezone_is_utc
 from supertable.engine.float_scan import tables_needing_float_materialization
+from supertable.legacy_columns import is_suffixed_system_column
+from supertable.rbac.access_control import _check_column_policy
 
 from supertable.engine.engine_common import (
     hashed_table_name,
@@ -34,6 +37,7 @@ from supertable.engine.engine_common import (
     rewrite_query_with_hashed_tables,
     planned_readings_of,
     row_cap_of,
+    quote_identifier,
     init_connection,
     apply_runtime_pragmas,
     create_rbac_view,
@@ -402,11 +406,12 @@ def _thread_token() -> object:
 class _DatabasePool:
     """The databases of a process's reads; the module comment has the rules."""
 
-    def __init__(self, time_fn=time.monotonic, ident_fn=_thread_token):
+    def __init__(self, time_fn=time.monotonic, ident_fn=_thread_token, *, guard_dates=False):
         self._lock = threading.Lock()
         self._databases: List[_Database] = []
         self._time = time_fn
         self._ident = ident_fn
+        self._guard_dates = guard_dates
         #: Holds to give back.  Appended without the lock (``give_back``, and
         #: the finalizer of a lost lease), counted off under it.
         self.returned: "collections.deque[_Hold]" = collections.deque()
@@ -453,7 +458,7 @@ class _DatabasePool:
             return free
         cap = _setting_int("SUPERTABLE_DUCKDB_POOL_MAX", 0)
         if cap <= 0 or len(self._databases) < cap:
-            db = _Database(self._time())
+            db = _Database(self._time(), guard_dates=self._guard_dates)
             self._databases.append(db)
             return db
         # Every database has a read open on it and no more may be made: the
@@ -585,6 +590,7 @@ _THREAD = threading.local()
 _ACTIVE = threading.local()
 
 _POOL = _DatabasePool()
+_DATE_POOL = _DatabasePool(guard_dates=True)
 
 # The pools of the processes this one was forked from, kept so that nothing
 # of them is closed or collected here (``_start_a_pool_of_its_own``).
@@ -602,10 +608,12 @@ def _start_a_pool_of_its_own() -> None:
     the pool off, the forking thread goes on with its own database in the
     child, as it always did.)
     """
-    global _POOL
-    _POOL.inert = True
-    _INHERITED.append(_POOL)
+    global _POOL, _DATE_POOL
+    for pool in (_POOL, _DATE_POOL):
+        pool.inert = True
+        _INHERITED.append(pool)
     _POOL = _DatabasePool()
+    _DATE_POOL = _DatabasePool(guard_dates=True)
     _ACTIVE.database = None
 
 
@@ -617,20 +625,21 @@ def _pool_enabled() -> bool:
     return bool(getattr(settings, "SUPERTABLE_DUCKDB_POOL_ENABLED", True))
 
 
-def _thread_database() -> _Database:
-    db = getattr(_THREAD, "database", None)
+def _thread_database(*, guard_dates=False) -> _Database:
+    slot = "date_database" if guard_dates else "database"
+    db = getattr(_THREAD, slot, None)
     if db is None:
-        db = _Database()
-        _THREAD.database = db
+        db = _Database(guard_dates=guard_dates)
+        setattr(_THREAD, slot, db)
     db.registries()
     return db
 
 
-def _checkout() -> _Lease:
+def _checkout(*, guard_dates=False) -> _Lease:
     """Hand this thread's next read its database."""
     if not _pool_enabled():
-        return _Lease(_thread_database())
-    return _POOL.checkout()
+        return _Lease(_thread_database(guard_dates=guard_dates))
+    return (_DATE_POOL if guard_dates else _POOL).checkout()
 
 
 def _current_database() -> _Database:
@@ -645,20 +654,129 @@ def _current_database() -> _Database:
     return _POOL.peek()
 
 
+def _shows_zoned_columns(snapshot, names, zoned) -> bool:
+    if names.intersection(zoned):
+        return True
+    return bool(getattr(snapshot, "files_to_check_names", None)) and any(
+        is_suffixed_system_column(name) and name.rsplit("_", 1)[0] in zoned for name in names
+    )
+
+
+def _local_quantifiers(reflection, parser) -> tuple:
+    operands = parser.quantified_operands()
+    if not operands or session_timezone_is_utc() or parser.uses_original_relations():
+        return ()
+
+    def proved_zoned(operand, source):
+        kind, name = operand
+        if kind == "zoned":
+            return True
+        if kind != "column" or source is None:
+            return False
+        lake, table = source
+        snapshots = [sup for sup in reflection.supers if name_as_compared(sup.simple_name) == name_as_compared(table)
+                     and (not lake or name_as_compared(sup.super_name) == name_as_compared(lake))]
+        if len(snapshots) != 1:
+            return False
+        snapshot = snapshots[0]
+        several = snapshot.columns_of_several_types
+        if several is None or name not in snapshot.confirmed_zoned_columns or any(
+            column == EVERY_COLUMN or name_as_compared(column) == name for column in several
+        ):
+            return False
+        dtype = next((str(dtype).lower() for column, dtype in (snapshot.column_types or {}).items()
+                      if name_as_compared(column) == name), "")
+        return dtype in {"timestamptz", "timestamp with time zone"} or (
+            dtype.startswith("datetime(") and ("time_zone='" in dtype or 'time_zone="' in dtype)
+        )
+
+    return tuple(index for index, (left, right, source, scalar) in enumerate(operands)
+                 if scalar and right[0] == "local" and proved_zoned(left, source))
+
+
+_QUANTIFIED_CAST_ADVICE = "Cast the subquery's output to TIMESTAMPTZ to compare in the session time zone."
+_LOCAL_TEMPORAL_TYPES = {"DATE", "TIMESTAMP", "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP_SEC", "TIMESTAMP_S"}
+
+
+def _changes_local_to_zoned(before, after) -> bool:
+    """Detect the conversion, including in a list or other nested value."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        if before.get("id") in _LOCAL_TEMPORAL_TYPES and after.get("id") == "TIMESTAMP WITH TIME ZONE":
+            return True
+        return any(_changes_local_to_zoned(value, after.get(key)) for key, value in before.items())
+    if isinstance(before, list) and isinstance(after, list):
+        # Struct fields can be listed in a different order by their casts.
+        if all(isinstance(item, dict) and "key" in item for item in before + after):
+            fields = {name_as_compared(item["key"]): item.get("value") for item in after}
+            return any(_changes_local_to_zoned(item.get("value"), fields.get(name_as_compared(item["key"])))
+                       for item in before)
+        return any(_changes_local_to_zoned(left, right) for left, right in zip(before, after))
+    return False
+
+
+def _check_quantified_temporal_casts(cursor, query: str) -> None:
+    """Inspect the bound comparisons without executing the user's SELECT.
+
+    DuckDB lowers IN/ANY/ALL to marker joins. The implicit cast on the
+    subquery side of a marker join can interpret a DATE or naive TIMESTAMP
+    in UTC. An explicit cast in the subquery is a projection instead.
+    The unoptimized plan retains the distinction, including for correlated
+    and multi-column comparisons and when a CTE supplies an operand.
+    """
+    try:
+        raw, = cursor.execute("SELECT json_serialize_plan(?, optimize := false)", [query]).fetchone()
+        bound = json.loads(raw)
+        if bound.get("error") or not bound.get("plans"):
+            raise ValueError(bound.get("error_message", "DuckDB returned no bound plan"))
+    except (duckdb.Error, ValueError, TypeError) as error:
+        raise ValueError(f"Could not verify the types of a quantified comparison. {_QUANTIFIED_CAST_ADVICE}") from error
+
+    pending = list(bound["plans"])
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if node.get("join_type") == "MARK":
+                for condition in node.get("conditions", ()):
+                    right = condition.get("right") or {}
+                    if right.get("expression_class") == "BOUND_CAST" and _changes_local_to_zoned(
+                            (right.get("child") or {}).get("return_type"), right.get("return_type")):
+                        raise ValueError(
+                            "A quantified subquery can compare a zoned timestamp with a local date or timestamp "
+                            f"using UTC. {_QUANTIFIED_CAST_ADVICE}"
+                        )
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+
+
+def _explain_prefix(options: str) -> str:
+    return "EXPLAIN " + ((options.strip() + " ") if options and options.strip() else "")
+
+
 def _must_guard_date_expressions(reflection: Reflection, parser: SQLParser) -> bool:
     if session_timezone_is_utc():
         return False
     makes_date = getattr(parser, "makes_date", None)
     date_expression = callable(makes_date) and makes_date() is True
-    policies = (getattr(reflection, "rbac_views", None) or {}).values()
-    temporal = [temporal_types_of_condition(view.where_clause) for view in policies
-                if getattr(view, "where_clause", None)]
-    if not date_expression and not any(makes_date for _, makes_date in temporal):
+    policies = getattr(reflection, "rbac_views", None) or {}
+    temporal = {alias: temporal_types_of_condition(view.where_clause)
+                for alias, view in policies.items() if getattr(view, "where_clause", None)}
+    if not date_expression and not any(makes_date for _, makes_date in temporal.values()):
         return False
-    return (any(zoned for zoned, _ in temporal)
-            or parser.may_hold_a_zone()
-            or any(snapshot.files and snapshot.columns_with_a_zone != ()
-                   for snapshot in reflection.supers))
+    if parser.may_hold_a_zone() or any(zoned for zoned, _ in temporal.values()):
+        return True
+    snapshots = {(snapshot.super_name, snapshot.simple_name): snapshot for snapshot in reflection.supers}
+    for table in parser.get_table_tuples():
+        snapshot = snapshots.get((table.super_name, table.simple_name))
+        if snapshot is None or not snapshot.files or snapshot.columns_with_a_zone == ():
+            continue
+        if snapshot.columns_with_a_zone is None or not table.columns or table.alias in temporal:
+            return True
+        names = {name_as_compared(name) for name in
+                 (*table.columns, *table.optional_columns, *table.possible_columns)}
+        if _shows_zoned_columns(snapshot, names, snapshot.columns_with_a_zone):
+            return True
+    return False
 
 
 def _shared_state():
@@ -669,7 +787,7 @@ def _shared_state():
 
 def pool_snapshot() -> List[Dict]:
     """Diagnostics: the pool's databases and what each holds."""
-    return _POOL.snapshot()
+    return _POOL.snapshot() + _DATE_POOL.snapshot()
 
 
 def reset_shared_duckdb_state() -> None:
@@ -680,12 +798,14 @@ def reset_shared_duckdb_state() -> None:
     DuckDB closes it when the last of their streams has closed.  The
     thread's own database (pool off) is closed whatever is open on it, as it
     always was: only that thread reads on it."""
-    _POOL.reset()
-    db = getattr(_THREAD, "database", None)
-    if db is not None:
-        _THREAD.database = None
-        with db.lock:
-            db.discard()
+    for pool in (_POOL, _DATE_POOL):
+        pool.reset()
+    for slot in ("database", "date_database"):
+        db = getattr(_THREAD, slot, None)
+        if db is not None:
+            setattr(_THREAD, slot, None)
+            with db.lock:
+                db.discard()
 
 
 def _invalidated(error: BaseException) -> bool:
@@ -709,6 +829,44 @@ def _let_go_if_invalidated(database: Optional[_Database], con, error: BaseExcept
             logger.warning(
                 f"[duckdb] DuckDB invalidated a read database ({error}); "
                 f"the next read on it makes a new connection")
+
+
+def _materialize_row_policy(cursor, database, connection, table, source, alias, base_view=None) -> None:
+    # Bind the caller's SQL only after this independent statement has applied
+    # the policy. DuckDB's errors here can contain values that it filtered out.
+    try:
+        cursor.execute(f"CREATE TABLE {table} AS {source}")
+    except (duckdb.IOException, duckdb.HTTPException) as error:
+        raise type(error)(f"Could not read the data files for table alias {alias!r}.") from None
+    except duckdb.Error as error:
+        _let_go_if_invalidated(database, connection, error)
+        if base_view is not None and not _invalidated(error) and not isinstance(
+            error, (duckdb.BinderException, duckdb.ConversionException, duckdb.FatalException),
+        ):
+            # A damaged column chunk can raise the same class as a policy
+            # exception. Drain the unfiltered source only on this error path.
+            try:
+                result = cursor.execute(f"SELECT * FROM {quote_identifier(base_view)}")
+                with result.to_arrow_reader(65_536) as batches:
+                    for _ in batches:
+                        pass
+            except duckdb.Error as source_error:
+                _let_go_if_invalidated(database, connection, source_error)
+                raise duckdb.IOException(f"Could not read the data files for table alias {alias!r}.") from None
+        raise PermissionError(f"Could not apply the row filter for table alias {alias!r}.") from None
+
+
+def _bind_original_relations(cursor, relations) -> None:
+    """Expose the authorized tables under the names used in the original SQL."""
+    for (schema, table), view in relations.items():
+        name = quote_identifier(table)
+        body = f"SELECT * FROM memory.main.{quote_identifier(view)}"
+        if schema:
+            namespace = quote_identifier(schema)
+            cursor.execute(f"CREATE SCHEMA IF NOT EXISTS {namespace}")
+            cursor.execute(f"CREATE VIEW {namespace}.{name} AS {body}")
+        else:
+            cursor.execute(f"CREATE TEMP VIEW {name} AS {body}")
 
 
 class DuckDBEngine:
@@ -790,9 +948,7 @@ class DuckDBEngine:
             con = duckdb.connect()
             init_connection(con, temp_dir=temp_dir)
             if database.guard_dates:
-                # This setting belongs to the entire database. Each guarded
-                # read has a private database so other cursors retain their
-                # own optimizer settings.
+                # This setting applies to every cursor of this database.
                 con.execute("SET GLOBAL disabled_optimizers = 'statistics_propagation'")
             # httpfs (and both cache settings) are configured lazily on the first
             # query via _ready_connection → configure_httpfs_and_s3.  They cannot be
@@ -910,6 +1066,9 @@ class DuckDBEngine:
             alias_to_several: Optional[dict] = None,
             dated: Optional[set] = None,
             guarded_floats=(),
+            row_policies: Optional[List[Tuple[str, str, str, str]]] = None,
+            original_relations: Optional[dict] = None,
+            local_quantifiers: tuple = (),
     ):
         """Build reflection -> tombstone -> RBAC views and rewrite the query.
 
@@ -1071,12 +1230,15 @@ class DuckDBEngine:
                     required = None
                 projections = file_projections(
                     con, self.storage, files, source.files_to_check_names,
-                    schema_names=source.columns, referenced_names=required,
+                    schema_names=(*source.columns, *getattr(source, "legacy_physical_names", ())),
+                    referenced_names=required,
                     presigned=tried_presign, log_prefix=log_prefix,
                 )
                 if projections:
                     scan_options[alias] = {"file_projections": projections}
-            if source is not None and source.decimal_scan_metadata:
+            policy = (getattr(reflection, "rbac_views", None) or {}).get(alias)
+            count_without_filter = parser.counts_rows_only() is True and not getattr(policy, "where_clause", None)
+            if source is not None and source.decimal_scan_metadata and not count_without_filter:
                 from supertable.engine.decimal_scan import decimal_projections
 
                 projections = decimal_projections(
@@ -1283,6 +1445,8 @@ class DuckDBEngine:
             return {"possible_columns": list(names)} if names else {}
 
         if rbac_views:
+            counts_rows_only = parser.counts_rows_only() is True
+            policy_limit = parser.row_policy_limit()
             policy_tables: dict[str, str] = {}
             for alias in list(query_alias_to_name.keys()):
                 view_def = rbac_views.get(alias)
@@ -1298,6 +1462,10 @@ class DuckDBEngine:
                             filter_only_columns=filter_only.get(alias),
                             **seen_where_held(alias),
                         )
+                        if counts_rows_only:
+                            body = f"SELECT 1 AS row_present FROM ({body}) AS counted_rows"
+                        if type(policy_limit) is int:
+                            body = f"{body} LIMIT {policy_limit}"
                         held = policy_tables.get(body)
                         if held is None:
                             # Unlike kept views, another stream's materialised
@@ -1306,15 +1474,10 @@ class DuckDBEngine:
                             held = free_name(f"rbac_{source}_{suffix}",
                                              lambda suffix: f"rbac_{source}_{suffix}")
                             created_tables.append(held)
-                            # Populate only policy-visible data in a separate
-                            # statement before DuckDB sees the caller's SQL.
-                            try:
-                                con.execute(f"CREATE TABLE {held} AS {body}")
-                            except duckdb.Error as error:
-                                _let_go_if_invalidated(_current_database(), con, error)
-                                raise PermissionError(
-                                    f"Could not apply the row filter for table alias {alias!r}."
-                                ) from None
+                            if row_policies is None:
+                                _materialize_row_policy(con, _current_database(), con, held, body, alias, source)
+                            else:
+                                row_policies.append((held, body, alias, source))
                             policy_tables[body] = held
                         query_alias_to_name[alias] = held
                         continue
@@ -1353,16 +1516,15 @@ class DuckDBEngine:
             parser.original_query, query_alias_to_name,
             readings=planned_readings_of(parser),
             row_cap=row_cap_of(parser),
+            original_relations=original_relations,
+            local_quantifiers=local_quantifiers,
         )
         # EXPLAIN [ANALYZE] wrapper: ask DuckDB for the plan of the rewritten
         # query (over the reflection/tombstone/RBAC view chain) instead of
         # the rows. The prefix is applied to the final SQL so the plan
         # reflects exactly what a real read would execute.
         if explain:
-            _opts = (explain_options or "").strip()
-            executing_query = (
-                f"EXPLAIN {(_opts + ' ') if _opts else ''}{executing_query}"
-            )
+            executing_query = _explain_prefix(explain_options) + executing_query
         parser.executing_query = executing_query
 
         return executing_query, tried_presign
@@ -1425,15 +1587,16 @@ class DuckDBEngine:
         try:
             guard_dates = _must_guard_date_expressions(reflection, parser)
             guarded_floats = tables_needing_float_materialization(reflection, parser)
-            if guard_dates or guarded_floats:
+            preserve_names = parser.uses_original_relations() is True
+            if guarded_floats or preserve_names:
                 lease = _Lease(_Database(guard_dates=guard_dates), discard_on_release=True)
             else:
-                lease = _checkout()
+                lease = _checkout(guard_dates=guard_dates)
             _ACTIVE.database = lease.database
             return self._stream(
                 lease, reflection, parser, query_manager, timer_capture,
                 log_prefix, engine_config, batch_rows, explain,
-                explain_options, expose_rowid, guarded_floats,
+                explain_options, expose_rowid, guarded_floats, preserve_names,
             )
         except BaseException:
             # Whatever failed, and wherever: the database is handed back.
@@ -1458,6 +1621,7 @@ class DuckDBEngine:
             explain_options: str,
             expose_rowid: bool,
             guarded_floats=(),
+            preserve_names: bool = False,
     ) -> "StreamHandle":
         """``stream`` on the database of *lease*."""
         database = lease.database
@@ -1470,6 +1634,8 @@ class DuckDBEngine:
         tombstones = keeper = None
         created_views: List[str] = []
         created_tables: List[str] = []
+        row_policies: List[Tuple[str, str, str, str]] = []
+        original_relations = {} if preserve_names else None
         acquired_dv_keys: List[str] = []
         # Views this query reads through that stay on the connection for the
         # next one: released at teardown, not dropped (KeptViews).
@@ -1485,6 +1651,7 @@ class DuckDBEngine:
                     con = self._get_connection(temp_dir=query_manager.temp_dir)
 
                 timer_capture("CONNECTING")
+                local_quantifiers = _local_quantifiers(reflection, parser)
 
                 (alias_to_table_name, alias_to_files, alias_to_columns,
                  alias_to_column_types, alias_to_filter_only,
@@ -1508,6 +1675,9 @@ class DuckDBEngine:
                     alias_to_several=alias_to_several,
                     dated=dated,
                     guarded_floats=guarded_floats,
+                    row_policies=row_policies,
+                    original_relations=original_relations,
+                    local_quantifiers=local_quantifiers,
                 )
                 apply_runtime_pragmas(con, engine_config)
 
@@ -1515,9 +1685,19 @@ class DuckDBEngine:
                 # And what streams that closed during this set-up left: they
                 # did not wait for the connection.
                 database.clear_leftovers()
+            for table, source, alias, base_view in row_policies:
+                _materialize_row_policy(cursor, database, con, table, source, alias, base_view)
+            if original_relations:
+                _bind_original_relations(cursor, original_relations)
+            if (not session_timezone_is_utc() and len(local_quantifiers) < len(parser.quantified_operands())
+                    and (parser.may_hold_a_zone() or any(s.columns_with_a_zone != () for s in reflection.supers))):
+                query_to_bind = executing_query.removeprefix(_explain_prefix(explain_options)) if explain else executing_query
+                _check_quantified_temporal_casts(cursor, query_to_bind)
             rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
             logger.debug(f"{log_prefix}[duckdb.stream] {executing_query}")
-            result = cursor.execute(executing_query)
+            cap = row_cap_of(parser) if preserve_names and not explain else None
+            result = (cursor.sql(executing_query).limit(cap) if cap is not None
+                      else cursor.execute(executing_query))
             description = getattr(result, "description", None) or ()
             _refuse_time_with_zone(description)
             unsigned = _columns_typed_uhugeint(result, description)
@@ -1598,6 +1778,13 @@ class DuckDBEngine:
                 continue
             alias_to_snapshot[td.alias] = sup
             cols = list(td.columns or [])
+            grant = rbac_views.get(td.alias)
+            if grant is not None and grant.where_clause:
+                _check_column_policy(grant.allowed_columns, grant.excluded_columns, cols, td.simple_name)
+            if parser.uses_original_relations() is True:
+                # All aliases of a stored table bind the same view by its
+                # original name, including aliases in a correlated subquery.
+                cols = []
             # Names shown in this table's view where its files hold a column
             # of that name; see below.
             possible: List[str] = []
@@ -1803,7 +1990,7 @@ class DuckDBEngine:
                         return True                       # read in full
                     shown = {name_as_compared(c) for c in columns}
                     shown.update(alias_to_possible.get(alias) or ())
-                    if shown.intersection(zoned):
+                    if _shows_zoned_columns(sup, shown, zoned):
                         return True
                 view_def = rbac_views.get(alias)
                 if view_def and condition_may_hold_a_zone(

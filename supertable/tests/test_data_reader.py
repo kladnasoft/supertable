@@ -22,7 +22,7 @@ import math
 import re
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Tuple
-from unittest.mock import MagicMock, patch, call, PropertyMock
+from unittest.mock import ANY, MagicMock, patch, call, PropertyMock
 
 import numpy as np
 from datetime import datetime
@@ -347,7 +347,9 @@ class TestExecuteHappyPath:
             role_name="reader_role",
             tables=["table_def_1"],
             physical_tables=mock_parser.get_physical_tables.return_value,
+            policy_columns=ANY,
         )
+        assert callable(mock_restrict.call_args.kwargs["policy_columns"])
 
     @patch(_PATCH_EXTEND_PLAN)
     @patch(_PATCH_EXECUTOR)

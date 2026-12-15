@@ -220,6 +220,80 @@ def test_the_vector_uses_the_physical_system_row_id(lake_each_way, monkeypatch):
     assert lake.read(f"SELECT * FROM {T}").rows() == [(1, 3)]
 
 
+def test_b29_legacy_spellings_share_one_named_user_column(lake, monkeypatch):
+    with monkeypatch.context() as before:
+        before.setattr(DataWriter, "_refuse_columns_a_read_takes_for_one", staticmethod(lambda columns: None))
+        lake.write({"k": [1, 2], "__ROWID__": [900, 901]})
+        lake.write({"k": [3], "__RowId__": [902]})
+
+    frame = lake.read(f"SELECT * FROM {T} ORDER BY k")
+    assert frame.width == 2 and frame.rows() == [(1, 900), (2, 901), (3, 902)]
+    virtual = frame.columns[1]
+    assert lake.read(f'SELECT "{virtual}" FROM {T} ORDER BY k').rows() == [(900,), (901,), (902,)]
+    assert lake.write({"k": [2]}, keys=["k"], delete_only=True) == (0, 1)
+    assert lake.read(f'SELECT k, "{virtual}" FROM {T} ORDER BY k').rows() == [(1, 900), (3, 902)]
+
+
+def test_legacy_merged_reserved_spellings_share_one_user_column(lake_each_way, monkeypatch):
+    lake = lake_each_way
+    with monkeypatch.context() as before:
+        before.setattr(DataWriter, "_refuse_columns_a_read_takes_for_one", staticmethod(lambda columns: None))
+        lake.write({"k": [1, 2], "__ROWID__": [900, None], "__RowId__": [None, 901]})
+        lake.write({"k": [3], "__RowId__": [902]})
+    star = lake.read(f"SELECT * FROM {T} ORDER BY k")
+    assert star.width == 2 and star.rows() == [(1, 900), (2, 901), (3, 902)]
+    name = star.columns[1]
+    assert lake.read(f'SELECT "{name}" FROM {T} WHERE "{name}" >= 901 ORDER BY k').rows() == [(901,), (902,)]
+    assert lake.read(f'SELECT sum("{name}") FROM {T}').rows() == [(2703,)]
+    assert lake.write({"k": [1]}, keys=["k"], delete_only=True) == (0, 1)
+    lake.writer.compact(role_name=ROLE, simple_name=T, small_only=False)
+    assert lake.read(f'SELECT k, "{name}" FROM {T} ORDER BY k').rows() == [(2, 901), (3, 902)]
+    assert lake.read(f"SELECT * FROM {T} ORDER BY k").columns == star.columns
+
+
+@pytest.mark.parametrize("other", [[910, None], [None, "older text"]])
+def test_compaction_keeps_ambiguous_legacy_system_columns_refused_by_name(lake, monkeypatch, other):
+    with monkeypatch.context() as before:
+        before.setattr(DataWriter, "_refuse_columns_a_read_takes_for_one", staticmethod(lambda columns: None))
+        lake.write({"k": [1, 2], "__ROWID__": [900, None], "__RowId__": other})
+    star = lake.read(f"SELECT * FROM {T} ORDER BY k")
+    name = star.columns[1]
+    assert star.width == 3
+    assert lake.read(f"SELECT k FROM {T} ORDER BY k").rows() == [(1,), (2,)]
+    with pytest.raises(AssertionError, match="physical spellings"):
+        lake.read(f'SELECT "{name}" FROM {T}')
+    assert lake.write({"k": [2]}, keys=["k"], delete_only=True) == (0, 1)
+    assert lake.read(f"SELECT * FROM {T} ORDER BY k").equals(star.head(1))
+    lake.writer.compact(role_name=ROLE, simple_name=T, small_only=False)
+    assert lake.read(f"SELECT * FROM {T} ORDER BY k").equals(star.head(1))
+    with pytest.raises(AssertionError, match="physical spellings"):
+        lake.read(f'SELECT "{name}" FROM {T}')
+
+
+def test_compaction_keeps_both_spellings_in_every_file_of_a_mixed_legacy_table(lake_each_way, monkeypatch):
+    lake = lake_each_way
+    with monkeypatch.context() as legacy:
+        legacy.setattr(DataWriter, "_refuse_columns_a_read_takes_for_one", staticmethod(lambda columns: None))
+        lake.write({"k": [1, 2], "__ROWID__": [101, None], "__RowId__": [201, 202]})
+        lake.write({"k": [3, 4], "__ROWID__": [None, 104], "__RowId__": [203, None]})
+    lake.write({"k": [5]})
+    sql = f"SELECT * FROM {T} ORDER BY k"
+    before = lake.read(sql)
+    assert before.columns == ["k", "__ROWID___1", "__RowId___2"]
+    assert before.rows() == [(1, 101, 201), (2, None, 202), (3, None, 203), (4, 104, None), (5, None, None)]
+
+    lake.writer.compact(role_name=ROLE, simple_name=T, small_only=False)
+    assert lake.read(sql).equals(before)
+    # Row 1 is the only overlap. It stays hidden by the vector, and
+    # compaction preserves the read layout that its source file establishes.
+    assert lake.write({"k": [1]}, keys=["k"], delete_only=True) == (0, 1)
+    for _ in range(2):
+        lake.writer.compact(role_name=ROLE, simple_name=T, small_only=False)
+        assert lake.read(sql).equals(before.slice(1))
+        with pytest.raises(AssertionError, match="physical spellings"):
+            lake.read(f'SELECT "{before.columns[2]}" FROM {T}')
+
+
 # ---------------------------------------------------------------------------
 # One spelling in the frame, another in the table's files: one column
 # ---------------------------------------------------------------------------

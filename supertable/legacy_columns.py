@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import re
 
 from supertable.config.defaults import logger
 from supertable.utils.helper import fold_column_name
@@ -11,10 +12,15 @@ from supertable.utils.helper import fold_column_name
 SYSTEM_COLUMNS = frozenset(("__rowid__", "__timestamp__"))
 NAMES_CHECKED_KEY = "column_names_checked_at"
 UNCHECKED_FILES_KEY = "files_with_unchecked_column_names"
+_SYSTEM_COLUMN_SUFFIX = re.compile(r"__(?:rowid|timestamp)___[1-9][0-9]*")
 
 
 class ColumnNamedTwice(ValueError):
     """An older file has multiple physical columns for one identifier."""
+
+
+def is_suffixed_system_column(name: str) -> bool:
+    return _SYSTEM_COLUMN_SUFFIX.fullmatch(fold_column_name(name)) is not None
 
 
 def names_need_attention(names) -> bool:

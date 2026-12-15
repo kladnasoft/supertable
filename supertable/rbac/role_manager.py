@@ -3,7 +3,7 @@
 import uuid
 from typing import Dict, List, Optional
 
-from supertable.rbac.row_column_security import RowColumnSecurity
+from supertable.rbac.row_column_security import EXACT_POLICY_IDENTIFIERS, RowColumnSecurity, uses_exact_policy_identifiers
 from supertable.config.defaults import logger
 from supertable.redis_catalog import (
     RESERVED_ROLE_TYPE as _RESERVED_ROLE_TYPE,
@@ -244,10 +244,11 @@ class RoleManager:
         self._catalog.rbac_init_role_meta(org, sup)
 
         if not self._catalog.rbac_get_superadmin_role_id(org, sup):
-            lock_token = self._catalog.acquire_simple_lock(
-                self.organization, self.super_name, "roles_init", ttl_s=10, timeout_s=30,
-            )
+            lock_token = uuid.uuid4().hex
             try:
+                lock_token = self._catalog.acquire_simple_lock(
+                    org, sup, "roles_init", ttl_s=10, timeout_s=30, token=lock_token,
+                )
                 if lock_token and not self._catalog.rbac_get_superadmin_role_id(
                     self.organization, self.super_name
                 ):
@@ -354,6 +355,7 @@ class RoleManager:
         role_id = uuid.uuid4().hex
 
         role_doc = rcs.to_json()
+        role_doc[EXACT_POLICY_IDENTIFIERS] = rcs.content_hash
         role_doc["role_id"] = role_id
         role_doc["content_hash"] = rcs.content_hash
         if role_name:
@@ -441,6 +443,8 @@ class RoleManager:
         rcs.prepare()
 
         update_fields = rcs.to_json()
+        if "tables" in data or uses_exact_policy_identifiers(existing):
+            update_fields[EXACT_POLICY_IDENTIFIERS] = rcs.content_hash
         update_fields["content_hash"] = rcs.content_hash
 
         # If role_name changed, update the name_to_id mapping

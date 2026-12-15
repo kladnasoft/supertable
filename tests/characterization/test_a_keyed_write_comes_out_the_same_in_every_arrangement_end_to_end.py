@@ -98,7 +98,7 @@ ZMA = pl.Enum(["z", "m", "a"])
 
 
 @pytest.mark.parametrize("stored, sent", [(pl.Utf8, AMZ), (AMZ, pl.Utf8), (ZMA, pl.Utf8), (pl.Utf8, ZMA)], ids=str)
-def test_an_enum_version_and_a_text_version_use_the_incoming_order(lake, stored, sent):
+def test_an_enum_version_and_a_text_version_use_the_tables_order(lake, stored, sent):
     lake.write(pl.DataFrame({"k": [1, 2, 3], "v": pl.Series(["m", "m", "m"], dtype=stored), "tag": ["old"] * 3}))
 
     done = lake.write(pl.DataFrame({"k": [1, 2, 3], "v": pl.Series(["a", "m", "z"], dtype=sent), "tag": ["new"] * 3}),
@@ -106,7 +106,7 @@ def test_an_enum_version_and_a_text_version_use_the_incoming_order(lake, stored,
 
     assert done[2:] == (1, 1)
     expected = [
-        (1, "a", "new"), (2, "m", "old"), (3, "m", "old")] if sent == ZMA else [
+        (1, "a", "new"), (2, "m", "old"), (3, "m", "old")] if stored == ZMA else [
         (1, "m", "old"), (2, "m", "old"), (3, "z", "new")]
     assert lake.read(f"SELECT k, CAST(v AS VARCHAR) AS v, tag FROM {T} ORDER BY k") == expected
 

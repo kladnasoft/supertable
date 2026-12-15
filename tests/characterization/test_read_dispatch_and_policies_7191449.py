@@ -1,10 +1,13 @@
 """LOCAL contracts for named reads, stream dispatch and effective policies."""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from io import BytesIO
 from threading import Event
 from uuid import uuid4
 
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
 
 from supertable.data_classes import RbacViewDef
@@ -43,6 +46,128 @@ def read(lake, sql, role=ADMIN):
 
 def roles(lake):
     return RoleManager(lake, ORG, actor_role_name=ADMIN)
+
+
+def test_padded_role_identifiers_keep_their_spelling_across_role_edits(lake):
+    write(lake, "labels", pl.DataFrame({
+        "id": [1, 2], " id ": [10, 20],
+        "region": ["north", "south"], " region": ["south", "north"],
+    }))
+    table_policy = {
+        "columns": [" id "],
+        "filters": [{" region": {"operation": "=", "type": "value", "value": "north"}}],
+    }
+    manager = roles(lake)
+    old = uuid4().hex
+    RedisCatalog().rbac_create_role(ORG, lake, old, {
+        "role": "reader", "role_name": "legacy", "tables": {"labels": table_policy},
+    })
+    exact = manager.create_role({"role": "reader", "role_name": "exact", "tables": {"labels": {}}})
+    # Older role managers replace the tables field and leave the other fields intact.
+    RedisCatalog().rbac_update_role(ORG, lake, exact, {"tables": {"labels": table_policy}})
+    manager.update_role(old, {"role_name": "renamed"})
+    for role in ("renamed", "exact"):
+        result = read(lake, "SELECT * FROM labels", role)
+        assert result.columns == [" id "]
+        assert result.rows() == [(20,)]
+        with pytest.raises(PermissionError, match="columns"):
+            read(lake, "SELECT id FROM labels", role)
+
+
+def test_plain_limits_and_exists_bound_the_row_policy_copy(lake, monkeypatch):
+    from supertable.engine import duckdb as engine_duckdb
+
+    roles(lake).create_role({
+        "role": "reader", "role_name": "north", "tables": {"numbers": {"filters": [NORTH]}},
+    })
+    materialize = engine_duckdb._materialize_row_policy
+    policies = []
+
+    def observe(cursor, database, connection, table, source, alias, base_view):
+        policies.append(source)
+        return materialize(cursor, database, connection, table, source, alias, base_view)
+
+    monkeypatch.setattr(engine_duckdb, "_materialize_row_policy", observe)
+    assert read(lake, "SELECT id FROM numbers LIMIT 1 OFFSET 1", "north").rows() == [(3,)]
+    assert policies[-1].endswith("LIMIT 2")
+    assert read(lake, "SELECT EXISTS (SELECT 1 FROM numbers)", "north").rows() == [(True,)]
+    assert policies[-1].endswith("LIMIT 1")
+    assert read(lake, "SELECT count(*) FROM numbers LIMIT 1", "north").rows() == [(2,)]
+    assert "1 AS row_present" in policies[-1]
+    assert read(lake, "SELECT id FROM numbers WHERE id > 1 LIMIT 1", "north").rows() == [(3,)]
+    assert "LIMIT" not in policies[-1]
+
+
+def test_an_old_role_edit_with_padding_can_be_corrected_explicitly(lake):
+    from supertable.rbac.row_column_security import RowColumnSecurity
+
+    manager = roles(lake)
+    policy = {"numbers": {"columns": ["id"]}}
+    role_id = manager.create_role({"role": "reader", "role_name": "named", "tables": policy})
+    legacy = RowColumnSecurity("reader", {"numbers": {"columns": ["id "], "filters": [
+        {" region": {"operation": "=", "type": "value", "value": "north"}},
+    ]}})
+    legacy.prepare()
+    RedisCatalog().rbac_update_role(ORG, lake, role_id, {**legacy.to_json(), "content_hash": legacy.content_hash})
+    assert read(lake, "SELECT id FROM numbers ORDER BY id", "named").rows() == [(1,), (3,)]
+    manager.update_role(role_id, {"tables": legacy.tables})
+    with pytest.raises(PermissionError, match="update the policy with the intended column spellings"):
+        read(lake, "SELECT id FROM numbers", "named")
+    manager.update_role(role_id, {"tables": policy})
+    assert read(lake, "SELECT id FROM numbers ORDER BY id", "named").rows() == [(1,), (2,), (3,)]
+
+
+def test_legacy_padding_and_the_data_read_use_the_same_snapshot(lake, monkeypatch):
+    from supertable.engine.data_estimator import DataEstimator
+
+    RedisCatalog().rbac_create_role(ORG, lake, uuid4().hex, {
+        "role": "reader", "role_name": "legacy", "tables": {"numbers": {"columns": ["id "]}},
+    })
+    estimate = DataEstimator.estimate
+
+    def publish_twin(self):
+        write(lake, "numbers", pl.DataFrame({"id": [4], "id ": [400]}))
+        return estimate(self)
+
+    with monkeypatch.context() as concurrent:
+        concurrent.setattr(DataEstimator, "estimate", publish_twin)
+        assert read(lake, "SELECT id FROM numbers ORDER BY id", "legacy").rows() == [(1,), (2,), (3,)]
+    with pytest.raises(PermissionError, match="columns"):
+        read(lake, "SELECT id FROM numbers", "legacy")
+    assert read(lake, 'SELECT "id " FROM numbers WHERE "id " IS NOT NULL', "legacy").rows() == [(400,)]
+
+
+def test_a_damaged_column_chunk_under_a_role_is_reported_as_a_file_error(lake):
+    size = 5_000
+    writer = DataWriter(lake, ORG)
+    writer.write(ADMIN, "text_data", pl.DataFrame({
+        "id": range(size),
+        "txt": [sha256(str(key).encode()).hexdigest() for key in range(size)],
+        "region": ["north", "south"] * (size // 2),
+    }), [])
+    roles(lake).create_role({"role": "reader", "role_name": "north", "tables": {
+        "text_data": {"filters": [NORTH]},
+    }})
+    sql = "SELECT max(length(txt)) FROM text_data"
+    assert read(lake, sql, "north").rows() == [(64,)]
+    leaf = writer.catalog.get_leaf(ORG, lake, "text_data")["payload"]
+    resource, = leaf["resources"]
+    path = resource["file"]
+    storage = writer.super_table.storage
+    data = bytearray(storage.read_bytes(path))
+    group = pq.read_metadata(BytesIO(data)).row_group(0)
+    column = next(group.column(index) for index in range(group.num_columns)
+                  if group.column(index).path_in_schema == "txt")
+    start = column.dictionary_page_offset or column.data_page_offset
+    first = start + column.total_compressed_size // 4
+    last = start + column.total_compressed_size * 3 // 4
+    data[first:last] = bytes(last - first)
+    assert pq.read_metadata(BytesIO(data)).num_rows == size
+    storage.write_bytes(path, bytes(data))
+
+    _, status, message = DataReader(lake, ORG, sql).execute("north", engine=engine.DUCKDB)
+    assert status is Status.ERROR
+    assert message == "Could not read the data files for table alias 'text_data'."
 
 
 @pytest.mark.parametrize("command", ["EXPLAIN", "EXPLAIN ANALYZE"])

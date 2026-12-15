@@ -8,14 +8,15 @@ import pytest
 
 from supertable.engine import arrow_result
 from supertable.engine.arrow_result import NoPythonValue, as_python, batches_to_polars
-from supertable.engine.decimal_scan import decimal_projections
+from supertable.engine.decimal_scan import _describe, decimal_projections
 from supertable.engine.duckdb import _refuse_time_with_zone
 from supertable.engine.engine_common import create_reflection_table, create_reflection_view
 
 
 @pytest.mark.parametrize("create", [create_reflection_table, create_reflection_view])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_decimal_files_with_three_scales_keep_all_their_digits(tmp_path, create, legacy):
+@pytest.mark.parametrize("records", ["current", "legacy", "unknown"])
+@pytest.mark.parametrize("columns", [None, ["id", "VALUE"]])
+def test_decimal_files_with_three_scales_keep_all_their_digits(tmp_path, create, records, columns):
     files = []
     metadata = {}
     for row_id, amount in enumerate(["1.10", "1.104", "1.1049"], 1):
@@ -25,19 +26,52 @@ def test_decimal_files_with_three_scales_keep_all_their_digits(tmp_path, create,
         value = pa.array([[{"rate": Decimal(amount)}]], type=kind)
         pq.write_table(pa.table({"id": [row_id], "value": value}), path)
         files.append(path)
-        metadata[path] = (path, None if legacy else (
-            ("id", "INT64", "", "INT64"),
-            ("value.list.element.rate", "FIXED_LEN_BYTE_ARRAY", "DECIMAL",
-             f'FIXED_LEN_BYTE_ARRAY(16) DECIMAL(38,{scale}) in ["value",0,"rate"]'),
-        ))
+        if records == "current":
+            leaves = (
+                ("id", "INT64", "", "INT64"),
+                ("value.list.element.rate", "FIXED_LEN_BYTE_ARRAY", "DECIMAL",
+                 f'FIXED_LEN_BYTE_ARRAY(16) DECIMAL(38,{scale}) in ["value",0,"rate"]'),
+            )
+        elif records == "legacy":
+            leaves = (
+                ("id", "INT64", "", ""),
+                ("value.list.element.rate", "FIXED_LEN_BYTE_ARRAY", "DECIMAL" if row_id % 2 else "", ""),
+            )
+        else:
+            leaves = None
+        metadata[path] = (path, leaves)
 
     with duckdb.connect() as con:
         # A current layout can be planned without a connection or a footer.
-        options = decimal_projections(con if legacy else None, None, files, metadata)
-        create(con, "reflection", files, decimal_projections=options)
+        options = decimal_projections(None if records == "current" else con, None, files, metadata, columns=columns)
+        assert options
+        create(con, "reflection", files, columns=columns, decimal_projections=options)
         assert con.execute("SELECT id, value[1].rate FROM reflection ORDER BY id").fetchall() == [
             (1, Decimal("1.10")), (2, Decimal("1.104")), (3, Decimal("1.1049")),
         ]
+    if records != "unknown":
+        assert decimal_projections(None, None, files, metadata, columns=["id"]) == {}
+
+
+def test_flat_legacy_decimal_footers_use_batched_schema_queries(tmp_path):
+    paths = [str(tmp_path / f"part{index}.parquet") for index in range(257)]
+    batches = []
+
+    def parquet_schema(statement, parameters):
+        assert "parquet_schema" in statement
+        batch, = parameters
+        batches.append(batch)
+        rows = [row for path in batch for row in (
+            (path, "schema", 2, None), (path, "id", 0, "BIGINT"), (path, "value", 0, "DECIMAL(38,2)"),
+        )]
+        return Mock(fetchall=Mock(return_value=rows))
+
+    connection = Mock(execute=Mock(side_effect=parquet_schema),
+                      from_parquet=Mock(side_effect=AssertionError("unexpected per-file schema read")))
+    layouts = _describe(connection, None, {path: path for path in paths}, presigned=False, log_prefix="")
+    assert batches == [paths[:128], paths[128:256], paths[256:]]
+    assert list(layouts) == paths and all(layout[1].decimal == (38, 2) for layout in layouts.values())
+    connection.from_parquet.assert_not_called()
 
 
 @pytest.mark.parametrize("sql", [
@@ -71,6 +105,34 @@ def test_only_python_conversion_refuses_a_finite_far_date():
     assert frame["observed"].to_arrow().cast(pa.int32()).to_pylist() == [2932897]
     with pytest.raises(NoPythonValue, match="'observed'.*Python cannot represent"):
         as_python(frame)
+
+
+@pytest.mark.parametrize("kind,bits", [
+    (pa.date32(), 32),
+    (pa.timestamp("us"), 64),
+    (pa.timestamp("ns"), 64),
+])
+def test_n03_signed_minimum_is_finite_beside_duckdb_infinity(kind, bits):
+    integer = pa.int32() if bits == 32 else pa.int64()
+    minimum = -(2 ** (bits - 1))
+    limits = pa.array([minimum, minimum + 1], integer).cast(kind)
+    batch = pa.record_batch({"observed": limits.slice(0, 1)})
+    frame = batches_to_polars([batch])
+    assert frame["observed"].to_arrow().cast(integer).to_pylist() == [minimum]
+
+    nested = pa.StructArray.from_arrays([limits], names=["stamp"])
+    with pytest.raises(ValueError, match="'observed'.*-infinity"):
+        batches_to_polars([pa.record_batch({"observed": nested})])
+
+
+@pytest.mark.parametrize("kind", ["Int128", "UInt128"])
+def test_n07_an_empty_legacy_table_binds_its_wide_integer_column(kind):
+    with duckdb.connect() as con:
+        create_reflection_view(con, "old", [], column_types={"value": kind})
+        assert con.execute("SELECT COUNT(*) FROM old").fetchone() == (0,)
+        result = con.execute("SELECT * FROM old")
+        assert str(result.description[0][1]) == "DECIMAL(38,0)"
+        assert result.fetchall() == []
 
 
 def test_buffered_read_checks_union_schema_before_nested_value_validation(monkeypatch):

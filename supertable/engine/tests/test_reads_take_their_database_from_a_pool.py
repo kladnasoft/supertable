@@ -30,6 +30,7 @@ from __future__ import annotations
 import dataclasses
 import gc
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import duckdb
@@ -1011,7 +1012,41 @@ def test_everything_sent_on_a_databases_connection_is_sent_under_its_lock(lake):
     # database under a statement
     assert seen["held"] and all(seen["held"])
     assert _views(database.state["con"]._con) == []
-    assert seen["query locked"] == [False, False]
+    assert seen["query locked"] == [False, False, False]  # policy creation and both reads
+
+
+def test_n10_row_filter_setup_does_not_hold_up_an_unfiltered_read(lake):
+    _settings(lake.monkeypatch, SUPERTABLE_DUCKDB_POOL_MAX=1)
+    assert _read(lake, IDS) == ALL
+    (database,) = _databases()
+    start, release = threading.Event(), threading.Event()
+
+    class ObservedConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("CREATE TABLE rbac_"):
+                start.set()
+                assert release.wait(15)
+            return self.connection.execute(sql, *args, **kwargs)
+
+        def cursor(self):
+            return ObservedConnection(self.connection.cursor())
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    database.state["con"] = ObservedConnection(database.state["con"])
+    role = RbacViewDef(allowed_columns=["id"], where_clause="id > 8")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        filtered = workers.submit(_read, lake, IDS, role=role)
+        try:
+            assert start.wait(8)
+            assert workers.submit(_read, lake, IDS).result(timeout=5) == ALL
+        finally:
+            release.set()
+        assert filtered.result(timeout=8) == [{"id": 9}, {"id": 10}]
 
 
 def test_a_read_does_not_wait_for_another_databases_lock(lake):
@@ -1376,7 +1411,7 @@ def test_a_forked_process_starts_with_a_pool_of_its_own(lake):
                 ok = (pool is not parent_pool and pool._databases == []
                       and pool._lock.acquire(blocking=False)
                       and parent_pool.inert and not pool.inert
-                      and engine_duckdb._INHERITED[-1] is parent_pool
+                      and parent_pool in engine_duckdb._INHERITED
                       and parent_pool._databases[0].state["con"] is parent_con)
                 code = 0 if ok else 2
             finally:

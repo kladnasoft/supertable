@@ -454,10 +454,11 @@ class MetaReader:
         if not verify_stable_identity(snapshot) or not identity_column_present(schema):
             return None
         try:
-            if not visible_columns_for_policy(entry, [ROWID_COLUMN]):
+            if not visible_columns_for_policy(entry, [ROWID_COLUMN], snapshot=snapshot, role_info=context.role_info):
                 return None
             visible = visible_columns_for_policy(
                 entry, [name for name in schema if not _is_system_column(str(name))],
+                snapshot=snapshot, role_info=context.role_info,
             )
         except (PermissionError, ValueError):
             return None

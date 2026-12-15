@@ -47,8 +47,8 @@ os.environ.setdefault("SUPERTABLE_ORGANIZATION", "test_org")
 os.environ.setdefault("SUPERTABLE_SUPERUSER_TOKEN", "test_token")
 
 from supertable import processing  # noqa: E402
-from supertable.data_classes import RbacViewDef, SuperSnapshot  # noqa: E402
-from supertable.engine import engine_common  # noqa: E402
+from supertable.data_classes import RbacViewDef, Reflection, SuperSnapshot  # noqa: E402
+from supertable.engine import duckdb as engine_duckdb, engine_common  # noqa: E402
 from supertable.engine.data_estimator import DataEstimator  # noqa: E402
 from supertable.engine.duckdb import DuckDBEngine  # noqa: E402
 from supertable.engine.engine_common import (  # noqa: E402
@@ -58,10 +58,40 @@ from supertable.engine.engine_common import (  # noqa: E402
     shown_as_read,
 )
 from supertable.processing import columns_of_dates_and_zones, session_timezone_is_utc  # noqa: E402
+from supertable.utils.sql_parser import SQLParser  # noqa: E402
 
 T = dt.datetime
 ZONES = ["Europe/Budapest", "America/New_York", "Asia/Tokyo", "Pacific/Kiritimati", "UTC"]
 DAYS = [dt.date(2024, 3, 30), dt.date(2024, 3, 31), dt.date(2024, 4, 1)]
+
+
+@pytest.mark.parametrize("sql,options,guarded", [
+    ("SELECT id FROM z WHERE d >= CAST(naive AS DATE)", {}, False),
+    ("SELECT * FROM z WHERE d >= CAST(naive AS DATE)", {}, True),
+    ("SELECT z.* FROM z WHERE d >= CAST(naive AS DATE)", {}, True),
+    ("SELECT COLUMNS(*) FROM z WHERE d >= CAST(naive AS DATE)", {}, True),
+    ("SELECT COLUMNS('t.*') FROM z WHERE d >= CAST(naive AS DATE)", {}, True),
+    ("SELECT z.id FROM z NATURAL JOIN w WHERE z.d >= CAST(z.naive AS DATE)", {}, True),
+    ("SELECT z.id FROM z JOIN w USING (ts) WHERE z.d >= CAST(z.naive AS DATE)", {}, True),
+    ("SELECT z FROM z WHERE d >= CAST(naive AS DATE)", {}, True),
+    ("SELECT id FROM z WHERE d >= CAST(naive AS DATE)", {"columns_with_a_zone": None}, True),
+])
+def test_date_guard_uses_the_columns_a_query_can_read(monkeypatch, sql, options, guarded):
+    monkeypatch.setattr(engine_duckdb, "session_timezone_is_utc", lambda: False)
+    zones = {"columns_with_a_zone": ("ts",), **options}
+    snapshot = SuperSnapshot("lake", "z", 1, files=["z.parquet"], columns_of_dates=("d",), **zones)
+    reflection = Reflection("LOCAL", 0, 1, [snapshot])
+    assert engine_duckdb._must_guard_date_expressions(reflection, SQLParser("lake", sql, "duckdb")) is guarded
+
+
+def test_date_guard_also_considers_the_roles_columns(monkeypatch):
+    monkeypatch.setattr(engine_duckdb, "session_timezone_is_utc", lambda: False)
+    snapshot = SuperSnapshot("lake", "z", 1, files=["z.parquet"], columns_with_a_zone=("ts",))
+    parser = SQLParser("lake", "SELECT id FROM z AS f", "duckdb")
+    reflection = Reflection("LOCAL", 0, 1, [snapshot], rbac_views={
+        "f": RbacViewDef(where_clause="ts = CAST(naive AS DATE)"),
+    })
+    assert engine_duckdb._must_guard_date_expressions(reflection, parser) is True
 
 
 @pytest.fixture(autouse=True)

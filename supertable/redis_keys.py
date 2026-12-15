@@ -497,8 +497,21 @@ def meta_parquet_generation(org: str, sup: str, simple: str, generation: str) ->
     return f"{meta_parquet_manifest(org, sup, simple)}:generation:{_safe('generation', generation)}"
 
 
+def meta_parquet_generation_pattern(org: str, sup: str, simple: str) -> str:
+    return f"{meta_parquet_manifest(org, sup, simple)}:generation:*"
+
+
+def meta_parquet_generation_index(org: str, sup: str, simple: str) -> str:
+    return f"{meta_parquet_manifest(org, sup, simple)}:generation_index"
+
+
 def meta_table_deletion_intent(org: str, sup: str, simple: str) -> str:
     return f"{meta_namespace_deletion_intent(org, sup)}:table:{_safe('simple', simple)}"
+
+
+def meta_storage_workers(org: str, sup: str) -> str:
+    """Owners of shared storage paths (HASH), by table name or '*' for the lake."""
+    return f"{meta_namespace_deletion_intent(org, sup)}:workers"
 
 
 def meta_operation_generation(org: str, sup: str, simple: str) -> str:

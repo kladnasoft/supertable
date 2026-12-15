@@ -777,6 +777,15 @@ class SQLParser:
                 possible |= reading.names_for(name)
             self._alias_to_possible_columns[alias] = sorted(possible - carried)
 
+    def uses_original_relations(self) -> bool:
+        return self._reading is not None and self._reading.original_relations
+
+    def row_policy_limit(self) -> Optional[int]:
+        return self._reading.row_policy_limit if self._reading is not None else None
+
+    def quantified_operands(self):
+        return self._reading.quantified_operands if self._reading is not None else ()
+
     def _engine_reads(self, scopes, found) -> List[bool]:
         """Accept only bounds that collectively cover each executed SELECT."""
         if self._dialect != "duckdb":
@@ -1455,6 +1464,9 @@ class SQLParser:
     def makes_date(self) -> bool:
         """Whether DuckDB's query tree produces a DATE expression."""
         return bool(getattr(getattr(self, "_reading", None), "makes_date", False))
+
+    def counts_rows_only(self) -> bool:
+        return bool(getattr(getattr(self, "_reading", None), "counts_rows_only", False))
 
     # ---------------- Predicate extraction (read-path pruning) ----------------
 

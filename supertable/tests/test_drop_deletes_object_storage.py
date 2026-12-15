@@ -196,7 +196,8 @@ class TestSuperTableDropWipesStorage:
         st.delete(role_name="admin")
 
         assert storage.keys() == []
-        catalog.delete_super_table.assert_called_once_with("org", "sup")
+        token = catalog.begin_namespace_deletion.call_args.args[2]
+        catalog.delete_super_table.assert_called_once_with("org", "sup", deletion_token=token)
 
     def test_other_supertables_are_untouched(self):
         storage = FakeObjectStore().seed(

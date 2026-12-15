@@ -19,9 +19,10 @@ from supertable.utils.helper import fold_column_name
 class _Layout:
     names: tuple[str, ...]
     ambiguous: frozenset[str]
+    needs_projection: bool = True
 
 
-_LAYOUTS: OrderedDict[tuple, _Layout | None] = OrderedDict()
+_LAYOUTS: OrderedDict[tuple, _Layout] = OrderedDict()
 _LAYOUT_LOCK = Lock()
 _LAYOUT_LIMIT = 65536
 
@@ -48,11 +49,17 @@ def _positions(names):
     return groups
 
 
-def _check_file(con, path, names) -> _Layout | None:
+def _user_positions(names, folded, positions):
+    if folded in SYSTEM_COLUMNS:
+        return [position for position in positions if names[position - 1] != folded]
+    return positions
+
+
+def _check_file(con, path, names) -> _Layout:
     if not names_need_attention(names):
-        return None
-    duplicates = {name: positions for name, positions in _positions(names).items()
-                  if name not in SYSTEM_COLUMNS and len(positions) > 1}
+        return _Layout(names, frozenset(), needs_projection=False)
+    duplicates = {name: user for name, positions in _positions(names).items()
+                  if len(user := _user_positions(names, name, positions)) > 1}
     if not duplicates:
         return _Layout(names, frozenset())
     source = f"parquet_scan(['{escape_parquet_path(path)}'], HIVE_PARTITIONING=FALSE)"
@@ -118,17 +125,19 @@ def file_projections(con, storage, files, to_check, *, schema_names=(), referenc
         return {}
     layouts = _load_layouts(con, storage, files, to_check, presigned=presigned, log_prefix=log_prefix)
     taken = {fold_column_name(name) for name in schema_names}
+    ambiguous_reserved = set()
     for layout in layouts.values():
-        if layout is not None:
-            taken.update(map(fold_column_name, layout.names))
+        taken.update(map(fold_column_name, layout.names))
+        ambiguous_reserved.update(layout.ambiguous & SYSTEM_COLUMNS)
     referenced = None if referenced_names is None else set(map(fold_column_name, referenced_names))
     assigned = {}
     output = {}
     for index, path in enumerate(files):
         layout = layouts.get(path)
-        if layout is None:
+        if layout is None or not layout.needs_projection:
             continue
-        refused = layout.ambiguous if referenced is None else layout.ambiguous & referenced
+        refused = (layout.ambiguous if referenced is None
+                   else (layout.ambiguous - SYSTEM_COLUMNS) & referenced)
         if refused:
             names = ", ".join(repr(name) for name in sorted(refused))
             raise ColumnNamedTwice(f"Legacy file {to_check[path]!r} has multiple physical columns "
@@ -136,17 +145,36 @@ def file_projections(con, storage, files, to_check, *, schema_names=(), referenc
                                    "them under different names before requesting one by name.")
         items = []
         groups = _positions(layout.names)
+        occurrences = defaultdict(int)
         for position, name in enumerate(layout.names, 1):
             folded = fold_column_name(name)
             positions = groups[folded]
             expression = f"#{position}"
             shown = name
-            if ((folded in SYSTEM_COLUMNS and name != folded)
-                    or (folded in layout.ambiguous and position != positions[0])):
-                key = (folded, name, positions.index(position))
+            reserved = folded in SYSTEM_COLUMNS and name != folded
+            occurrence = occurrences[name]
+            occurrences[name] += 1
+            if reserved or (folded not in SYSTEM_COLUMNS and folded in layout.ambiguous
+                            and position != positions[0]):
+                key = (folded,) if reserved and folded not in ambiguous_reserved else (
+                    folded, name, occurrence
+                )
+                if key == (folded,):
+                    user = _user_positions(layout.names, folded, positions)
+                    if position != user[0]:
+                        continue
+                    if len(user) > 1:
+                        expression = "COALESCE(" + ", ".join(f"#{part}" for part in user) + ")"
                 if key not in assigned:
                     assigned[key] = unused_spelling(name, taken)
                 shown = assigned[key]
+                if reserved and folded in ambiguous_reserved and (
+                    referenced is None or fold_column_name(shown) in referenced
+                ):
+                    raise ColumnNamedTwice(
+                        f"Legacy column {shown!r} has several physical spellings for {folded!r}. "
+                        "Read the distinct columns with SELECT * and rewrite them under different names."
+                    )
             elif folded not in SYSTEM_COLUMNS and folded not in layout.ambiguous and len(positions) > 1:
                 if position != positions[0]:
                     continue

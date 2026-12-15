@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 
+import duckdb
 import polars as pl
 import pytest
 
@@ -85,6 +86,7 @@ CHANGED = [
     "SELECT k, n::INT8 * 100 AS cents FROM ev ORDER BY k",
     "SELECT k, typeof(n::INT8) AS t FROM ev ORDER BY k",
     "SELECT k, regexp_extract_all(code, 'B', 0, 'i') AS found FROM ev ORDER BY k",
+    "SELECT k, code.upper() AS upper_code FROM ev ORDER BY k",
 ]
 
 #: Written otherwise by SQLGlot, to the same effect: these have to stay right.
@@ -116,6 +118,50 @@ def test_the_reader_answers_as_duckdb_does_over_the_tables_files(lake, sql):
         frame = read(lake, sql, fullscan=fullscan)
         assert rows_of(frame, ordered) == rows_of(expected.execute(sql), ordered)
         assert names_of(frame) == names_of(expected)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT COLUMNS('^k$|10, 2') FROM (SELECT k, (SELECT max(n) FROM ev)::DECIMAL(10, 2) FROM ev) s ORDER BY k",
+    "SELECT alias((SELECT max(n) FROM ev)) FROM ev ORDER BY k",
+    'SELECT k, (SELECT max(n) FROM ev) FROM (SELECT k, n AS "(SELECT max(n) FROM ev)" FROM ev) s '
+    'ORDER BY "(SELECT max(n) FROM ev)" DESC, k',
+    "SELECT k, (SELECT max(n) * 1e400 FROM ev) FROM ev ORDER BY k",
+    "SELECT k, (SELECT max(n) FROM ev WHERE d >= DATE '2024-01-01') FROM ev ORDER BY k",
+    "SELECT k, (SELECT max(n) FROM ev)::DOUBLE AS stated FROM ev ORDER BY k",
+    "SELECT m FROM (SELECT (SELECT max(n) FROM ev) AS m) q",
+])
+def test_implicit_subquery_projections_keep_names_and_binding_on_each_route(lake, sql):
+    expected = oracle(lake, ["ev"]).execute(sql)
+    columns = names_of(expected)
+    rows = expected.fetchall()
+    for fullscan in (False, True):
+        frame = read(lake, sql, fullscan=fullscan)
+        assert frame.columns == columns
+        assert frame.rows() == rows
+    with DataReader(lake, ORG, sql).stream(ROLE, engine=engine.DUCKDB) as handle:
+        assert handle.schema.names == columns
+        assert [tuple(row.values()) for batch in handle.batches() for row in batch.to_pylist()] == rows
+    assert bounded(lake, sql, 1) == (columns, rows[:1])
+
+
+def test_an_unbound_overflow_literal_keeps_its_name_or_refuses_the_rewrite(lake):
+    sql = "SELECT * FROM (SELECT k, 1e400 FROM ev) q ORDER BY k"
+    expected = oracle(lake, ["ev"]).execute(sql)
+    frame, status, message = DataReader(lake, ORG, sql).execute(ROLE, engine=engine.DUCKDB)
+    if str(status).endswith("OK"):
+        assert frame.columns == names_of(expected)
+        assert frame.rows() == expected.fetchall()
+    else:
+        assert str(status).endswith("ERROR") and "keeping its name" in message
+
+
+def test_implicit_subquery_projection_does_not_create_an_order_by_alias(lake):
+    sql = 'SELECT (SELECT max(n) FROM ev) FROM ev ORDER BY "(SELECT max(n) FROM ev)"'
+    with pytest.raises(duckdb.BinderException):
+        oracle(lake, ["ev"]).execute(sql)
+    _, status, message = DataReader(lake, ORG, sql).execute(ROLE, engine=engine.DUCKDB)
+    assert str(status).endswith("ERROR")
+    assert "(SELECT max(n) FROM ev)" in message
 
 
 @pytest.mark.parametrize("sql", [

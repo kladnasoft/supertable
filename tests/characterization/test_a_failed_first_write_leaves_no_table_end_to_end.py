@@ -224,10 +224,11 @@ def test_no_empty_table_is_left_wherever_redis_stops_answering(monkeypatch):
     # A writer waits a minute for the table's lock; with Redis away it waits
     # the minute out.  Here it gives up at once.
     real_acquire = RedisCatalog.acquire_simple_lock
-    monkeypatch.setattr(
-        RedisCatalog, "acquire_simple_lock",
-        lambda catalog, org, sup, simple, ttl_s=30, timeout_s=60:
-            real_acquire(catalog, org, sup, simple, ttl_s=ttl_s, timeout_s=0.2))
+
+    def acquire_quickly(catalog, org, sup, simple, ttl_s=30, timeout_s=60, **options):
+        return real_acquire(catalog, org, sup, simple, ttl_s=ttl_s, timeout_s=0.2, **options)
+
+    monkeypatch.setattr(RedisCatalog, "acquire_simple_lock", acquire_quickly)
     outcomes, answered = {}, 0
     while True:
         lake = Lake()

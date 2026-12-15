@@ -82,7 +82,11 @@ COMMIT = ("EVALSHA meta:leaf:doc:orders meta:root lock:leaf:doc:orders "
 # The commit in three steps, as it was, and as it still is when the one script
 # is not to be had.
 THREE_STEPS = ["GET lock:leaf:doc:orders", "EVALSHA meta:leaf:doc:orders", "EVALSHA meta:root"]
-AFTER_THE_COMMIT = ["SET schema:doc:orders", "SADD meta:table_names", "GET meta:mirrors"]
+LOCK_KEYS = "lock:leaf:doc:orders meta:deletion-intent meta:deletion-intent:table:orders"
+ACQUIRE_LOCK = f"EVALSHA {LOCK_KEYS}"
+AFTER_THE_COMMIT = f"EVALSHA {LOCK_KEYS} schema:doc:orders meta:table_names meta:mirrors"
+MIRROR_CLAIM = f"EVAL {LOCK_KEYS} meta:deletion-intent:workers"
+MIRROR_RELEASE = "EVAL meta:deletion-intent:workers"
 
 # The access check: is the role store initialised, the role's id and its
 # document, and is the lake read-only, in one script sent as a read.
@@ -100,8 +104,8 @@ FIVE_READS = [
 # An append to a table that exists, in order.
 APPEND = [
     ACCESS,                                             # may this role write here
+    ACQUIRE_LOCK,                                       # the table lock
     "INCRBY meta:rowid_seq:doc:orders",                 # row ids
-    "SET lock:leaf:doc:orders",                         # the table lock
     "GET meta:root",                                    # the table's entry, once
     "GET meta:leaf:doc:orders",
     COMMIT,
@@ -113,7 +117,7 @@ APPEND = [
 APPEND_AS_IT_WAS = FIVE_READS + APPEND[1:3] + [
     "GET meta:root", "EXISTS meta:leaf:doc:orders",
     "GET meta:root", "GET meta:leaf:doc:orders",
-] + THREE_STEPS + AFTER_THE_COMMIT + ["EVALSHA lock:leaf:doc:orders"]
+] + THREE_STEPS + ["SET schema:doc:orders", "SADD meta:table_names", "GET meta:mirrors", "EVALSHA lock:leaf:doc:orders"]
 
 
 def _rows(first: int, count: int = 3) -> pl.DataFrame:
@@ -170,6 +174,8 @@ def _lake(monkeypatch, as_it_was: bool = False, redis_7: bool = True):
     monkeypatch.setitem(audit_logger._ORG_CFG_CACHE, ORG,
                         (audit_logger._resolve_config_for(ORG), float("inf")))
     sup = f"trips_{uuid.uuid4().hex[:12]}"
+    from supertable.quality import scheduler
+    monkeypatch.setitem(scheduler._disabled_memo, (ORG, sup), float("inf"))
     super_table = SuperTable(sup, ORG)
     writer = DataWriter(super_name=sup, organization=ORG)
     trips: list = []
@@ -371,8 +377,9 @@ def test_a_first_write_asks_once_and_then_creates_the_table_with_its_commit(lake
     back."""
     _result, trips = lake.write(_rows(0))
 
-    start = trips.index("SET lock:leaf:doc:orders")
-    assert trips[start + 1:start + 6] == [
+    start = trips.index(ACQUIRE_LOCK)
+    assert trips[start + 1:start + 8] == [
+        "INCRBY meta:rowid_seq:doc:orders", "GET meta:table_config:doc:orders",
         "GET meta:root", "GET meta:leaf:doc:orders",        # the open: there is no entry
         "GET meta:root", "EXISTS meta:leaf:doc:orders",     # the creating open confirms it
         COMMIT,                                             # and the commit creates the table
@@ -682,7 +689,7 @@ def test_the_formats_read_after_the_commit_are_the_ones_mirrored_to(lake):
     _result, trips = lake.write(_rows(3))
 
     assert trips.count("GET meta:mirrors") == 0, "no read of its own: it came with the two writes"
-    assert trips[-2] == AFTER_THE_COMMIT
+    assert trips[-4:-1] == [AFTER_THE_COMMIT, MIRROR_CLAIM, MIRROR_RELEASE]
     assert len(lake.mirrored()) == 2, "both files of the table are in the mirror"
 
     MirrorFormats.set_with_lock(lake.super_table, [])
@@ -695,13 +702,14 @@ def test_a_bookkeeping_trip_that_fails_does_not_fail_the_write_or_its_mirror(lak
     then reads the formats itself, as it always did."""
     lake.write(_rows(0))
     MirrorFormats.set_with_lock(lake.super_table, ["PARQUET"])
-    lake.state["fail"] = lambda trip: isinstance(trip, list) and trip[0].startswith("SET schema:doc:")
+    lake.state["fail"] = lambda trip: trip == AFTER_THE_COMMIT
 
     result, trips = lake.write(_rows(3))
 
     lake.state["fail"] = None
     assert result[2] == 3
-    assert trips[-3:] == [AFTER_THE_COMMIT, "GET meta:mirrors", "EVALSHA lock:leaf:doc:orders"]
+    assert trips[-6:] == [AFTER_THE_COMMIT, AFTER_THE_COMMIT, "GET meta:mirrors",
+                          MIRROR_CLAIM, MIRROR_RELEASE, "EVALSHA lock:leaf:doc:orders"]
     assert len(lake.mirrored()) == 2
     assert lake.read() == _expected(range(6))
 
@@ -721,7 +729,7 @@ def test_an_entry_that_cannot_be_read_fails_the_write_and_creates_nothing(lake, 
 
     def fail(trip):
         """Once: Redis answers again straight after."""
-        if trip == "SET lock:leaf:doc:orders":
+        if trip == ACQUIRE_LOCK:
             after_the_lock["seen"] = True
         if after_the_lock["seen"] and trip == failing and not after_the_lock["failed"]:
             after_the_lock["failed"] += 1
@@ -735,9 +743,10 @@ def test_an_entry_that_cannot_be_read_fails_the_write_and_creates_nothing(lake, 
 
     assert after_the_lock["failed"] == 1
     # the failed read is the last thing the write asked before it let go of the lock
-    locked = lake.trips.index("SET lock:leaf:doc:orders")
+    locked = lake.trips.index(ACQUIRE_LOCK)
     assert lake.trips[locked + 1:] == (
-        ["GET meta:root", "GET meta:leaf:doc:orders"][:1 + (failing == "GET meta:leaf:doc:orders")]
+        ["INCRBY meta:rowid_seq:doc:orders"]
+        + ["GET meta:root", "GET meta:leaf:doc:orders"][:1 + (failing == "GET meta:leaf:doc:orders")]
         + ["EVALSHA lock:leaf:doc:orders"])
     assert lake.in_redis() == before, "no entry was written, the root was not bumped"
     assert lake.read() == _expected(range(6))

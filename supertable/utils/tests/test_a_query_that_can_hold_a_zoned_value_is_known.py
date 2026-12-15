@@ -29,6 +29,19 @@ os.environ.setdefault("SUPERTABLE_SUPERUSER_TOKEN", "test_token")
 from supertable.utils import engine_reading as reading  # noqa: E402
 from supertable.utils.sql_parser import SQLParser  # noqa: E402
 
+@pytest.mark.parametrize("sql,makes_date", [
+    ("SELECT id FROM z JOIN (SELECT DATE '2024-03-31' AS day) d ON z.ts = d.day", True),
+    ("WITH c AS (SELECT DATE '2024-03-31' AS day) SELECT id FROM z JOIN c ON z.ts = c.day", True),
+    ("WITH c AS (SELECT DATE '2024-03-31' AS day) SELECT id FROM z JOIN c ON z.ts < c.day + 1", True),
+    ("SELECT id FROM z WHERE ts = CAST(naive AS DATE)", True),
+    ('''SELECT from_json('"2024-03-31"', '"DATE"') FROM z''', True),
+    ('''SELECT json_transform_strict('{"day":"2024-03-31"}', '{"day":"DATE"}').day FROM z''', True),
+    ("SELECT id FROM z WHERE d = DATE '2024-03-31'", False),
+])
+def test_a_date_made_by_a_query_requires_a_separate_guard(sql, makes_date):
+    assert SQLParser("lake", sql, "duckdb").makes_date() is makes_date
+
+
 HOLDS_ONE = [
     "k = TIMESTAMPTZ '2024-03-31 00:00:00'",
     "k = TIMESTAMP WITH TIME ZONE '2024-03-31 00:00:00'",
@@ -52,6 +65,8 @@ HOLDS_ONE = [
     "k > coalesce(NULL, ['2024-01-01'::TIMESTAMPTZ][1])",
     "k > CAST(v AS TIMESTAMPTZ[])[1]",
     "k > strptime(v, '%Y-%m-%d %z')",
+    "k > ago(INTERVAL 1 DAY)",
+    """k = from_json('"2024-01-01 10:00:00+00"', '"TIMESTAMPTZ"')""",
     "k > v::some_type_of_a_name",
 ]
 

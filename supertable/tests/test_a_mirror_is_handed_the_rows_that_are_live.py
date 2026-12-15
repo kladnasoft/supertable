@@ -203,6 +203,43 @@ def test_a_pair_that_names_no_file_of_the_table_hides_its_row_wherever_it_is(lak
     assert _mirrored(lake.live()) == [10]
 
 
+def test_n15_a_legacy_delete_only_reopens_files_with_possible_row_ids(lake, monkeypatch):
+    a = lake.file("a.parquet", _rows(0, 3))
+    b = lake.file("b.parquet", _rows(10, 2))
+    c = lake.file("c.parquet", _rows(20, 2))
+    lake.delete((b, 1))
+    assert _mirrored(lake.live()) == [0, 2, 10, 11, 20, 21]
+
+    reads = []
+    real_read = processing._read_parquet_safe
+    monkeypatch.setattr(processing, "_read_parquet_safe", lambda *a, **k: reads.append(a[0]) or real_read(*a, **k))
+    lake.delete((c, 2))
+    assert _mirrored(lake.live()) == [0, 10, 11, 20, 21]
+    assert [path for path in reads if path in (a, b, c)] == [a]
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_legacy_mirror_reuses_live_files_across_warm_and_cold_lookups(lake, monkeypatch, verified):
+    left = lake.file("left.parquet", _rows(0, 3))
+    right = lake.file("right.parquet", _rows(10, 3))
+    lake.delete((left, 1), (right, 11))
+
+    def paths():
+        return [r["file"] for r in live_snapshot(lake.super_table, T, lake.snapshot(), verified=verified)["resources"]]
+
+    prior = paths()
+    assert left not in prior and right not in prior
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("The mirror reopened a data file for an unchanged deletion set")
+
+    monkeypatch.setattr(processing, "_read_parquet_safe", unexpected_read)
+    assert paths() == prior
+    mirror_live._ROW_ID_RANGES.pop(lake.storage, None)
+    mirror_live._UNTOUCHED_STATES.pop(lake.storage, None)
+    assert paths() == prior
+
+
 def test_a_file_from_before_row_ids_is_handed_over_as_it_is(lake):
     old = lake.file("old.parquet", pl.DataFrame({"k": [1, 2], "v": ["x", "y"]}))
     new = lake.file("new.parquet", _rows(10, 2))

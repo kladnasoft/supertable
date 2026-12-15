@@ -17,6 +17,7 @@ from supertable.data_classes import Reflection, SuperSnapshot
 from supertable.super_table import SuperTable
 from supertable.utils.helper import fold_column_name
 from supertable.engine.plan_stats import PlanStats
+from supertable.legacy_columns import SYSTEM_COLUMNS, is_suffixed_system_column
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler
 from supertable.redis_catalog import RedisCatalog  # Redis leaf pointers for snapshots
@@ -26,6 +27,7 @@ from supertable.processing import (
     columns_of_dates_and_zones,
     columns_of_several_types,
     legacy_file_candidates,
+    recorded_file_column_names,
     load_stats,
     order_files_by_stats,
     prune_files_by_predicates,
@@ -94,11 +96,14 @@ def get_missing_columns(
     # Build availability index from selected snapshots:
     #   (super_name.lower(), simple_name.lower()) -> set(lowercase columns)
     available_index: Dict[Tuple[str, str], Set[str]] = {}
+    with_legacy_names = set()
 
     for s in selected:
         key = (s.super_name.lower(), s.simple_name.lower())
         if key not in available_index:
             available_index[key] = set()
+        if getattr(s, "files_to_check_names", None):
+            with_legacy_names.add(key)
         # s.columns is a Set[str]; guard if it's empty/None
         for c in (s.columns or []):
             available_index[key].add(fold_column_name(c))
@@ -123,6 +128,10 @@ def get_missing_columns(
         else:
             # Only columns that are requested but not present
             missing_lower = requested_lower - available_lower
+        if key in with_legacy_names:
+            # The physical file projection assigns these aliases from the
+            # complete set of spellings. DuckDB will bind the resulting name.
+            missing_lower = {name for name in missing_lower if not is_suffixed_system_column(name)}
 
         if missing_lower:
             # Preserve original casing for reporting
@@ -224,6 +233,7 @@ class DataEstimator:
         # share row filter from here, so one read is one snapshot; see
         # ``estimate`` for why a second catalog read cannot be used for them.
         self.resolved_snapshots: Dict[Tuple[str, str], Dict] = {}
+        self.policy_snapshots: Dict[Tuple[str, str], Tuple[Dict, Dict]] = {}
         # (super_name, simple_name) -> where that table's catalog entry
         # carries a share's row filter or column list outside the snapshot a
         # read takes them from (``share_markers_a_read_does_not_take``).  The
@@ -688,19 +698,25 @@ class DataEstimator:
         By name when that answers every table (:meth:`_named_snapshots`); by
         listing the lake, once for all of them, when it does not.
         """
-        named = self._named_snapshots(self.organization, super_name, simple_names)
+        pinned = {name: [self.policy_snapshots[(super_name, name)][0]] for name in simple_names
+                  if (super_name, name) in self.policy_snapshots}
+        remaining = [name for name in simple_names if name not in pinned] if pinned else simple_names
+        if not remaining:
+            return pinned
+        named = self._named_snapshots(self.organization, super_name, remaining)
         if named is not None:
-            return named
+            return {**pinned, **named} if pinned else named
         # The lake is listed.  Whether it is there is then asked after the
         # listing, by each table's lake object, as it always was: a root found
         # before the listing is not taken for one found after it.
         self._roots_read.discard(super_name)
         all_snapshots = self._collect_snapshots_from_redis(
             organization=self.organization, super_name=super_name)
-        return {
+        pinned.update({
             name: self._filter_snapshots(super_name, name, all_snapshots)
-            for name in simple_names
-        }
+            for name in remaining
+        })
+        return pinned
 
     def _get_supertable_map(self) -> List[Tuple[str, List[str]]]:
         grouped = defaultdict(list)
@@ -797,6 +813,8 @@ class DataEstimator:
         files: List[str],
         stats_df: Optional["polars.DataFrame"],
         schema_types: Dict[str, str],
+        legacy_physical_names=(),
+        confirmed_zoned: Optional[Set[str]] = None,
     ) -> Tuple[Optional[Tuple[str, ...]], Optional[Tuple[str, ...]]]:
         """``(columns_of_dates, columns_with_a_zone)`` of a table's *files*
         for ``SuperSnapshot``; ``(None, None)`` where the statistics do not
@@ -821,8 +839,14 @@ class DataEstimator:
         for name, kind in types.items():
             if has_a_zone(kind):
                 zoned.add(name)
-        # The system columns are not shown to a query or to a row filter.
-        zoned -= {ROWID_COL, TIMESTAMP_COL}
+        # Older files may hold a user column under a case variant of a
+        # system column. That user column is visible under a numbered suffix.
+        legacy_user_names = {fold_column_name(name) for name in legacy_physical_names
+                             if name not in SYSTEM_COLUMNS}
+        hidden = SYSTEM_COLUMNS - legacy_user_names
+        zoned -= hidden
+        if confirmed_zoned is not None:
+            confirmed_zoned.update(with_zone - hidden)
         return dates, tuple(sorted(zoned))
 
     # ----------------------- projection-aware sizing -----------------------
@@ -1040,7 +1064,8 @@ class DataEstimator:
                     if ts > max_freshness_ms:
                         max_freshness_ms = ts
                     current_snapshot_path = snapshot["path"]
-                    current_snapshot_data = snapshot.get("payload")
+                    policy_snapshot = self.policy_snapshots.get((super_name, simple_name))
+                    current_snapshot_data = policy_snapshot[1] if policy_snapshot else snapshot.get("payload")
                     if not (isinstance(current_snapshot_data, dict) and isinstance(
                             current_snapshot_data.get("resources"), list)):
                         current_snapshot_data = super_table.read_simple_table_snapshot(current_snapshot_path)
@@ -1170,6 +1195,7 @@ class DataEstimator:
                         super_snapshot.files_to_check_names = {
                             path: key for key, path in zip(survivors, parquet_files) if key in legacy_names
                         }
+                        super_snapshot.legacy_physical_names = recorded_file_column_names(stats_df)
                     if uncertified:
                         super_snapshot.unsafe_float_columns = uncertified_float_columns(
                             stats_df, {key: uncertified[key] for key in survivors if key in uncertified})
@@ -1192,9 +1218,12 @@ class DataEstimator:
                             for key, path in zip(survivors, parquet_files)
                         }
                     if dates_matter:
+                        confirmed_zoned = set()
                         (super_snapshot.columns_of_dates,
                          super_snapshot.columns_with_a_zone) = self._dates_and_zones(
-                            read_in_turn, stats_df, declared_types)
+                            read_in_turn, stats_df, declared_types, super_snapshot.legacy_physical_names,
+                            confirmed_zoned=confirmed_zoned)
+                        super_snapshot.confirmed_zoned_columns = frozenset(confirmed_zoned)
                     supers.append(super_snapshot)
 
                     # Keep the snapshot these files were listed from, for the

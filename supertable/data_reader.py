@@ -21,7 +21,7 @@ from supertable.utils.sql_parser import SQLParser
 from supertable.utils.sql_compat import normalize_read_sql, parse_read_one
 from supertable.plan_extender import extend_execution_plan
 from supertable.engine.plan_stats import PlanStats
-from supertable.rbac.access_control import restrict_read_access  # noqa: F401
+from supertable.rbac.access_control import policy_snapshot_columns, restrict_read_access
 
 from supertable.engine.data_estimator import DataEstimator, share_markers_a_read_does_not_take
 from supertable.engine.executor import Executor
@@ -387,6 +387,13 @@ class DataReader:
             logger.warning(f"[show-stats] target missing: {e}")
             return pl.DataFrame(), Status.ERROR, str(e)
 
+        stats_snapshot = None
+
+        def columns_for_policy(lake, table):
+            nonlocal stats_snapshot
+            stats_snapshot = self._resolve_stats_snapshot(lake, table)
+            return policy_snapshot_columns(stats_snapshot[0])
+
         # RBAC. Raises PermissionError if the role cannot read the table at all;
         # the returned views carry the role's allowed columns, which is what
         # masks the rows below. An empty dict means unrestricted.
@@ -396,10 +403,11 @@ class DataReader:
             role_name=role_name,
             tables=[td],
             physical_tables=[td],
+            policy_columns=columns_for_policy,
         )
 
         try:
-            snapshot, misplaced_markers = self._resolve_stats_snapshot(super_name, simple_name)
+            snapshot, misplaced_markers = stats_snapshot or self._resolve_stats_snapshot(super_name, simple_name)
             _apply_share_policy(rbac_views, td, snapshot, misplaced_markers)
             rows_hidden = bool(tombstone_parts(snapshot.get("tombstone")))
             stats_file = snapshot.get("stats_file")
@@ -615,12 +623,27 @@ class DataReader:
 
         # RBAC check — also returns per-alias column/row filter definitions.
         # PermissionError propagates to the caller (legacy behaviour).
+        policy_snapshots = {}
+        policy_catalog = None
+
+        def columns_for_policy(lake, table):
+            nonlocal policy_catalog
+            if policy_catalog is None:
+                policy_catalog = RedisCatalog()
+            leaf = policy_catalog.get_leaf(self.organization, lake, table)
+            if not isinstance(leaf, dict) or not leaf.get("path"):
+                raise PermissionError("Cannot establish the snapshot for this legacy role policy.")
+            snapshot = self._snapshot_from_leaf(leaf, lake)
+            policy_snapshots[(lake, table)] = ({**leaf, "table_name": table}, snapshot)
+            return policy_snapshot_columns(snapshot)
+
         rbac_views = restrict_read_access(
             super_name=self.super_name,
             organization=self.organization,
             role_name=role_name,
             tables=tables,
             physical_tables=physical_tables,
+            policy_columns=columns_for_policy,
         )
 
         try:
@@ -672,6 +695,8 @@ class DataReader:
                 fullscan=fullscan,
                 scan_order=scan_order,
             )
+            if policy_snapshots:
+                estimator.policy_snapshots = policy_snapshots
             reflection = estimator.estimate()
 
             logger.info(f"{log_prefix}[estimate] storage={reflection.storage_type} | files={reflection.total_reflections} | bytes={reflection.reflection_bytes}")

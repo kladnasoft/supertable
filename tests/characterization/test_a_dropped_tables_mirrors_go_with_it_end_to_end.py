@@ -17,7 +17,9 @@ import polars as pl
 import pytest
 
 import supertable.processing as processing
+from supertable.data_reader import DataReader, Status, engine
 from supertable.data_writer import DataWriter
+from supertable.errors import DeletionInProgressError
 from supertable.mirroring.mirror_formats import MirrorFormats
 from supertable.simple_table import SimpleTable
 from supertable.super_table import SuperTable
@@ -88,10 +90,17 @@ def test_a_mirror_that_cannot_be_removed_keeps_the_table(lake, monkeypatch):
         with pytest.raises(PermissionError, match="forbidden"):
             lake.drop()
 
-    assert lake.write([9], delete_only=False)[2] == 1        # the table takes a write
-    assert lake.mirrored() == [1, 2, 3, 4, 9]
+    rows, status, message = DataReader(lake.sup, ORG, f"SELECT k FROM {T} ORDER BY k").execute(
+        ROLE, engine=engine.DUCKDB,
+    )
+    assert status is Status.OK, message
+    assert rows["k"].to_list() == lake.mirrored() == [1, 2, 3, 4]
+    with pytest.raises(DeletionInProgressError, match="resume_delete"):
+        lake.write([9])
     lake.drop()
     assert lake.mirrored() == []
+    assert lake.write([9])[2] == 1
+    assert lake.mirrored() == [9]
 
 
 def test_a_mirror_whose_folder_cannot_be_listed_is_left_and_the_write_stands(lake, monkeypatch):

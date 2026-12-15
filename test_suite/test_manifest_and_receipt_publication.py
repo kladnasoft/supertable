@@ -1,11 +1,15 @@
 """Verify manifest and receipt publication through the LOCAL public APIs."""
 
 import dataclasses
+from concurrent.futures import ThreadPoolExecutor
 import io
+import json
+import logging
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import uuid
 
 import polars as pl
@@ -13,11 +17,15 @@ import pyarrow as pa
 import pytest
 import redis
 
-from supertable import DataReader, DataWriter, OperationReceiptError, RoleManager, SimpleTable, SuperTable
+from supertable import (
+    DataReader, DataWriter, DeletionInProgressError, OperationReceiptError, RoleManager, SimpleTable, SuperTable,
+)
+from supertable.errors import LockLostError
 from supertable import redis_keys as RK
 from supertable.data_reader import Status, engine
-from supertable.mirroring import mirror_manifest
+from supertable.mirroring import mirror_common, mirror_manifest
 from supertable.mirroring.mirror_formats import FormatMirror, MirrorFormats
+from supertable.redis_catalog import RedisCatalog
 
 
 ORG, ROLE, TABLE = "kladna-soft", "superadmin", "facts"
@@ -429,9 +437,377 @@ def test_drop_retires_pointer_and_pending_operations_but_retains_a_completed_rec
     assert lake.mirror_rows(lake.manifest()) == lake.read() == [2]
 
 
-def test_lake_drop_fences_in_flight_work_and_retires_receipts(lake):
-    from supertable import LockLostError
+def test_drop_retires_indexed_publication_acknowledgements_without_scanning(lake, monkeypatch):
+    lake.enable()
+    lake.write([1])
+    first = lake.manifest()["generation"]
+    lake.write([2])
+    last = lake.manifest()["generation"]
+    keys = [RK.meta_parquet_generation(ORG, lake.name, TABLE, generation) for generation in (first, last)]
+    assert 0 < lake.catalog.r.ttl(keys[0]) <= 86_400
+    assert 0 < lake.catalog.r.ttl(keys[1]) <= 86_400
+    assert lake.catalog.r.ttl(RK.meta_parquet_manifest(ORG, lake.name, TABLE)) == -1
+    # A generation written by the previous version carried no expiration.
+    assert lake.catalog.r.persist(keys[0])
 
+    def refuse_scan(*args, **kwargs):
+        pytest.fail("Dropping a table scanned the Redis database")
+
+    monkeypatch.setattr(type(lake.catalog.r), "scan", refuse_scan)
+    SimpleTable(lake.table, TABLE).delete(ROLE)
+    assert lake.catalog.r.exists(*keys) == 0
+    assert lake.catalog.r.exists(RK.meta_parquet_generation_index(ORG, lake.name, TABLE)) == 0
+
+
+def test_a_nan_and_nested_categories_remain_polars_readable_after_mirroring(lake):
+    lake.enable()
+    lake.writer.write(ROLE, TABLE, pl.DataFrame({
+        "k": [1, 2, 3], "f": [float("nan"), 2.0, 3.0],
+        "label": pl.Series(["a", "b", "c"], dtype=pl.Categorical),
+        "labels": pl.Series([["a"], None, ["c"]], dtype=pl.List(pl.Categorical)),
+    }), [])
+    lake.write([2], keys=["k"], delete_only=True)
+    manifest = lake.manifest()
+    rows = []
+    for entry in manifest["files"]:
+        data = lake.storage.read_bytes(os.path.join(manifest["base_path"], entry["file"]))
+        rows.extend(pl.read_parquet(io.BytesIO(data)).select("k", "label", "labels").rows())
+    assert sorted(rows) == [(1, "a", ["a"]), (3, "c", ["c"])]
+
+
+def test_persistent_parquet_folder_removal_failure_keeps_the_manifest_exact(lake, monkeypatch, caplog):
+    from supertable.data_writer import logger
+
+    lake.enable()
+    MirrorFormats.enable_with_lock(lake.table, FormatMirror.PARQUET)
+    lake.write([1, 2, 3], keys=["k"])
+    folder = os.path.join(ORG, lake.name, "parquet", TABLE, "files")
+    remove = lake.storage.delete
+
+    def blocked(path):
+        if os.path.dirname(str(path)) == folder:
+            raise OSError("legacy mirror removal blocked")
+        return remove(path)
+
+    def folder_rows():
+        return sorted(k for name in lake.storage.list_files(folder, "*.parquet")
+                      for k in lake.storage.read_parquet(os.path.join(folder, os.path.basename(name)))["k"].to_pylist())
+
+    preliminary = lake.manifest()
+    with monkeypatch.context() as inaccessible, caplog.at_level(logging.ERROR, logger=logger.name):
+        inaccessible.setattr(lake.storage, "delete", blocked)
+        assert lake.write([2], keys=["k"], delete_only=True)[2:] == (0, 1)
+    current = lake.manifest()
+    assert current["generation"] != preliminary["generation"]
+    assert lake.mirror_rows(current) == lake.read() == [1, 3]
+    assert 2 in folder_rows()
+    assert sum("mirroring failed after publication" in entry.message for entry in caplog.records) == 1
+    lake.write([4], keys=["k"])
+    assert folder_rows() == lake.mirror_rows(lake.manifest()) == lake.read() == [1, 3, 4]
+
+
+@pytest.mark.parametrize("scope", ["table", "lake"])
+def test_n05_a_failed_drop_reports_how_to_resume(lake, monkeypatch, scope):
+    lake.write([1])
+    table = SimpleTable(lake.table, TABLE)
+    drop = table.delete if scope == "table" else lake.table.delete
+    native = table.simple_dir if scope == "table" else os.path.join(ORG, lake.name)
+    real_delete = lake.storage.delete_tree
+
+    def fail(path):
+        if path == native:
+            raise OSError("storage interrupted the drop")
+        return real_delete(path)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(lake.storage, "delete_tree", fail)
+        with pytest.raises(OSError, match="storage interrupted"):
+            drop(ROLE)
+    method = "SimpleTable.resume_delete" if scope == "table" else "SuperTable.delete"
+    with pytest.raises(DeletionInProgressError, match=method):
+        lake.write([2])
+    with pytest.raises(DeletionInProgressError, match=method):
+        lake.prepare()
+    drop(ROLE)
+    assert not lake.catalog.r.exists(RK.meta_table_deletion_intent(ORG, lake.name, TABLE),
+                                     RK.meta_namespace_deletion_intent(ORG, lake.name))
+    if scope == "table":
+        lake.write([3])
+        assert lake.read() == [3]
+
+
+@pytest.mark.parametrize("scope", ["table", "manifest", "lake"])
+def test_a_paused_drop_keeps_exclusive_cleanup_until_storage_returns(lake, monkeypatch, scope):
+    lake.enable()
+    lake.write([1, 2])
+    table = SimpleTable(lake.table, TABLE)
+    paths = {
+        "table": table.simple_dir,
+        "manifest": os.path.join(ORG, lake.name, mirror_manifest.FOLDER, TABLE),
+        "lake": os.path.join(ORG, lake.name),
+    }
+    drop = lake.table.delete if scope == "lake" else table.delete
+    client = lake.catalog.r
+    lock = RK.lock_leaf(ORG, lake.name, TABLE)
+    workers = RK.meta_storage_workers(ORG, lake.name)
+    delete_tree = lake.storage.delete_tree
+    entered, finish = threading.Event(), threading.Event()
+
+    def pause_in_storage(path):
+        if path == paths[scope] and not entered.is_set():
+            entered.set()
+            assert finish.wait(30)
+        return delete_tree(path)
+
+    monkeypatch.setattr(lake.storage, "delete_tree", pause_in_storage)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        original = pool.submit(drop, ROLE)
+        try:
+            assert entered.wait(30)
+            assert client.pttl(workers) == -1
+            if scope != "lake":
+                # The network/storage operation can outlast the Redis lease.
+                assert client.pexpire(lock, 0)
+            with pytest.raises(DeletionInProgressError):
+                drop(ROLE)
+            with pytest.raises(DeletionInProgressError):
+                if scope == "lake":
+                    table.delete(ROLE)
+                else:
+                    lake.table.delete(ROLE)
+            with pytest.raises(DeletionInProgressError):
+                lake.write([9])
+        finally:
+            finish.set()
+        if scope == "lake":
+            original.result(timeout=30)
+        else:
+            with pytest.raises(LockLostError):
+                original.result(timeout=30)
+            SimpleTable.resume_delete(lake.table, TABLE, ROLE)
+
+    assert not client.exists(workers)
+    lake.table = SuperTable(lake.name, ORG)
+    lake.writer = lake.new_writer()
+    lake.enable()
+    assert lake.write([70, 71])[2:] == (2, 0)
+    assert lake.read() == lake.mirror_rows(lake.manifest()) == [70, 71]
+
+
+def test_a_drop_cannot_cross_a_delta_publication_in_storage(lake, monkeypatch):
+    MirrorFormats.enable_with_lock(lake.table, "DELTA")
+    base = os.path.join(ORG, lake.name, "delta", TABLE)
+    first_commit = os.path.join(base, "_delta_log", "00000000000000000000.json")
+    entered, finish = threading.Event(), threading.Event()
+    put = mirror_common.put_whole
+
+    def pause_at_delta_log(storage, path, data):
+        if path == first_commit and not entered.is_set():
+            entered.set()
+            assert finish.wait(30)
+        return put(storage, path, data)
+
+    monkeypatch.setattr(mirror_common, "put_whole", pause_at_delta_log)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(lake.write, [11])
+        try:
+            assert entered.wait(30)
+            assert lake.catalog.r.pexpire(RK.lock_leaf(ORG, lake.name, TABLE), 0)
+            with pytest.raises(DeletionInProgressError):
+                SimpleTable(lake.table, TABLE).delete(ROLE)
+            with pytest.raises(DeletionInProgressError):
+                lake.table.delete(ROLE)
+        finally:
+            finish.set()
+        assert old.result(timeout=30)[2:] == (1, 0)
+
+    lake.table.delete(ROLE)
+    lake.table = SuperTable(lake.name, ORG)
+    lake.writer = lake.new_writer()
+    MirrorFormats.enable_with_lock(lake.table, "DELTA")
+    lake.write([70, 71])
+    lines = lake.storage.read_bytes(first_commit).splitlines()
+    actions = [json.loads(line) for line in lines]
+    assert [value for action in actions if "add" in action for value in lake.storage.read_parquet(
+        os.path.join(base, action["add"]["path"]))["k"].to_pylist()] == lake.read() == [70, 71]
+
+
+def test_delayed_bookkeeping_cannot_replace_the_new_tables_schema(lake, monkeypatch):
+    writer = lake.writer
+    stored = writer.catalog.store_schema_and_read_mirrors
+    entered, finish = threading.Event(), threading.Event()
+
+    def pause_at_schema(*args, **kwargs):
+        entered.set()
+        assert finish.wait(30)
+        return stored(*args, **kwargs)
+
+    monkeypatch.setattr(writer.catalog, "store_schema_and_read_mirrors", pause_at_schema)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(writer.write, ROLE, TABLE, pl.DataFrame({"k": [1], "prior": [6]}), [])
+        try:
+            assert entered.wait(30)
+            lake.table.delete(ROLE)
+            lake.table = SuperTable(lake.name, ORG)
+            lake.writer = lake.new_writer()
+            lake.write([70])
+            key = RK.schema(ORG, lake.name, TABLE)
+            schema = lake.catalog.r.get(key)
+            assert set(json.loads(schema)) == {"k", "__rowid__", "__timestamp__"}
+        finally:
+            finish.set()
+        assert old.result(timeout=30)[2:] == (1, 0)
+    assert lake.catalog.r.get(key) == schema
+    assert lake.read() == [70]
+
+
+def test_a_row_id_allocation_cannot_publish_across_a_lake_drop(lake, monkeypatch):
+    lake.write([0])
+    writer = lake.writer
+    reserve = writer.catalog.reserve_rowids
+    allocated, finish = threading.Event(), threading.Event()
+
+    def pause_after_allocation(*args, **kwargs):
+        start = reserve(*args, **kwargs)
+        allocated.set()
+        assert finish.wait(30)
+        return start
+
+    monkeypatch.setattr(writer.catalog, "reserve_rowids", pause_after_allocation)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stale = pool.submit(lake.write, [99])
+        try:
+            assert allocated.wait(30)
+            lake.table.delete(ROLE)
+            lake.table = SuperTable(lake.name, ORG)
+            lake.writer = lake.new_writer()
+            lake.write([70, 71])
+        finally:
+            finish.set()
+        with pytest.raises(LockLostError):
+            stale.result(timeout=30)
+    assert lake.read() == [70, 71]
+
+
+def test_a_concurrent_initializer_cannot_reset_the_replacement_root(lake, monkeypatch):
+    lake.table.delete(ROLE)
+    lake.writer = lake.new_writer()
+    lake.write([70])
+    root = RK.meta_root(ORG, lake.name)
+    client = lake.catalog.r
+    current = client.get(root)
+    real_exists = type(client).exists
+
+    def stale_root_check(connection, *keys):
+        return 0 if connection is client and keys == (root,) else real_exists(connection, *keys)
+
+    with monkeypatch.context() as race:
+        race.setattr(type(client), "exists", stale_root_check)
+        lake.catalog.ensure_root(ORG, lake.name)
+    assert client.get(root) == current
+    assert lake.catalog._table_reads_are_its_own()
+
+
+@pytest.mark.parametrize("scope", ["table", "lake"])
+def test_cleanup_resumes_after_the_deletion_fence_reply_is_lost(lake, monkeypatch, scope):
+    lake.write([1])
+    target = SimpleTable(lake.table, TABLE) if scope == "table" else lake.table
+    method = "begin_table_deletion" if scope == "table" else "begin_namespace_deletion"
+    begin = getattr(target.catalog, method)
+
+    def lose_reply(*args, **kwargs):
+        begin(*args, **kwargs)
+        raise redis.TimeoutError("deletion fence reply lost")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(target.catalog, method, lose_reply)
+        with pytest.raises(redis.TimeoutError, match="deletion fence reply lost"):
+            target.delete(ROLE)
+    assert not lake.catalog.r.exists(RK.meta_storage_workers(ORG, lake.name))
+    assert lake.leaf() is not None
+    with pytest.raises(DeletionInProgressError):
+        lake.write([2])
+    target.delete(ROLE)
+    assert lake.leaf() is None
+
+
+def test_resume_delete_clears_an_intent_after_the_catalog_entry_is_gone(lake, monkeypatch):
+    lake.write([1, 2])
+    lake.writer.write(ROLE, TABLE, pl.DataFrame({"k": [2]}), ["k"], delete_only=True)
+    intent = RK.meta_table_deletion_intent(ORG, lake.name, TABLE)
+
+    def interrupted(*args, **kwargs):
+        raise OSError("catalog cleanup interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(RedisCatalog, "delete_simple_table", interrupted)
+        with pytest.raises(OSError, match="catalog cleanup interrupted"):
+            SimpleTable(lake.table, TABLE).delete(ROLE)
+    assert lake.catalog.r.exists(intent)
+    with pytest.raises(DeletionInProgressError, match="resume_delete"):
+        lake.writer.write(ROLE, TABLE, pl.DataFrame({"k": [1]}), ["k"], delete_only=True)
+    with pytest.raises(DeletionInProgressError, match="resume_delete"):
+        lake.writer.compact(ROLE, TABLE, small_only=False)
+    # Older writers can drop the catalog entry without clearing the fence.
+    lake.catalog.r.delete(RK.meta_leaf(ORG, lake.name, TABLE))
+    SimpleTable.resume_delete(lake.table, TABLE, ROLE)
+    assert not lake.catalog.r.exists(intent)
+    lake.write([2])
+    SimpleTable.resume_delete(lake.table, TABLE, ROLE)
+    assert lake.read() == [2]
+
+
+@pytest.mark.parametrize("operation,window", [
+    ("append", "acquire"), ("compact", "acquire"), ("drop", "acquire"),
+    ("append", "release"), ("compact", "release"),
+])
+def test_interrupted_table_lock_handoff_leaves_no_renewed_lock(lake, monkeypatch, operation, window):
+    lake.write([1])
+    method = f"{window}_simple_lock"
+    original = getattr(RedisCatalog, method)
+    interrupted = False
+
+    def interrupt(*args, **kwargs):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            if window == "acquire":
+                assert original(*args, **kwargs)
+            raise KeyboardInterrupt(window)
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(RedisCatalog, method, interrupt)
+        with pytest.raises(KeyboardInterrupt, match=window):
+            if operation == "append":
+                lake.write([2])
+            elif operation == "compact":
+                lake.writer.compact(ROLE, TABLE, small_only=False)
+            else:
+                SimpleTable(lake.table, TABLE).delete(ROLE)
+    key = RK.lock_leaf(ORG, lake.name, TABLE)
+    assert lake.catalog.r.get(key) is None
+    assert key not in lake.catalog._locker._held
+    assert lake.write([3])[2:] == (1, 0)
+
+
+def test_b50_a_write_checks_the_root_at_publication(lake, monkeypatch):
+    source = Lake()
+    lake.write([1])
+    leaf = lake.leaf()
+    commit = lake.catalog.commit_leaf_and_bump_root
+
+    def make_replica_before_commit(*args, **kwargs):
+        lake.catalog.update_root_flags(ORG, lake.name, {"clone_type": "replica", "cloned_from": source.name})
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(lake.catalog, "commit_leaf_and_bump_root", make_replica_before_commit)
+    with pytest.raises(PermissionError, match="live replica"):
+        lake.write([2])
+    assert lake.leaf() == leaf
+
+
+def test_lake_drop_fences_in_flight_work_and_retires_receipts(lake):
     lake.enable()
     completed = lake.prepare()
     lake.write([1], operation_id=completed)
@@ -443,9 +819,9 @@ def test_lake_drop_fences_in_flight_work_and_retires_receipts(lake):
         lake.catalog.set_namespace_deletion_intent(ORG, lake.name)
         with pytest.raises(FileNotFoundError):
             lake.manifest()
-        with pytest.raises(OperationReceiptError):
+        with pytest.raises(DeletionInProgressError, match="SuperTable.delete"):
             lake.prepare()
-        with pytest.raises(LockLostError):
+        with pytest.raises(DeletionInProgressError, match="SuperTable.delete"):
             lake.catalog.commit_leaf_and_bump_root(
                 ORG, lake.name, TABLE, leaf["payload"], "fenced.json", lock_token=token,
                 expected_version=leaf["version"],

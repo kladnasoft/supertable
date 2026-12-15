@@ -127,11 +127,11 @@ class FakeCatalog:
         self._rowid_counter += count
         return start
 
-    def acquire_simple_lock(self, org, sup, simple, ttl_s=30, timeout_s=60) -> Optional[str]:
+    def acquire_simple_lock(self, org, sup, simple, ttl_s=30, timeout_s=60, *, token=None, for_write=False) -> Optional[str]:
         key = f"{org}:{sup}:{simple}"
         if key in self._locks:
             return None  # already locked
-        token = uuid.uuid4().hex
+        token = token if token is not None else uuid.uuid4().hex
         self._locks[key] = token
         return token
 

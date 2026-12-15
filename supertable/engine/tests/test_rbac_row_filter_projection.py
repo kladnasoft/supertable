@@ -26,12 +26,14 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import duckdb
 import polars as pl
 import pyarrow.parquet as pq
 import pytest
 
 from supertable.data_classes import Reflection, RbacViewDef, SuperSnapshot
 from supertable.engine.duckdb import DuckDBEngine, reset_shared_duckdb_state
+from supertable.engine import duckdb as duck
 from supertable.engine.engine_common import (
     create_rbac_view,
     row_filter_columns,
@@ -170,6 +172,26 @@ class TestRowFilterWithProjectedQuery:
         _names, rows = _run(orders_parquet, "SELECT count(*) FROM orders", EU_ROWS)
         assert rows == [{"count_star()": 2}]
 
+    def test_n09_count_only_materializes_row_presence(self, orders_parquet, monkeypatch):
+        real = duck._materialize_row_policy
+        columns = []
+
+        def inspect(cursor, database, connection, table, source, alias, base_view):
+            real(cursor, database, connection, table, source, alias, base_view)
+            columns.extend(row[0] for row in cursor.execute(f"DESCRIBE {table}").fetchall())
+
+        monkeypatch.setattr(duck, "_materialize_row_policy", inspect)
+        names, rows = _run(orders_parquet, "SELECT count(*) AS n FROM orders", EU_ROWS)
+        assert names == ["n"] and rows == [{"n": 2}]
+        assert columns == ["row_present"]
+
+    def test_caller_predicate_cannot_evaluate_the_row_hidden_by_the_filter(self, orders_parquet):
+        sql = "SELECT id FROM orders WHERE CAST(CASE WHEN region = 'EU' THEN '1' ELSE secret END AS INTEGER) = 1"
+        with pytest.raises(duckdb.ConversionException):
+            _run(orders_parquet, sql, None)
+        _, rows = _run(orders_parquet, sql, EU_ROWS)
+        assert sorted(row["id"] for row in rows) == [1, 3]
+
     def test_filter_column_named_by_the_query_is_returned(self, orders_parquet):
         """Widening must not turn a requested column into a stripped one."""
         names, rows = _run(orders_parquet, "SELECT id, region FROM orders", EU_ROWS)
@@ -267,20 +289,23 @@ class TestMaskedColumnStaysHidden:
         assert len(rows) == 4
 
     @pytest.mark.parametrize(
-        "sql",
+        "sql, denied",
         [
-            "SELECT secret FROM orders",
-            "SELECT o.secret FROM orders o",
-            "SELECT region FROM orders",
-            "WITH c AS (SELECT secret FROM orders) SELECT * FROM c",
-            "SELECT count(*) FROM orders WHERE secret = 's1'",
+            ("SELECT secret FROM orders", "secret"),
+            ("SELECT o.secret FROM orders o", "secret"),
+            ("SELECT region FROM orders", "region"),
+            ("WITH c AS (SELECT secret FROM orders) SELECT * FROM c", "secret"),
+            ("SELECT count(*) FROM orders WHERE secret = 's1'", "secret"),
         ],
     )
-    def test_naming_a_denied_column_fails_closed(self, orders_parquet, sql):
+    def test_naming_a_denied_column_fails_closed(self, orders_parquet, sql, denied):
         """Reached only if RBAC is bypassed upstream; must still not bind."""
-        with pytest.raises(Exception) as exc:
+        with pytest.raises((PermissionError, duckdb.BinderException), match=denied):
             _run(orders_parquet, sql, MASK_AND_ROWS)
-        assert "secret" not in str(exc.value) or "not found" in str(exc.value)
+
+    def test_n17_the_requested_filter_only_column_is_named(self, orders_parquet):
+        with pytest.raises(PermissionError, match="columns: .*region"):
+            _run(orders_parquet, "SELECT region FROM orders", MASK_AND_ROWS)
 
     def test_filter_only_column_never_reaches_the_caller(self, orders_parquet):
         """Unmasked role: the widened column must still be stripped."""
@@ -306,6 +331,19 @@ class TestMaskedColumnStaysHidden:
 
 
 class TestMisconfiguredFilterFailsLoudly:
+
+    @pytest.mark.parametrize("error", [
+        duckdb.IOException("underlying storage message"),
+        duckdb.InvalidInputException("No magic bytes found at end of file underlying storage message"),
+    ])
+    def test_n17_file_errors_are_distinct_from_filter_errors(self, error):
+        class BadFile:
+            def execute(self, _sql):
+                raise error
+
+        with pytest.raises(duckdb.IOException, match="Could not read the data files") as raised:
+            duck._materialize_row_policy(BadFile(), None, None, "rows", "SELECT id FROM facts", "facts", "facts")
+        assert "underlying storage message" not in str(raised.value)
 
     def test_unknown_filter_column_raises(self, orders_parquet):
         bad = RbacViewDef(allowed_columns=["*"], where_clause="\"ghost\" = 'x'")

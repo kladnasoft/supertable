@@ -335,14 +335,16 @@ class TestDelete:
         st.delete(role_name="admin")
 
         assert store.keys() == [], "every object under org/sup must be gone"
-        st.catalog.delete_super_table.assert_called_once_with("org", "sup")
+        token = st.catalog.begin_namespace_deletion.call_args.args[2]
+        st.catalog.delete_super_table.assert_called_once_with("org", "sup", deletion_token=token)
 
     def test_storage_not_exists_still_deletes_redis(self):
         st = _make_super("sup", "org", storage=FakeObjectStore())
 
         st.delete(role_name="admin")
 
-        st.catalog.delete_super_table.assert_called_once_with("org", "sup")
+        token = st.catalog.begin_namespace_deletion.call_args.args[2]
+        st.catalog.delete_super_table.assert_called_once_with("org", "sup", deletion_token=token)
 
     def test_storage_delete_file_not_found_still_deletes_redis(self):
         """Losing a delete race still satisfies the post-condition."""
@@ -358,7 +360,8 @@ class TestDelete:
 
         st.delete(role_name="admin")
 
-        st.catalog.delete_super_table.assert_called_once_with("org", "sup")
+        token = st.catalog.begin_namespace_deletion.call_args.args[2]
+        st.catalog.delete_super_table.assert_called_once_with("org", "sup", deletion_token=token)
 
     def test_storage_delete_other_exception_propagates(self):
         st, store = self._seeded()

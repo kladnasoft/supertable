@@ -181,6 +181,40 @@ class TestAcquireRelease:
         assert t2 is not None
         assert t2 != t1
 
+    def test_b85_an_interrupted_acquisition_releases_the_accepted_token(self, locker, fake_redis, monkeypatch):
+        set_key = fake_redis.set
+
+        def accepted(*args, **kwargs):
+            set_key(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(fake_redis, "set", accepted)
+        with pytest.raises(KeyboardInterrupt):
+            locker.acquire("k")
+        assert fake_redis.get("k") is None
+        assert locker._held == {}
+
+    @pytest.mark.parametrize("after", [False, True])
+    def test_b85_an_interrupted_release_finishes_without_renewing(self, locker, fake_redis, monkeypatch, after):
+        token = locker.acquire("k")
+        release = locker._release_if_token
+        first = True
+
+        def interrupted(*args, **kwargs):
+            nonlocal first
+            if first:
+                first = False
+                if after:
+                    release(*args, **kwargs)
+                raise SystemExit(1)
+            return release(*args, **kwargs)
+
+        monkeypatch.setattr(locker, "_release_if_token", interrupted)
+        with pytest.raises(SystemExit):
+            locker.release("k", token)
+        assert fake_redis.get("k") is None
+        assert locker._held == {}
+
 
 # ---------------------------------------------------------------------------
 # Contention
@@ -392,3 +426,39 @@ class TestIsHeld:
         token2 = lk.acquire("k", ttl_s=30, timeout_s=1)
         assert token2 != token
         assert lk.is_held("k", token2) is True
+
+
+def test_a_second_interruption_during_acquire_cleanup_stops_renewal(fake_redis, monkeypatch):
+    locker = RedisLocking(fake_redis)
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt("lock cleanup interrupted")
+
+    monkeypatch.setattr(locker, "_start_heartbeat", interrupted)
+    monkeypatch.setattr(locker, "release", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        locker.acquire("k", ttl_s=5, timeout_s=1, token="owned-by-caller")
+    assert "k" not in locker._held
+    assert locker._hb_thread is None
+    assert fake_redis.get("k") == "owned-by-caller"
+    assert time.time() < fake_redis._store["k"][1] <= time.time() + 5
+
+
+def test_releasing_the_last_lock_leaves_a_concurrent_acquisitions_heartbeat_running(fake_redis, monkeypatch):
+    locker = RedisLocking(fake_redis)
+    first = locker.acquire("first", ttl_s=10, timeout_s=1)
+    old_heartbeat = locker._hb_thread
+    wait_for_stop = locker._join_heartbeat
+
+    def acquire_before_the_join(heartbeat):
+        assert heartbeat is old_heartbeat
+        assert locker.acquire("second", ttl_s=10, timeout_s=1, token="successor") == "successor"
+        wait_for_stop(heartbeat)
+
+    with monkeypatch.context() as handoff:
+        handoff.setattr(locker, "_join_heartbeat", acquire_before_the_join)
+        assert locker.release("first", first)
+
+    assert not old_heartbeat.is_alive()
+    assert locker._hb_thread.is_alive()
+    assert locker.release("second", "successor")

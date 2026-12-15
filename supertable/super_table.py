@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from typing import Dict, Any
 
 # never remove the homedir, it is mandatory be there
@@ -143,7 +144,7 @@ class SuperTable:
         the roles already exist, so there is no chicken-and-egg here.
 
         Before anything is removed, the lake's namespace deletion intent is
-        set (``RedisCatalog.set_namespace_deletion_intent``), and it goes only
+        set under an exclusive cleanup claim, and it goes only
         with the root, as the last step. In between, readers of the intent,
         such as dataisland-core, refuse the lake. A delete that fails part way
         leaves both, with whatever else it had not yet removed, and running it
@@ -158,10 +159,6 @@ class SuperTable:
             table_name="*",
         )
 
-        intent_id = self.catalog.set_namespace_deletion_intent(
-            self.organization, self.super_name,
-        )
-
         base_dir = os.path.join(self.organization, self.super_name)
 
         # Delete storage first; if this fails (other than missing), do not remove Redis meta.
@@ -174,11 +171,13 @@ class SuperTable:
         # instead of stat-ing it and deletes every key it finds; any key it
         # cannot remove raises, so reaching the next line means the data is
         # gone and the pointer to it may safely go too.
-        removed = self.storage.delete_tree(base_dir)
-
-        # Every Redis key under this supertable prefix, the root and the
-        # deletion intent last.
-        self.catalog.delete_super_table(self.organization, self.super_name)
+        token = uuid.uuid4().hex
+        try:
+            intent_id = self.catalog.begin_namespace_deletion(self.organization, self.super_name, token)
+            removed = self.storage.delete_tree(base_dir)
+            self.catalog.delete_super_table(self.organization, self.super_name, deletion_token=token)
+        finally:
+            self.catalog.release_storage_worker(self.organization, self.super_name, None, token)
 
         logger.info(
             f"Deleted SuperTable (storage): {base_dir} ({removed} object(s) removed, "

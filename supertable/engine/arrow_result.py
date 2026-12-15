@@ -299,17 +299,22 @@ def _refuse_unrepresentable_temporal_values(table: pa.Table) -> None:
         kind = values.type
         is_date = pa.types.is_date32(kind)
         integer = pa.int32() if is_date else pa.int64()
-        limits = pc.min_max(values.cast(integer)).as_py()
+        integers = values.cast(integer)
+        limits = pc.min_max(integers).as_py()
         low, high = limits["min"], limits["max"]
         if high is None:
             return
         infinity = (2 ** 31 - 1) if is_date else (2 ** 63 - 1)
-        if not pa.types.is_duration(kind) and (low <= -infinity or high >= infinity):
-            sentinel = "infinity" if high >= infinity else "-infinity"
-            raise ValueError(
-                f"column {name!r} of the result holds {kind} {sentinel!r}; "
-                "cast it to VARCHAR for its text or convert it to NULL in SQL"
+        if not pa.types.is_duration(kind):
+            negative_infinity = low == -infinity or (
+                low < -infinity and pc.any(pc.equal(integers, -infinity)).as_py()
             )
+            if high == infinity or negative_infinity:
+                sentinel = "infinity" if high == infinity else "-infinity"
+                raise ValueError(
+                    f"column {name!r} of the result holds {kind} {sentinel!r}; "
+                    "cast it to VARCHAR for its text or convert it to NULL in SQL"
+                )
         if getattr(kind, "unit", None) == "s":
             maximum = (2 ** 63 - 1) // 1000
             if low < -maximum or high > maximum:

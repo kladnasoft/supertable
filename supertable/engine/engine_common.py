@@ -961,6 +961,7 @@ def create_reflection_table_with_presign_retry(
 _DUCKDB_TYPE_BY_POLARS_BASE: Dict[str, str] = {
     "int8": "TINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64": "BIGINT",
     "uint8": "UTINYINT", "uint16": "USMALLINT", "uint32": "UINTEGER", "uint64": "UBIGINT",
+    "int128": "DECIMAL(38,0)", "uint128": "DECIMAL(38,0)",
     "float16": "FLOAT", "float32": "FLOAT", "float64": "DOUBLE",
     "boolean": "BOOLEAN", "bool": "BOOLEAN",
     "date": "DATE", "time": "TIME", "duration": "BIGINT",
@@ -1350,15 +1351,17 @@ def rewrite_query_with_hashed_tables(
         *,
         readings: Optional[Dict[Tuple[str, str, str], Tuple[str, int]]] = None,
         row_cap: Optional[int] = None,
+        original_relations: Optional[Dict[Tuple[str, str], str]] = None,
+        local_quantifiers: tuple = (),
 ) -> str:
     """Write *original_sql* out for DuckDB, its tables replaced with their
     hashed physical names.
 
-    What this returns is the only form of a query DuckDB receives, and never
-    the caller's text.  It is DuckDB's own reading of that text, written back
-    by DuckDB with other table names (``utils.engine_reading`` says how, and
-    why it is no longer SQLGlot's writing of SQLGlot's reading: that writing
-    changed what some queries mean, and every one of them was answered).
+    DuckDB writes its own reading back with the authorized view names.
+    For unnamed outputs containing stored-table subqueries, the original
+    text preserves DuckDB's output names and SELECT binding. In that case
+    the caller supplies ``original_relations`` and binds those names in a
+    private database before running the statement.
 
       * The reading that runs is judged where it is taken, by the read
         gate's rules: one SELECT, no table function but a row generator, no
@@ -1390,7 +1393,7 @@ def rewrite_query_with_hashed_tables(
                 f"table '{written[1]}' is not one this query was authorized to read"
             )
 
-    reading = engine_reading(original_sql, row_cap)
+    reading = engine_reading(original_sql, row_cap, local_quantifiers=local_quantifiers)
 
     names: List[Optional[str]] = []
     met: Dict[Tuple[str, str, str], int] = {}
@@ -1410,6 +1413,13 @@ def rewrite_query_with_hashed_tables(
             "the engine reads other tables in this query than the ones it "
             "was planned with; it is refused rather than answered wrongly"
         )
+    if reading.original_relations and original_relations is not None:
+        for table, name in zip(reading.tables, names):
+            if not table.is_cte:
+                # Aliases of the same stored table have the same complete,
+                # authorized relation in the private database.
+                original_relations.setdefault((table.schema, table.name), name)
+        return reading.template
     return reading.write(names)
 
 

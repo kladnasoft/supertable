@@ -268,33 +268,28 @@ def test_a_delete_reserves_nothing_whatever_the_counter_says(lake):
     assert lake.ids()["x1"] == 4
 
 
-def test_a_writer_that_reserved_before_another_committed_reserves_again(lake):
-    """Ids are reserved before the table's lock is taken.  A second writer reserves after the
-    first and commits before it: the first one's block is below the mark it then finds.  No
-    fault, and nothing to warn about; the block is given up all the same, because a block below
-    the mark cannot be told from one a lost counter handed out."""
-    other = DataWriter(super_name=lake.sup, organization=ORG)
+def test_a_reservation_below_another_writes_high_water_mark_is_replaced(lake):
+    """A returned block below the snapshot's high-water mark cannot be used."""
+    lake.write(rows(["o1", "o2"], ["other1", "other2"]))
     real = lake.catalog.reserve_rowids
-    nested = []
+    offered = []
 
-    def reserve_then_let_the_other_write(org, sup, simple, count):
-        start = real(org, sup, simple, count)
-        if not nested:
-            nested.append(start)
-            lake.write(rows(["o1", "o2"], ["other1", "other2"]), writer=other)
+    def reserve_with_stale_first_reply(org, sup, simple, count):
+        start = real(org, sup, simple, count) if offered else 4
+        offered.append(start)
         return start
 
     patched, calls = above(lake)
-    with patch.object(lake.catalog, "reserve_rowids", reserve_then_let_the_other_write), patched, \
+    with patch.object(lake.catalog, "reserve_rowids", reserve_with_stale_first_reply), patched, \
             patch("supertable.data_writer.logger") as log:
         lake.write(rows(["x", "y"], ["x1", "y1"]))
     ids = lake.ids()
-    assert nested == [4]                                     # the block that was given up: 4 and 5
-    assert (ids["other1"], ids["other2"]) == (6, 7)
-    assert (ids["x1"], ids["y1"]) == (8, 9) and len(set(ids.values())) == 7
-    assert calls == [(2, 7, (8, False))]                     # one more reservation; the counter was not behind
+    assert offered == [4, 6]
+    assert (ids["other1"], ids["other2"]) == (4, 5)
+    assert (ids["x1"], ids["y1"]) == (6, 7) and len(set(ids.values())) == 7
+    assert calls == [(2, 5, (6, False))]
     assert not [c for c in log.warning.call_args_list if "row-id counter" in c.args[0]]
-    assert lake.counter() == 9 and lake.mark() == 9
+    assert lake.counter() == 7 and lake.mark() == 7
 
 
 def test_a_catalog_that_stands_in_needs_nothing_new(lake):

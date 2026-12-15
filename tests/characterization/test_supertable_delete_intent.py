@@ -68,18 +68,20 @@ def test_the_intent_is_set_before_storage_goes(hermetic_fakeredis, monkeypatch):
 def test_the_root_and_intent_go_last_and_together(hermetic_fakeredis, monkeypatch):
     fake = hermetic_fakeredis
     st = _lake()
-    deletes = []
-    real_delete = fake.delete
+    transitions = []
+    real_eval = fake.eval
 
-    def delete(*names):
-        deletes.append(set(names))
-        return real_delete(*names)
+    def eval_and_observe(*args):
+        fenced = fake.exists(ROOT) and fake.exists(INTENT)
+        result = real_eval(*args)
+        if fenced and (not fake.exists(ROOT) or not fake.exists(INTENT)):
+            transitions.append((fake.exists(ROOT), fake.exists(INTENT), _lake_keys(fake)))
+        return result
 
-    monkeypatch.setattr(fake, "delete", delete)
+    monkeypatch.setattr(fake, "eval", eval_and_observe)
     st.delete(role_name=ROLE)
 
-    assert deletes[-1] == {ROOT, INTENT}
-    assert all(not ({ROOT, INTENT} & names) for names in deletes[:-1])
+    assert transitions == [(0, 0, [])]
     assert _lake_keys(fake) == []
 
 
@@ -126,15 +128,15 @@ def test_a_delete_stopped_before_its_last_step_is_finished_by_a_rerun(
     and the superadmin role is re-created, so the rerun is authorized."""
     fake = hermetic_fakeredis
     st = _lake()
-    real_delete = fake.delete
+    real_eval = fake.eval
 
-    def delete(*names):
-        if set(names) == {ROOT, INTENT}:
+    def fail_final_drop(script, numkeys, *keys_and_args):
+        if {ROOT, INTENT} <= set(keys_and_args[:numkeys]):
             raise redis.exceptions.ConnectionError("Connection reset by peer")
-        return real_delete(*names)
+        return real_eval(script, numkeys, *keys_and_args)
 
     with monkeypatch.context() as m:
-        m.setattr(fake, "delete", delete)
+        m.setattr(fake, "eval", fail_final_drop)
         with pytest.raises(redis.exceptions.ConnectionError):
             st.delete(role_name=ROLE)
     assert _lake_keys(fake) == sorted([INTENT, ROOT])

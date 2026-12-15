@@ -31,10 +31,11 @@ import pytest
 
 from supertable import system_query
 from supertable.config.settings import settings as real_settings
-from supertable.data_reader import DataReader, engine
+from supertable.data_reader import DataReader, engine, query_sql
 from supertable.data_writer import DataWriter
 from supertable.engine import duckdb as engine_duckdb
 from supertable.engine import engine_common
+from supertable.rbac.role_manager import RoleManager
 from supertable.redis_catalog import RedisCatalog
 from supertable.super_table import SuperTable
 from tests.characterization.engine_zone import engine_in, the_engine_is_given_back  # noqa: F401
@@ -69,9 +70,9 @@ def a_day_a_file(days=DAYS) -> str:
     return sup
 
 
-def read(sup, sql, **how):
+def read(sup, sql, role_name=ADMIN, **how):
     frame, status, message = DataReader(super_name=sup, organization=ORG, query=sql).execute(
-        role_name=ADMIN, engine=engine.DUCKDB, **how)
+        role_name=role_name, engine=engine.DUCKDB, **how)
     assert str(status).endswith("OK"), f"{message} :: {sql}"
     return frame
 
@@ -84,6 +85,236 @@ def materialised(monkeypatch):
     replaced = dataclasses.replace(real_settings, SUPERTABLE_DUCKDB_MATERIALIZE="table")
     monkeypatch.setattr(engine_common, "settings", replaced)
     monkeypatch.setattr(engine_duckdb, "settings", replaced)
+
+
+@pytest.mark.parametrize("date_expression", [
+    """from_json('"2024-03-31"', '"DATE"')""",
+    """json_transform_strict('{"day":"2024-03-31"}', '{"day":"DATE"}').day""",
+])
+def test_b03_json_date_joins_a_zoned_column_at_local_midnight(monkeypatch, date_expression):
+    zone = "Europe/Budapest"
+    sup = f"json_dates_{uuid.uuid4().hex[:10]}"
+    SuperTable(sup, ORG)
+    writer = DataWriter(sup, ORG)
+    midnight = dt.datetime(2024, 3, 31, tzinfo=ZoneInfo(zone))
+    writer.write(ADMIN, "z", pl.DataFrame({"id": [1], "ts": [midnight]}), [])
+    engine_in(monkeypatch, zone)
+    sql = f"SELECT id FROM z JOIN (SELECT {date_expression} AS day) d ON z.ts = d.day"
+
+    for fullscan in (False, True):
+        assert read(sup, sql, fullscan=fullscan).rows() == [(1,)]
+        with DataReader(sup, ORG, sql).stream(ADMIN, engine=engine.DUCKDB, fullscan=fullscan) as handle:
+            assert [row["id"] for batch in handle.batches() for row in batch.to_pylist()] == [1]
+    assert len(engine_duckdb._DATE_POOL.snapshot()) == 1
+
+
+def assert_ids_on_every_route(sup, sql, expected, role_name=ADMIN):
+    reader = DataReader(sup, ORG, sql)
+    for fullscan in (False, True):
+        assert sorted(read(sup, sql, role_name=role_name, fullscan=fullscan)["id"].to_list()) == expected
+    with reader.stream(role_name, engine=engine.DUCKDB) as handle:
+        assert sorted(value for batch in handle.batches() for value in batch.column(0).to_pylist()) == expected
+    columns, rows, _ = query_sql(ORG, sup, sql, 1000, engine.DUCKDB, role_name)
+    assert columns == ["id"] and sorted(row[0] for row in rows) == expected
+
+
+@pytest.mark.parametrize("zone", ["Europe/Budapest", "America/Los_Angeles"])
+@pytest.mark.parametrize("as_table", [False, True])
+def test_date_expressions_agree_with_local_midnight_across_query_routes(monkeypatch, zone, as_table):
+    if as_table:
+        materialised(monkeypatch)
+    engine_in(monkeypatch, zone)
+    sup = f"date_expression_{uuid.uuid4().hex[:10]}"
+    writer = DataWriter(sup, ORG)
+    day = dt.date(2024, 3, 31)
+    tz = ZoneInfo(zone)
+    midnight = T.combine(day, dt.time(), tz).astimezone(dt.timezone.utc)
+    tomorrow = T.combine(day + dt.timedelta(days=1), dt.time(), tz).astimezone(dt.timezone.utc)
+    statements = [
+        ("SELECT id FROM {table} JOIN (SELECT DATE '2024-03-31' AS day) d ON ts = d.day", "eq"),
+        ("SELECT id FROM {table}, (SELECT DATE '2024-03-31' AS day) d WHERE ts >= d.day", "ge"),
+        ("WITH c AS (SELECT DATE '2024-03-31' AS day) SELECT id FROM {table} JOIN c ON ts = c.day", "eq"),
+        ("WITH c AS (SELECT DATE '2024-03-31' AS day) SELECT id FROM {table} JOIN c "
+         "ON ts >= c.day AND ts < c.day + 1", "day"),
+        ("SELECT id FROM {table} WHERE ts = CAST(naive AS DATE)", "eq"),
+        ("SELECT id FROM {table} WHERE ts >= CAST(naive AS DATE)", "ge"),
+        ("SELECT id FROM {table} WHERE ts = DATE '2024-03-31'", "eq"),
+        ("SELECT id FROM {table} WHERE ts >= DATE '2024-03-31'", "ge"),
+        ("SELECT id FROM {table} WHERE ts = (SELECT DATE '2024-03-31')", "eq"),
+        ("SELECT id FROM {table} JOIN dates ON ts = dates.day", "eq"),
+        ("SELECT id FROM {table} JOIN dates ON ts >= dates.day", "ge"),
+    ]
+    writer.write(ADMIN, "dates", pl.DataFrame({"day": [day]}), [])
+    live = [(1, T(2024, 3, 30, 23, tzinfo=dt.timezone.utc)),
+            (2, T(2024, 3, 31, 7, tzinfo=dt.timezone.utc)),
+            (3, T(2024, 3, 31, 3, tzinfo=dt.timezone.utc))]
+    for key, stamp in live:
+        frame = pl.DataFrame({"id": [key], "ts": [stamp], "naive": [T(2024, 3, 31, 5)]})
+        writer.write(ADMIN, f"one_{key}", frame, [])
+        writer.write(ADMIN, "many", pl.concat([
+            frame, frame.with_columns(pl.col("id") + 10, pl.col("ts") + dt.timedelta(hours=1)),
+        ]).with_columns(region=pl.when(pl.col("id") <= 3).then(pl.lit("north")).otherwise(pl.lit("south"))), [])
+
+    def matches(stamp, comparison):
+        if comparison == "eq":
+            return stamp == midnight
+        if comparison == "ge":
+            return stamp >= midnight
+        return midnight <= stamp < tomorrow
+
+    for key, stamp in live:
+        for sql, comparison in statements:
+            assert_ids_on_every_route(sup, sql.format(table=f"one_{key}"), [key] if matches(stamp, comparison) else [])
+
+    writer.write(ADMIN, "many", pl.DataFrame({"id": [11]}), ["id"], delete_only=True)
+    snapshot = RedisCatalog().get_leaf(ORG, sup, "many")["payload"]
+    assert len(snapshot["resources"]) == 3 and snapshot["tombstone"]
+    RoleManager(sup, ORG, actor_role_name=ADMIN).create_role({
+        "role": "reader", "role_name": "north", "tables": {
+            "many": {"filters": [{"region": {"operation": "=", "type": "value", "value": "north"}}]},
+        },
+    })
+    many_live = [*live, *((key + 10, stamp + dt.timedelta(hours=1)) for key, stamp in live[1:])]
+    for sql, comparison in statements[:6]:
+        query = sql.format(table="many")
+        assert_ids_on_every_route(sup, query, sorted(key for key, stamp in many_live if matches(stamp, comparison)))
+        assert_ids_on_every_route(sup, query, sorted(key for key, stamp in live if matches(stamp, comparison)), "north")
+
+
+def test_date_pool_settings_are_isolated_while_an_ordinary_stream_is_open(monkeypatch):
+    zone = "Europe/Budapest"
+    engine_in(monkeypatch, zone)
+    monkeypatch.setattr(engine_duckdb, "settings", dataclasses.replace(real_settings, SUPERTABLE_DUCKDB_POOL_MAX=1))
+    sup = f"date_pool_{uuid.uuid4().hex[:10]}"
+    DataWriter(sup, ORG).write(ADMIN, "z", pl.DataFrame({
+        "id": [1], "ts": [T(2024, 3, 31, tzinfo=ZoneInfo(zone))],
+    }), [])
+    ordinary = DataReader(sup, ORG, "SELECT id FROM z")
+    with ordinary.stream(ADMIN, engine=engine.DUCKDB) as handle:
+        sql = "SELECT id FROM z JOIN (SELECT DATE '2024-03-31' AS day) d ON ts = d.day"
+        assert read(sup, sql).rows() == [(1,)]
+        for pool, expected in ((engine_duckdb._POOL, ""), (engine_duckdb._DATE_POOL, "statistics_propagation")):
+            assert len(pool.snapshot()) == 1
+            con = pool._databases[0].state["con"]
+            with con.cursor() as cursor:
+                assert cursor.execute("SELECT current_setting('disabled_optimizers')").fetchone() == (expected,)
+        assert [value for batch in handle.batches() for value in batch.column(0).to_pylist()] == [1]
+
+
+@pytest.mark.parametrize("zone", ["Europe/Budapest", "America/Los_Angeles"])
+@pytest.mark.parametrize("literal", ["DATE '2024-03-31'", "TIMESTAMP '2024-03-31 00:00:00'"])
+@pytest.mark.parametrize("operator", ["IN", "= ANY", ">= ANY", "> ALL", "< ALL", "NOT IN"])
+def test_quantified_local_dates_use_the_session_time_zone(monkeypatch, zone, literal, operator):
+    sup = f"quantified_{uuid.uuid4().hex[:10]}"
+    SuperTable(sup, ORG)
+    local = T(2024, 3, 31, tzinfo=ZoneInfo(zone)).astimezone(dt.timezone.utc)
+    utc = T(2024, 3, 31, tzinfo=dt.timezone.utc)
+    DataWriter(sup, ORG).write(ADMIN, "z", pl.DataFrame({
+        "id": [1, 2], "ts": [local, utc],
+    }), [])
+    engine_in(monkeypatch, zone)
+    sql = f"SELECT id FROM z WHERE ts {operator} (SELECT {literal}) ORDER BY id"
+    expected = {"IN": [1], "= ANY": [1], ">= ANY": [1, 2] if utc > local else [1],
+                "> ALL": [2] if utc > local else [], "< ALL": [2] if utc < local else [], "NOT IN": [2]}
+    assert_ids_on_every_route(sup, sql, expected[operator])
+
+
+@pytest.mark.parametrize("zone", ["Europe/Budapest", "America/Los_Angeles"])
+@pytest.mark.parametrize("source", ["cte", "stored_date", "stored_timestamp"])
+def test_unproven_quantified_local_date_requires_an_explicit_cast(monkeypatch, zone, source):
+    sup = f"quantified_cte_{uuid.uuid4().hex[:10]}"
+    SuperTable(sup, ORG)
+    instant = T(2024, 3, 31, tzinfo=ZoneInfo(zone)).astimezone(dt.timezone.utc)
+    writer = DataWriter(sup, ORG)
+    writer.write(ADMIN, "z", pl.DataFrame({"id": [1], "ts": [instant]}), [])
+    day = dt.date(2024, 3, 31) if source != "stored_timestamp" else T(2024, 3, 31)
+    writer.write(ADMIN, "days", pl.DataFrame({"id": [1], "day": [day]}), [])
+    engine_in(monkeypatch, zone)
+    prefix = "WITH c AS (SELECT DATE '2024-03-31' AS day) " if source == "cte" else ""
+    relation = "c" if source == "cte" else "days"
+    sql = f"{prefix}SELECT id FROM z WHERE ts IN (SELECT day FROM {relation})"
+    assert_cast_required_on_every_route(sup, sql)
+    explicit = sql.replace(f"SELECT day FROM {relation}", f"SELECT day::TIMESTAMPTZ FROM {relation}")
+    assert_ids_on_every_route(sup, explicit, [1])
+    assert_ids_on_every_route(sup, "SELECT id FROM z WHERE id IN (SELECT id FROM days)", [1])
+
+
+def assert_cast_required_on_every_route(sup, sql):
+    message = "Cast the subquery's output to TIMESTAMPTZ"
+    for fullscan in (False, True):
+        _, status, error = DataReader(sup, ORG, sql).execute(ADMIN, engine=engine.DUCKDB, fullscan=fullscan)
+        assert str(status).endswith("ERROR") and message in error
+    with pytest.raises(RuntimeError, match=message):
+        DataReader(sup, ORG, sql).stream(ADMIN, engine=engine.DUCKDB)
+    with pytest.raises(RuntimeError, match=message):
+        query_sql(ORG, sup, sql, 10, engine.DUCKDB, ADMIN)
+
+
+@pytest.mark.parametrize("zone", ["Europe/Budapest", "America/Los_Angeles"])
+def test_quantified_types_follow_aliases_expressions_and_correlations(monkeypatch, zone):
+    sup = f"quantified_binding_{uuid.uuid4().hex[:10]}"
+    SuperTable(sup, ORG)
+    day = dt.date(2024, 3, 31)
+    local = T(2024, 3, 31, tzinfo=ZoneInfo(zone)).astimezone(dt.timezone.utc)
+    utc = T(2024, 3, 31, tzinfo=dt.timezone.utc)
+    writer = DataWriter(sup, ORG)
+    writer.write(ADMIN, "z", pl.DataFrame({"id": [1, 2, 3], "ts": [local, utc, None]}), [])
+    writer.write(ADMIN, "days", pl.DataFrame({"id": [1, 2, 3], "day": [day, day, None]}), [])
+    engine_in(monkeypatch, zone)
+
+    for sql, expected in (
+        ("WITH renamed AS (SELECT id, ts AS moment FROM z) "
+         "SELECT id FROM renamed WHERE moment IN (SELECT date '2024-03-31') ORDER BY id", [1]),
+        ("SELECT id FROM (SELECT id, ts AS moment FROM z) AS d "
+         "WHERE moment = ANY (SELECT date '2024-03-31') ORDER BY id", [1]),
+        ("SELECT id FROM z WHERE coalesce(ts, ts) NOT IN (SELECT day FROM days) ORDER BY id", []),
+        ("SELECT id FROM z AS outer_z WHERE (CASE WHEN id > 0 THEN ts ELSE NULL END) "
+         "= ANY (SELECT day FROM days WHERE days.id = outer_z.id) ORDER BY id", [1]),
+        ("SELECT id FROM z WHERE (ts + INTERVAL 0 SECOND) <= ALL (SELECT date '2024-03-31') "
+         "ORDER BY id", [1, 2] if utc < local else [1]),
+        ("SELECT id FROM z WHERE struct_pack(x := ts).x IN (SELECT day FROM days) ORDER BY id", [1]),
+        ("SELECT id FROM z WHERE ROW(id, ts) IN (SELECT id, day FROM days) ORDER BY id", [1]),
+        ("SELECT id FROM z WHERE [ts] IN (SELECT [day] FROM days WHERE day IS NOT NULL) ORDER BY id", [1]),
+    ):
+        assert_cast_required_on_every_route(sup, sql)
+        explicit = sql.replace("date '2024-03-31'", "CAST(date '2024-03-31' AS TIMESTAMPTZ)")
+        explicit = explicit.replace("SELECT day FROM days", "SELECT day::TIMESTAMPTZ FROM days")
+        explicit = explicit.replace("SELECT id, day FROM days", "SELECT id, day::TIMESTAMPTZ FROM days")
+        explicit = explicit.replace("SELECT [day] FROM days", "SELECT [day::TIMESTAMPTZ] FROM days")
+        assert_ids_on_every_route(sup, explicit, expected)
+
+    assert_ids_on_every_route(sup, "WITH renamed AS (SELECT id AS n, ts FROM z) "
+                            "SELECT n AS id FROM renamed WHERE n IN (SELECT id FROM days) ORDER BY id", [1, 2, 3])
+
+
+@pytest.mark.parametrize("legacy_name", ["__ROWID__", "__TIMESTAMP__"])
+def test_suffixed_legacy_zoned_column_triggers_the_date_guard(monkeypatch, legacy_name):
+    zone = "Europe/Budapest"
+    sup = f"legacy_zoned_{uuid.uuid4().hex[:10]}"
+    SuperTable(sup, ORG)
+    instant = T(2024, 3, 31, tzinfo=ZoneInfo(zone)).astimezone(dt.timezone.utc)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(DataWriter, "_refuse_columns_a_read_takes_for_one", staticmethod(lambda columns: None))
+        DataWriter(sup, ORG).write(ADMIN, "z", pl.DataFrame({"id": [1], legacy_name: [instant]}), [])
+    engine_in(monkeypatch, zone)
+    sql = f'''SELECT id FROM z JOIN (SELECT DATE '2024-03-31' AS x) d ON z."{legacy_name}_1" = d.x'''
+    for fullscan in (False, True):
+        assert read(sup, sql, fullscan=fullscan).rows() == [(1,)]
+
+
+def test_b02_pruned_local_time_bound_uses_duckdbs_zone(monkeypatch):
+    sup = f"pruned_zone_{uuid.uuid4().hex[:10]}"
+    SuperTable(sup, ORG)
+    writer = DataWriter(sup, ORG)
+    for identifier, hour in enumerate((10, 11, 19, 21)):
+        stamp = dt.datetime(2027, 1, 15, hour, 15, tzinfo=dt.timezone.utc)
+        writer.write(ADMIN, "z", pl.DataFrame({"id": [identifier], "seen": [stamp]}), [])
+    engine_in(monkeypatch, "America/Vancouver")
+    sql = "SELECT id FROM z WHERE seen <= '2027-01-15 12:00:00' ORDER BY id"
+
+    expected = read(sup, sql, fullscan=True).rows()
+    assert expected in ([(0,), (1,)], [(0,), (1,), (2,)])
+    assert read(sup, sql).rows() == expected
 
 
 # ---------------------------------------------------------------------------

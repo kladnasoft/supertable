@@ -8,6 +8,12 @@ from supertable.rbac.filter_builder import FilterBuilder
 from supertable.rbac.permissions import RoleType
 
 WILDCARD = "*"
+EXACT_POLICY_IDENTIFIERS = "exact_policy_identifiers"
+
+
+def uses_exact_policy_identifiers(role: dict) -> bool:
+    mark = role.get(EXACT_POLICY_IDENTIFIERS)
+    return bool(mark and (mark == "1" or mark == role.get("content_hash")))
 
 
 def normalize_allowed_columns(columns) -> List[str]:

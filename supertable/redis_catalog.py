@@ -1,6 +1,7 @@
 # route: supertable.redis_catalog
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import random
 import re
@@ -18,7 +19,7 @@ try:
 except ImportError:  # pragma: no cover
     from redis_connector import RedisConnector, RedisOptions
 
-from supertable.errors import LockLostError, OperationReceiptError, SnapshotSupersededError
+from supertable.errors import DeletionInProgressError, LockLostError, OperationReceiptError, SnapshotSupersededError
 from supertable.locking.redis_lock import RedisLocking
 from supertable.rbac.permissions import RoleType as _RoleType
 from supertable import redis_keys as RK
@@ -289,6 +290,24 @@ class RedisCatalog:
     """
 
     # ------------- Lua sources -------------
+    _LUA_ACQUIRE_TABLE_LOCK = """
+if redis.call('EXISTS', KEYS[2]) == 1 then return -1 end
+if redis.call('EXISTS', KEYS[3]) == 1 then return -2 end
+if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return 1 end
+return 0
+"""
+
+    _LUA_REQUIRE_OUTPUT_FENCE = """
+if redis.call('EXISTS', KEYS[2]) == 1 then return {-1} end
+if redis.call('EXISTS', KEYS[3]) == 1 then return {-2} end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {0} end
+"""
+    _LUA_STORE_OWNED_SCHEMA = _LUA_REQUIRE_OUTPUT_FENCE + """
+redis.call('SET', KEYS[4], ARGV[2])
+redis.call('SADD', KEYS[5], ARGV[3])
+return {1, redis.call('GET', KEYS[6])}
+"""
+
     _LUA_LEAF_PATH_DOCUMENT = """
 local key = KEYS[1]
 local new_path = ARGV[1]
@@ -456,8 +475,13 @@ end
 """
 
     _LUA_PREPARE_RECEIPT = _LUA_RECEIPT_HELPERS + """
-if redis.call('EXISTS', KEYS[3], KEYS[4]) ~= 0
-   or redis.call('EXISTS', KEYS[5]) == 0 then
+if redis.call('EXISTS', KEYS[4]) == 1 then
+  return -2
+end
+if redis.call('EXISTS', KEYS[3]) == 1 then
+  return -1
+end
+if redis.call('EXISTS', KEYS[5]) == 0 then
   return 0
 end
 local generation = redis.call('GET', KEYS[1]) or ARGV[1]
@@ -484,8 +508,13 @@ end
 if terminal(record) then
   return {2, record.result_json}
 end
-if redis.call('GET', KEYS[1]) ~= record.generation
-   or redis.call('EXISTS', KEYS[4], KEYS[5]) ~= 0 then
+if redis.call('EXISTS', KEYS[5]) == 1 then
+  return {-2}
+end
+if redis.call('EXISTS', KEYS[4]) == 1 then
+  return {-1}
+end
+if redis.call('GET', KEYS[1]) ~= record.generation then
   return {0, 'Receipt belongs to a retired table incarnation'}
 end
 if redis.call('GET', KEYS[3]) ~= ARGV[3] then
@@ -554,11 +583,13 @@ return nil
     #         check), the version of the leaf the snapshot was built from
     #         ('' = no check), '1' to store the leaf without its payload,
     #         '1' for the first snapshot of a table that does not exist,
-    #         optional operation fingerprint and result JSON
+    #         lake name, optional operation fingerprint and result JSON
     #   ->    {1, leaf version, root version}, or, with nothing written:
     #         {0}: the lock key does not hold the token
     #         {2, leaf version}: the leaf is not at the version given
     #         {3}: the receipt is expired or no longer claimed by this attempt
+    #         {4} / {5}: table / lake deletion pending
+    #         {6}: the lake has become a replica
     #
     # The lock says that no other writer is at work now.  The version says
     # that none was at work since this one read the table: a lock that was
@@ -585,8 +616,21 @@ return nil
     # it, version 1 (``_as_a_tables_first_commit``).  An entry that holds an
     # empty text is no entry, as it is none to the creating script.  The
     # version in the fifth argument is not looked at then.
+    _LUA_ROOT_IS_REPLICA = """
+local function is_replica(root, lake)
+  if type(root) ~= 'table' or root['clone_type'] ~= 'replica' then
+    return false
+  end
+  local source = root['cloned_from']
+  local missing = source == nil or source == cjson.null or source == false
+    or source == '' or source == 0 or (type(source) == 'table' and next(source) == nil)
+  return not missing and source ~= lake
+end
+"""
+
     _LUA_LEAF_COMMIT_FENCED = (
-        "local function commit_leaf(KEYS, ARGV)\n"
+        _LUA_ROOT_IS_REPLICA
+        + "local function commit_leaf(KEYS, ARGV)\n"
         + _LUA_LEAF_PAYLOAD_DOCUMENT
         + "return new_version, new_val\nend\n"
         + "local function commit_leaf_path(KEYS, ARGV)\n"
@@ -594,6 +638,7 @@ return nil
         + "return new_version, new_val\nend\n"
         + "local function bump_root(KEYS, ARGV)\n"
         + _LUA_ROOT_DOCUMENT
+        + "if is_replica(doc, ARGV[2]) then return nil end\n"
         + "return doc['version'], new_val\nend\n"
         + "local function version_of_leaf(key)\n"
         + _LUA_LEAF_OLD_VERSION
@@ -607,23 +652,25 @@ return nil
         + _LUA_RECEIPT_HELPERS
         + """
 local token = ARGV[4]
+if KEYS[5] and redis.call('EXISTS', KEYS[5]) == 1 then
+  return {5}
+end
+if KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1 then
+  return {4}
+end
 local receipt
 if KEYS[6] then
   receipt = read_receipt(KEYS[6])
   if receipt and receipt.state == 'published'
-     and receipt.fingerprint == ARGV[8] and receipt.snapshot_path == ARGV[2] then
-    if redis.call('GET', KEYS[3]) == token and redis.call('EXISTS', KEYS[4], KEYS[5]) == 0 then
+     and receipt.fingerprint == ARGV[9] and receipt.snapshot_path == ARGV[2] then
+    if redis.call('GET', KEYS[3]) == token then
       return {1, receipt.leaf_version, receipt.root_version}
     end
     return {0}
   end
-  if not claimed(receipt, KEYS[7], token, ARGV[8]) then
+  if not claimed(receipt, KEYS[7], token, ARGV[9]) then
     return {3}
   end
-end
-if (KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1)
-   or (KEYS[5] and redis.call('EXISTS', KEYS[5]) == 1) then
-  return {0}
 end
 if token and token ~= '' then
   if redis.call('GET', KEYS[3]) ~= token then
@@ -657,14 +704,17 @@ elseif ARGV[6] == '1' then
 else
   leaf_version, leaf_document = commit_leaf({KEYS[1]}, {ARGV[1], ARGV[2], ARGV[3]})
 end
-local root_version, root_document = bump_root({KEYS[2]}, {ARGV[3]})
+local root_version, root_document = bump_root({KEYS[2]}, {ARGV[3], ARGV[8]})
+if not root_version then
+  return {6}
+end
 if receipt then
   receipt.state = 'published'
   receipt.token = nil
   receipt.snapshot_path = ARGV[2]
   receipt.leaf_version = leaf_version
   receipt.root_version = root_version
-  receipt.result_json = ARGV[9]
+  receipt.result_json = ARGV[10]
   local receipt_document = cjson.encode(receipt)
   if receipt.expires_at_ms <= server_time_ms() then
     return {3}
@@ -691,26 +741,24 @@ return {1, leaf_version, root_version}
     #
     #   KEYS  leaf, root, table deletion intent, lake deletion intent
     #   ARGV  payload JSON, snapshot path, now in ms, lake name
-    #   ->    0 stored, -1 existing entry, -2 replica root, -3 deletion in progress
+    #   ->    0 stored, -1 existing entry, -2 replica root, -3 / -4 table / lake deletion pending
     _LUA_LEAF_CREATE = (
-        "local function commit_leaf(KEYS, ARGV)\n"
+        _LUA_ROOT_IS_REPLICA
+        + "local function commit_leaf(KEYS, ARGV)\n"
         + _LUA_LEAF_PAYLOAD_CAS_SET
         + "\nend\n"
         + """
-if (KEYS[3] and redis.call('EXISTS', KEYS[3]) == 1)
-   or (KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1) then
+if KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1 then
+  return -4
+end
+if KEYS[3] and redis.call('EXISTS', KEYS[3]) == 1 then
   return -3
 end
 local raw_root = redis.call('GET', KEYS[2])
 if raw_root then
   local ok, root = pcall(cjson.decode, raw_root)
-  if ok and type(root) == 'table' and root['clone_type'] == 'replica' then
-    local source = root['cloned_from']
-    local missing = source == nil or source == cjson.null or source == false
-      or source == '' or source == 0 or (type(source) == 'table' and next(source) == nil)
-    if not missing and source ~= ARGV[4] then
-      return -2
-    end
+  if ok and is_replica(root, ARGV[4]) then
+    return -2
   end
 end
 local cur = redis.call('GET', KEYS[1])
@@ -1054,6 +1102,8 @@ return generation
 
         # Distributed locking (delegates to supertable.locking.redis_lock)
         self._locker = RedisLocking(self.r)
+        self._acquire_table_lock = self.r.register_script(self._LUA_ACQUIRE_TABLE_LOCK)
+        self._store_owned_schema = self.r.register_script(self._LUA_STORE_OWNED_SCHEMA)
 
         # RBAC Lua scripts
         self._rbac_bump_meta = self.r.register_script(self._LUA_RBAC_BUMP_META)
@@ -1078,10 +1128,25 @@ return generation
 
     # ------------- Locking -------------
 
-    def acquire_simple_lock(self, org: str, sup: str, simple: str, ttl_s: int = 30, timeout_s: int = 30) -> Optional[
-        str]:
-        """SET lock key NX EX with retry/backoff <= timeout. Returns token if acquired else None."""
-        return self._locker.acquire(RK.lock_leaf(org, sup, simple), ttl_s=ttl_s, timeout_s=timeout_s)
+    def acquire_simple_lock(self, org: str, sup: str, simple: str, ttl_s: int = 30, timeout_s: int = 30,
+                            *, token: Optional[str] = None, for_write: bool = False) -> Optional[str]:
+        """Acquire a lease. Writers check the deletion intents atomically with acquisition."""
+        key = RK.lock_leaf(org, sup, simple)
+        options = {"ttl_s": ttl_s, "timeout_s": timeout_s}
+        if token is not None:
+            options["token"] = token
+        if not for_write:
+            return self._locker.acquire(key, **options)
+
+        keys = [key, RK.meta_namespace_deletion_intent(org, sup), RK.meta_table_deletion_intent(org, sup, simple)]
+
+        def acquire_if_not_deleting(owner, ttl):
+            reply = self._acquire_table_lock(keys=keys, args=[owner, ttl])
+            if reply in (-1, -2):
+                raise DeletionInProgressError(org, sup, None if reply == -1 else simple)
+            return reply == 1
+
+        return self._locker.acquire(key, try_acquire=acquire_if_not_deleting, **options)
 
     def verify_simple_lock(self, org: str, sup: str, simple: str, token: str) -> bool:
         """Return True only if *token* still owns this simple table's lock.
@@ -1119,9 +1184,8 @@ return generation
         """Initialize meta:root if missing with version=0."""
         key = RK.meta_root(org, sup)
         try:
-            if not self.r.exists(key):
-                init = {"version": 0, "ts": _now_ms()}
-                self.r.set(key, json.dumps(init))
+            init = {"version": 0, "ts": _now_ms()}
+            self.r.set(key, json.dumps(init), nx=True)
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] ensure_root failed: {e}")
             raise
@@ -1486,7 +1550,7 @@ return generation
                 RK.meta_table_deletion_intent(org, sup, simple),
                 RK.meta_namespace_deletion_intent(org, sup)]
         args = [payload_json, path, int(now_ms or _now_ms()), lock_token or "",
-                built_from, "1" if path_only else "", "1" if over_nothing else ""]
+                built_from, "1" if path_only else "", "1" if over_nothing else "", sup]
         if receipt is not None:
             operation_id, fingerprint, result = receipt
             keys.extend((RK.meta_operation_receipt(org, sup, simple, operation_id),
@@ -1510,6 +1574,10 @@ return generation
                 )
             if receipt is not None and int(reply[0]) == 3 and len(reply) == 1:
                 raise OperationReceiptError("The operation claim expired or was fenced before publication")
+            if int(reply[0]) in (4, 5):
+                raise DeletionInProgressError(org, sup, simple if int(reply[0]) == 4 else None)
+            if int(reply[0]) == 6:
+                raise PermissionError("This SuperTable is a live replica. Cannot publish this snapshot.")
         raise redis.ResponseError(f"unexpected reply from the commit script: {reply!r}")
 
     @staticmethod
@@ -1530,6 +1598,8 @@ return generation
         generation, receipt, _, table_drop, lake_drop = self._operation_keys(org, sup, simple, operation_id)
         stored = self.r.eval(self._LUA_PREPARE_RECEIPT, 5, generation, receipt, table_drop, lake_drop,
                              RK.meta_root(org, sup), secrets.token_hex(16), role, kind, ttl_seconds * 1000)
+        if stored in (-1, -2):
+            raise DeletionInProgressError(org, sup, simple if stored == -1 else None)
         if stored != 1:
             raise OperationReceiptError("Could not prepare an operation for the current table incarnation")
         return operation_id
@@ -1542,6 +1612,8 @@ return generation
             return None
         if reply[0] == 2:
             return json.loads(reply[1])
+        if reply[0] in (-1, -2):
+            raise DeletionInProgressError(org, sup, simple if reply[0] == -1 else None)
         reason = reply[1].decode() if isinstance(reply[1], bytes) else reply[1]
         raise OperationReceiptError(reason)
 
@@ -1599,8 +1671,8 @@ return generation
         outcome = int(stored if stored is not None else -1)
         if outcome == -2:
             raise ReplicaBootstrapRefused("This SuperTable is a live replica. Cannot create this table.")
-        if outcome == -3:
-            raise LockLostError(org, sup, simple)
+        if outcome in (-3, -4):
+            raise DeletionInProgressError(org, sup, simple if outcome == -3 else None)
         return outcome >= 0
 
     def remove_created_leaf(self, org: str, sup: str, simple: str, path: str,
@@ -1696,7 +1768,13 @@ if not ok or type(config) ~= 'table' or type(config['formats']) ~= 'table' then
 end
 for _, format in ipairs(config['formats']) do
   if format == 'PARQUET_MANIFEST' then
+    local now = tonumber(redis.call('TIME')[1])
+    local ttl = tonumber(ARGV[5])
+    redis.call('ZREMRANGEBYSCORE', KEYS[8], '-inf', now)
+    redis.call('ZADD', KEYS[8], now + ttl + 1, KEYS[5])
+    redis.call('EXPIRE', KEYS[8], ttl + 1)
     redis.call('MSET', KEYS[4], ARGV[3], KEYS[5], ARGV[3])
+    redis.call('EXPIRE', KEYS[5], ttl)
     return 1
   end
 end
@@ -1706,10 +1784,11 @@ return 0
         encoded = json.dumps(pointer, sort_keys=True)
         try:
             reply = self.r.eval(
-                script, 7, RK.lock_leaf(org, sup, simple), RK.meta_leaf(org, sup, simple),
+                script, 8, RK.lock_leaf(org, sup, simple), RK.meta_leaf(org, sup, simple),
                 RK.meta_mirrors(org, sup), RK.meta_parquet_manifest(org, sup, simple), generation_key,
                 RK.meta_table_deletion_intent(org, sup, simple), RK.meta_namespace_deletion_intent(org, sup),
-                token, snapshot_path, encoded, pointer["leaf_version"],
+                RK.meta_parquet_generation_index(org, sup, simple),
+                token, snapshot_path, encoded, pointer["leaf_version"], 24 * 60 * 60,
             )
         except (redis.ConnectionError, redis.TimeoutError):
             published = self.r.get(generation_key)
@@ -1747,28 +1826,29 @@ return 0
         return out
 
     def store_schema_and_read_mirrors(
-            self, org: str, sup: str, simple: str, schema_json: str,
+            self, org: str, sup: str, simple: str, schema_json: str, *, lock_token: Optional[str] = None,
     ) -> List[str]:
         """What a write does in Redis once its commit is in, in one round trip.
 
-        The table's schema document is stored, its name is added to the lake's
-        table names, and the lake's enabled mirror formats are read: the three
-        commands a write sent one after another (SET, SADD, and the GET inside
-        ``get_mirrors``), in that order, sent together.  Not a transaction,
-        as they were not: each command stands by itself.
-
-        A refused command raises after all three were sent. The caller can
-        retry the pipeline because recording the same schema and name is
-        idempotent while it owns the table lock.
+        Writers pass their lease to keep delayed bookkeeping out of a lake
+        or table that has been dropped and recreated. Direct catalog callers
+        can still use the unfenced pipeline.
         """
-        with self.r.pipeline(transaction=False) as pipe:
-            pipe.set(RK.schema(org, sup, simple), schema_json)
-            pipe.sadd(RK.meta_table_names(org, sup), simple)
-            pipe.get(RK.meta_mirrors(org, sup))
-            stored, added, raw = pipe.execute(raise_on_error=False)
-        for outcome in (stored, added, raw):
-            if isinstance(outcome, Exception):
-                raise outcome
+        if lock_token is not None:
+            keys = [*self._output_fence_keys(org, sup, simple), RK.schema(org, sup, simple),
+                    RK.meta_table_names(org, sup), RK.meta_mirrors(org, sup)]
+            _, raw = self._checked_output_reply(
+                org, sup, simple, self._store_owned_schema(keys=keys, args=[lock_token, schema_json, simple]),
+            )
+        else:
+            with self.r.pipeline(transaction=False) as pipe:
+                pipe.set(RK.schema(org, sup, simple), schema_json)
+                pipe.sadd(RK.meta_table_names(org, sup), simple)
+                pipe.get(RK.meta_mirrors(org, sup))
+                stored, added, raw = pipe.execute(raise_on_error=False)
+            for outcome in (stored, added, raw):
+                if isinstance(outcome, Exception):
+                    raise outcome
         try:
             # Anything else that is no readable value ends here too.
             return self._mirrors_from_raw(raw)
@@ -2994,20 +3074,99 @@ return 0
 
     # ------------- Deletions (dangerous) -------------
 
+    def table_deletion_pending(self, org: str, sup: str, simple: str) -> bool:
+        return bool(self.r.exists(RK.meta_table_deletion_intent(org, sup, simple)))
+
+    @staticmethod
+    def _output_fence_keys(org: str, sup: str, simple: str) -> List[str]:
+        return [RK.lock_leaf(org, sup, simple), RK.meta_namespace_deletion_intent(org, sup),
+                RK.meta_table_deletion_intent(org, sup, simple)]
+
+    @staticmethod
+    def _checked_output_reply(org: str, sup: str, simple: str, reply):
+        if reply[0] == -3:
+            raise DeletionInProgressError(org, sup, simple, storage_active=True)
+        if reply[0] in (-1, -2):
+            raise DeletionInProgressError(org, sup, None if reply[0] == -1 else simple)
+        if reply[0] != 1:
+            raise LockLostError(org, sup, simple)
+        return reply
+
+    @contextmanager
+    def mirror_storage_write(self, org: str, sup: str, simple: str, token: str):
+        """Keep a synchronous mirror update and a drop from sharing a prefix."""
+        keys = [*self._output_fence_keys(org, sup, simple), RK.meta_storage_workers(org, sup)]
+        try:
+            reply = self.r.eval(self._LUA_REQUIRE_OUTPUT_FENCE + """
+local worker = redis.call('HGET', KEYS[4], ARGV[2])
+if worker and worker ~= ARGV[1] then return {-3} end
+redis.call('HSET', KEYS[4], ARGV[2], ARGV[1])
+return {1}
+""", len(keys), *keys, token, simple)
+            self._checked_output_reply(org, sup, simple, reply)
+            yield
+        finally:
+            self.release_storage_worker(org, sup, simple, token)
+
+    def check_deletion_pending(self, org: str, sup: str, simple: str) -> None:
+        """Identify a pending drop when a write encounters missing files."""
+        lake, table = self.r.mget(
+            RK.meta_namespace_deletion_intent(org, sup),
+            RK.meta_table_deletion_intent(org, sup, simple),
+        )
+        if lake or table:
+            raise DeletionInProgressError(org, sup, None if lake else simple)
+
     def begin_table_deletion(self, org: str, sup: str, simple: str, token: str) -> None:
-        """Fence publications and retire the manifest pointer and operation incarnation."""
+        """Fence publication before the cleanup owner touches storage."""
         reply = self.r.eval("""
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+if redis.call('GET', KEYS[1]) ~= ARGV[1]
+   or redis.call('HGET', KEYS[5], ARGV[2]) ~= ARGV[1] then
   return 0
 end
+if redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
 redis.call('SET', KEYS[2], ARGV[1])
 redis.call('DEL', KEYS[3], KEYS[4])
 return 1
-""", 4, RK.lock_leaf(org, sup, simple), RK.meta_table_deletion_intent(org, sup, simple),
+""", 6, RK.lock_leaf(org, sup, simple), RK.meta_table_deletion_intent(org, sup, simple),
                             RK.meta_parquet_manifest(org, sup, simple),
-                            RK.meta_operation_generation(org, sup, simple), token)
+                            RK.meta_operation_generation(org, sup, simple),
+                            RK.meta_storage_workers(org, sup), RK.meta_namespace_deletion_intent(org, sup),
+                            token, simple)
+        if reply == -1:
+            raise DeletionInProgressError(org, sup)
         if reply != 1:
             raise LockLostError(org, sup, simple)
+
+    def claim_table_deletion(self, org: str, sup: str, simple: str, token: str, *, pending_only: bool) -> bool:
+        """Claim the table's cleanup before waiting for the writer lease.
+
+        A recursive storage operation can outlive the renewable table lease.
+        Its cleanup claim survives lease loss, so no retry can clear the
+        intent and recreate the name while that operation can still delete it.
+        """
+        reply = self.r.eval("""
+if ARGV[3] == '1' and redis.call('EXISTS', KEYS[3]) == 0 then return 0 end
+if redis.call('EXISTS', KEYS[2]) == 1 then return -1 end
+local worker = redis.call('HGET', KEYS[1], ARGV[2])
+if worker == ARGV[1] then return 1 end
+if worker then return -2 end
+redis.call('HSET', KEYS[1], ARGV[2], ARGV[1])
+return 1
+""", 3, RK.meta_storage_workers(org, sup), RK.meta_namespace_deletion_intent(org, sup),
+                          RK.meta_table_deletion_intent(org, sup, simple), token, simple, "1" if pending_only else "0")
+        if reply == -2:
+            raise DeletionInProgressError(org, sup, simple, storage_active=True)
+        if reply == -1:
+            raise DeletionInProgressError(org, sup)
+        return reply == 1
+
+    def release_storage_worker(self, org: str, sup: str, simple: Optional[str], token: str) -> bool:
+        """Release an idle cleanup owner. Recovery requires its storage calls to have stopped."""
+        return self.r.eval("""
+if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+return redis.call('HDEL', KEYS[1], ARGV[1])
+""", 1, RK.meta_storage_workers(org, sup), simple if simple is not None else "*", token) == 1
 
     def delete_simple_table(self, org: str, sup: str, simple: str, *, lock_token: Optional[str] = None) -> bool:
         """Remove the table's catalog metadata after its storage is removed."""
@@ -3021,20 +3180,46 @@ return 1
             RK.meta_leaf(org, sup, simple),
             RK.meta_parquet_manifest(org, sup, simple),
             RK.meta_operation_generation(org, sup, simple),
+            RK.meta_parquet_generation_index(org, sup, simple),
         ]
+        workers = RK.meta_storage_workers(org, sup)
         if lock_token is not None:
-            reply = self.r.eval("""
-if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[1] then
+            while True:
+                # Pass generation keys explicitly so the fenced script only
+                # accesses the keys the client has declared to Redis.
+                generations = self.r.zrange(keys[5], 0, 255)
+                prefix = RK.meta_parquet_manifest(org, sup, simple) + ":generation:"
+                if any(not (key.decode() if isinstance(key, bytes) else key).startswith(prefix)
+                       for key in generations):
+                    raise redis.ResponseError("Parquet generation index contains another table's key")
+                reply = self.r.eval("""
+if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[1]
+   or redis.call('HGET', KEYS[7], ARGV[2]) ~= ARGV[1] then
   return 0
 end
-redis.call('DEL', unpack(KEYS))
+if #KEYS > 7 then
+  redis.call('DEL', unpack(KEYS, 8))
+  redis.call('ZREM', KEYS[6], unpack(KEYS, 8))
+end
+if redis.call('ZCARD', KEYS[6]) > 0 then return 2 end
+redis.call('DEL', unpack(KEYS, 1, 6))
+redis.call('HDEL', KEYS[7], ARGV[2])
 return 1
-""", len(keys), *keys, lock_token)
-            if reply != 1:
-                raise LockLostError(org, sup, simple)
-            return True
+""", len(keys) + 1 + len(generations), *keys, workers, *generations, lock_token, simple)
+                if reply == 1:
+                    return True
+                if reply != 2:
+                    raise LockLostError(org, sup, simple)
         try:
-            self.r.delete(*keys)
+            reply = self.r.eval("""
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 or redis.call('EXISTS', KEYS[2], KEYS[4]) ~= 0 then
+  return 0
+end
+redis.call('DEL', unpack(KEYS, 3))
+return 1
+""", len(keys) + 2, workers, RK.meta_namespace_deletion_intent(org, sup), *keys, simple)
+            if reply != 1:
+                raise DeletionInProgressError(org, sup, simple)
             return True
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] delete_simple_table error: {e}")
@@ -3052,29 +3237,64 @@ return 1
         intent_id = secrets.token_hex(16)
         intent = {"intent_id": intent_id, "started_at_ms": _now_ms()}
         try:
-            self.r.set(RK.meta_namespace_deletion_intent(org, sup), json.dumps(intent))
+            raw = self.r.eval("""
+local intent = redis.call('GET', KEYS[1])
+if intent then return intent end
+redis.call('SET', KEYS[1], ARGV[1])
+return ARGV[1]
+""", 1, RK.meta_namespace_deletion_intent(org, sup), json.dumps(intent))
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] set_namespace_deletion_intent error: {e}")
             raise
-        return intent_id
+        return json.loads(raw)["intent_id"]
 
-    def delete_super_table(self, org: str, sup: str, count: int = 1000) -> int:
-        """Delete **all** Redis keys for a given supertable (meta + locks + RBAC, etc).
+    def begin_namespace_deletion(self, org: str, sup: str, token: str) -> str:
+        """Claim lake cleanup and establish or resume its publication fence."""
+        intent = {"intent_id": token, "started_at_ms": _now_ms()}
+        raw = self.r.eval("""
+if redis.call('HGET', KEYS[1], '*') == ARGV[1] then return redis.call('GET', KEYS[2]) end
+if redis.call('HLEN', KEYS[1]) ~= 0 then return false end
+redis.call('HSET', KEYS[1], '*', ARGV[1])
+redis.call('SET', KEYS[2], ARGV[2], 'NX')
+return redis.call('GET', KEYS[2])
+""", 2, RK.meta_storage_workers(org, sup), RK.meta_namespace_deletion_intent(org, sup),
+                          token, json.dumps(intent))
+        if raw is None:
+            raise DeletionInProgressError(org, sup, storage_active=True)
+        return json.loads(raw)["intent_id"]
 
-        Every key but ``meta:root`` and the deletion intent goes first, via
-        SCAN to avoid blocking Redis; then those two go together, in one
-        ``DEL``. So a lake whose deletion stopped part way keeps both: it still
-        opens (``SuperTable`` finds its root) and is still refused (its intent
-        is set), and running the delete again finishes it. There is no
-        namespace lock: two deletes of one lake both run to the end, and the
-        first to finish removes the intent the other may still rely on.
+    def delete_super_table(self, org: str, sup: str, count: int = 1000, *, deletion_token: Optional[str] = None) -> int:
+        """Delete the lake's Redis namespace under its exclusive cleanup claim.
 
-        Returns the number of keys deleted. Redis errors propagate.
+        Direct catalog callers claim cleanup for the catalog alone. A full
+        drop passes the claim already held across storage cleanup.
         """
         if not (org and sup):
             return 0
+        if deletion_token is None:
+            token = secrets.token_hex(16)
+            try:
+                self.begin_namespace_deletion(org, sup, token)
+                return self.delete_super_table(org, sup, count, deletion_token=token)
+            finally:
+                self.release_storage_worker(org, sup, None, token)
+
         root = RK.meta_root(org, sup)
         intent = RK.meta_namespace_deletion_intent(org, sup)
+        workers = RK.meta_storage_workers(org, sup)
+        kept = {root, intent, workers}
+
+        def delete_batch(keys, *, final=False):
+            reply = self.r.eval("""
+if redis.call('HGET', KEYS[1], '*') ~= ARGV[1] then return -1 end
+local removed = redis.call('DEL', unpack(KEYS, 2))
+if ARGV[2] == '1' then redis.call('HDEL', KEYS[1], '*') end
+return removed
+""", len(keys) + 1, workers, *keys, deletion_token, "1" if final else "0")
+            if reply < 0:
+                raise DeletionInProgressError(org, sup)
+            return reply
+
         deleted = 0
         cursor = 0
         try:
@@ -3084,12 +3304,12 @@ return 1
                 )
                 # redis-py may return list[str] or list[bytes]
                 batch = [k if isinstance(k, str) else k.decode("utf-8") for k in (keys or [])]
-                batch = [k for k in batch if k not in (root, intent)]
-                if batch:
-                    deleted += int(self.r.delete(*batch) or 0)
+                batch = [k for k in batch if k not in kept]
+                for start in range(0, len(batch), 1000):
+                    deleted += delete_batch(batch[start:start + 1000])
                 if int(cursor) == 0:
                     break
-            deleted += int(self.r.delete(root, intent) or 0)
+            deleted += delete_batch([root, intent], final=True)
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] delete_super_table error: {e}")
             raise

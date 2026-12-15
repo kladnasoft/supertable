@@ -94,12 +94,19 @@ def query_sql_policy_fingerprint(
     grant as RBAC resolved it, ``effective`` is what the reader would actually
     apply.
     """
-    from supertable.rbac.access_control import restrict_read_access
+    from supertable.rbac.access_control import policy_snapshot_columns, restrict_read_access
     from supertable.utils.sql_parser import SQLParser
 
     parser = SQLParser(super_name=super_name, query=sql, dialect="duckdb")
     tables = parser.get_table_tuples()
     physical = parser.get_physical_tables()
+
+    def columns_for_policy(lake, table):
+        from supertable.data_reader import DataReader
+        from supertable.redis_catalog import RedisCatalog
+
+        reader = DataReader(super_name=lake, organization=organization, query=sql)
+        return policy_snapshot_columns(reader._resolve_snapshot(RedisCatalog(), lake, table))
 
     role_views = restrict_read_access(
         super_name=super_name,
@@ -107,6 +114,7 @@ def query_sql_policy_fingerprint(
         role_name=role_name,
         tables=tables,
         physical_tables=physical,
+        policy_columns=columns_for_policy,
     ) or {}
 
     role_fp = fingerprint_views(role_views)

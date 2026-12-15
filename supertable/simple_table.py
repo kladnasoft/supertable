@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from datetime import datetime
 
 from supertable.config.defaults import logger
@@ -541,6 +542,11 @@ class SimpleTable:
                 org, sup, self.simple_name, new_simple_path, now_ms=now_ms,
             )
 
+    @classmethod
+    def resume_delete(cls, super_table: SuperTable, simple_name: str, role_name: str) -> None:
+        """Retry table deletion even when its catalog entry has been removed."""
+        cls(super_table, simple_name, at_first_commit=True)._delete(role_name, pending_only=True)
+
     def delete(self, role_name: str) -> None:
         """Drop this table: its data, then its catalog pointer.
 
@@ -551,6 +557,9 @@ class SimpleTable:
         drop ``orders``. Dropping the *lake* is CONTROL and lives on
         :meth:`SuperTable.delete`.
         """
+        self._delete(role_name)
+
+    def _delete(self, role_name: str, *, pending_only: bool = False) -> None:
         check_write_access(
             super_name=self.super_table.super_name,
             organization=self.super_table.organization,
@@ -579,20 +588,29 @@ class SimpleTable:
         from supertable.mirroring.mirror_formats import MirrorFormats
 
         org, sup = self.super_table.organization, self.super_table.super_name
-        token = self.catalog.acquire_simple_lock(org, sup, self.simple_name, ttl_s=30, timeout_s=60)
-        if not token:
-            raise TimeoutError(f"Could not acquire lock for simple '{self.simple_name}'")
+        token = uuid.uuid4().hex
         try:
-            mirrored = MirrorFormats.remove_table(self.super_table, self.simple_name,
-                                                   publication=(self.catalog, token))
-            if mirrored:
-                logger.info(f"Deleted Table (mirrors): {self.simple_name} ({mirrored} object(s) removed)")
-            if not self.catalog.verify_simple_lock(org, sup, self.simple_name, token):
-                raise LockLostError(org, sup, self.simple_name)
-            removed = self.storage.delete_tree(simple_table_folder)
-            self.catalog.delete_simple_table(org, sup, self.simple_name, lock_token=token)
+            if not self.catalog.claim_table_deletion(org, sup, self.simple_name, token, pending_only=pending_only):
+                return
+            lease = token
+            try:
+                lease = self.catalog.acquire_simple_lock(
+                    org, sup, self.simple_name, ttl_s=30, timeout_s=60, token=token,
+                )
+                if not lease:
+                    raise TimeoutError(f"Could not acquire lock for simple '{self.simple_name}'")
+                mirrored = MirrorFormats.remove_table(self.super_table, self.simple_name,
+                                                       publication=(self.catalog, lease))
+                if mirrored:
+                    logger.info(f"Deleted Table (mirrors): {self.simple_name} ({mirrored} object(s) removed)")
+                if not self.catalog.verify_simple_lock(org, sup, self.simple_name, lease):
+                    raise LockLostError(org, sup, self.simple_name)
+                removed = self.storage.delete_tree(simple_table_folder)
+                self.catalog.delete_simple_table(org, sup, self.simple_name, lock_token=lease)
+            finally:
+                self.catalog.release_simple_lock(org, sup, self.simple_name, lease or token)
         finally:
-            self.catalog.release_simple_lock(org, sup, self.simple_name, token)
+            self.catalog.release_storage_worker(org, sup, self.simple_name, token)
 
         logger.info(
             f"Deleted Table (storage): {simple_table_folder} ({removed} object(s) removed)"

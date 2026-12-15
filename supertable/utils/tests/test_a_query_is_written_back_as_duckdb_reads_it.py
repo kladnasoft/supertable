@@ -154,12 +154,33 @@ def test_name_based_union_keeps_implicit_literal_columns(con, expression):
     assert answer(con, written) == answer(con, sql)
 
 
-def test_scalar_subquery_needs_alias_when_its_name_is_visible(con):
-    sql = "SELECT * FROM (SELECT (SELECT MAX(n) FROM ev)) q"
-    with pytest.raises(EngineReadingError, match="give the column an alias"):
-        rewrite_query_with_hashed_tables(sql, {"ev": "st_ev"})
-    named = "SELECT m FROM (SELECT (SELECT MAX(n) FROM ev) AS m) q"
-    assert answer(con, rewrite_query_with_hashed_tables(named, {"ev": "st_ev"})) == answer(con, named)
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM (SELECT (SELECT MAX(n) FROM ev)) q",
+    "SELECT COUNT(*) FROM (SELECT (SELECT MAX(n) FROM ev)) q",
+    'SELECT q."(SELECT max(n) FROM ev)" FROM (SELECT (SELECT MAX(n) FROM ev)) q',
+    "WITH q AS (SELECT (SELECT MAX(n) FROM ev) FROM ev) SELECT COUNT(*) FROM q",
+    "SELECT (SELECT MAX(n) FROM ev) UNION ALL SELECT (SELECT MAX(n) FROM ev)",
+    "SELECT * FROM (SELECT coalesce((SELECT MAX(e.n) FROM ev e WHERE e.k = u.k), 0) FROM ev u) q",
+])
+def test_n04_a_subquery_projection_keeps_its_original_output_name(con, sql):
+    bindings = {}
+    written = rewrite_query_with_hashed_tables(
+        sql, {"ev": "st_ev", "e": "st_ev", "u": "st_ev"}, original_relations=bindings,
+    )
+    assert written == sql
+    assert bindings == {("", "ev"): "st_ev"}
+
+
+def test_an_uncached_query_keeps_its_quantified_local_time_cast(con):
+    con.execute("SET TimeZone='Europe/Budapest'")
+    con.execute("SET disabled_optimizers='statistics_propagation'")
+    sql = (
+        "SELECT k FROM ev WHERE k = 1 AND TIMESTAMPTZ '2024-01-30 23:00:00+00' "
+        "IN (SELECT DATE '2024-01-31')"
+    )
+    sql += " /* " + "x" * er._REMEMBERED_CHARS + " */"
+    written = rewrite_query_with_hashed_tables(sql, {"ev": "st_ev"}, local_quantifiers=(0,))
+    assert answer(con, written) == (["k"], [(1,)])
 
 
 # --------------------------------------------------------------------------

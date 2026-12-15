@@ -42,6 +42,7 @@ from supertable.rbac.user_manager import UserManager
 from supertable.errors import (
     CommitOutcome,
     CommitOutcomeUnknownError,
+    DeletionInProgressError,
     LockLostError,
     OperationReceiptError,
     RowIdCounterUnstableError,
@@ -72,6 +73,7 @@ __all__ = [
     "SuperTableNotFoundError",
     "TableNotFoundError",
     "LockLostError",
+    "DeletionInProgressError",
     "OperationReceiptError",
     "SnapshotSupersededError",
     "CommitOutcomeUnknownError",

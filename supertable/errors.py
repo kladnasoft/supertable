@@ -97,6 +97,31 @@ class LockLostError(RuntimeError):
         return (type(self), (self.organization, self.super_name, self.simple_name))
 
 
+class DeletionInProgressError(RuntimeError):
+    """A drop is active or interrupted and must finish before publication."""
+
+    def __init__(self, organization: str, super_name: str, simple_name: str | None = None,
+                 storage_active: bool = False):
+        self.organization = organization
+        self.super_name = super_name
+        self.simple_name = simple_name
+        self.storage_active = storage_active
+        path = f"{organization}/{super_name}"
+        if simple_name is not None:
+            path = f"{path}/{simple_name}"
+        if storage_active:
+            message = f"Storage work is active for {path}. Retry after it finishes."
+        elif simple_name is not None:
+            message = (f"Deletion is pending for table {path}. Call SimpleTable.resume_delete "
+                       "with the lake, table name and role to finish the drop.")
+        else:
+            message = f"Deletion is pending for lake {path}. Retry SuperTable.delete to finish the drop."
+        super().__init__(message)
+
+    def __reduce__(self):
+        return (type(self), (self.organization, self.super_name, self.simple_name, self.storage_active))
+
+
 class SnapshotSupersededError(LockLostError):
     """Raised when the table's current snapshot is not the one a write was
     built from.
@@ -230,6 +255,7 @@ __all__ = [
     "SuperTableNotFoundError",
     "TableNotFoundError",
     "LockLostError",
+    "DeletionInProgressError",
     "SnapshotSupersededError",
     "CommitOutcomeUnknownError",
     "OperationReceiptError",

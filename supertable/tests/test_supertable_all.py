@@ -909,7 +909,8 @@ class TestSuperTableDelete:
         st = SuperTable("s", "o")
         st.delete(role_name="admin")
         assert mock_storage.keys() == []
-        mock_catalog.delete_super_table.assert_called_once_with("o", "s")
+        token = mock_catalog.begin_namespace_deletion.call_args.args[2]
+        mock_catalog.delete_super_table.assert_called_once_with("o", "s", deletion_token=token)
 
     @patch("supertable.super_table.UserManager")
     @patch("supertable.super_table.RoleManager")

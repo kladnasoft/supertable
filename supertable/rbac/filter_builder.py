@@ -12,7 +12,7 @@ _ALLOWED_OPS = frozenset({
 
 def _sanitize_column(col: str) -> str:
     """Validate and quote a column name used in RBAC filters."""
-    if not col or not _SAFE_COLUMN_RE.fullmatch(col):
+    if not _SAFE_COLUMN_RE.fullmatch(col.strip()):
         raise ValueError(f"Invalid column name in RBAC filter: {col!r}")
     return f'"{col}"'
 
@@ -35,7 +35,7 @@ def _sanitize_operation(op: str) -> str:
     return normalized
 
 
-def _render_operand(spec: dict, operation: str) -> str:
+def _render_operand(spec: dict, operation: str, column=_sanitize_column) -> str:
     """Render the right-hand side of a single RBAC filter comparison.
 
     There are exactly three operand types and each has exactly one rendering:
@@ -67,7 +67,7 @@ def _render_operand(spec: dict, operation: str) -> str:
     if val_type == "reference":
         # A reference names another column, so it is validated and quoted the
         # same way the left-hand side is.
-        return _sanitize_column(str(spec["value"]))
+        return column(str(spec["value"]))
 
     raise ValueError(f"Invalid operand type in RBAC filter: {val_type!r}")
 
@@ -80,12 +80,18 @@ def format_column_list(columns):
 
 
 class FilterBuilder():
-    def __init__(self, table_name: str, columns: list, role_info: dict):
+    def __init__(self, table_name: str, columns: list, role_info: dict, *, resolve_identifier=None):
+        self.resolve_identifier = resolve_identifier
         filters = role_info.get("filters", ["*"])
         self.filter_query = self.build_filter_query(table_name, columns, filters)
 
     def json_to_sql_clause(self, json_obj):
         return self._clause(json_obj)[0]
+
+    def _column(self, name):
+        if self.resolve_identifier is not None:
+            name = self.resolve_identifier(name)
+        return _sanitize_column(name)
 
     @staticmethod
     def _all_of(parts):
@@ -128,18 +134,19 @@ class FilterBuilder():
                 elif "range" in val:
                     if not isinstance(val["range"], list) or not val["range"]:
                         raise ValueError("RBAC row filter requires a nonempty range")
-                    safe_col = _sanitize_column(key)
+                    safe_col = self._column(key)
                     range_parts = []
                     for cond in val["range"]:
                         safe_op = _sanitize_operation(cond["operation"])
                         range_parts.append(
-                            f"{safe_col} {safe_op} {_render_operand(cond, safe_op)}"
+                            f"{safe_col} {safe_op} "
+                            f"{_render_operand(cond, safe_op, self._column)}"
                         )
                     clauses.append((" AND ".join(range_parts), False))
                 else:
-                    safe_col = _sanitize_column(key)
+                    safe_col = self._column(key)
                     operation = _sanitize_operation(val["operation"])
-                    value = _render_operand(val, operation)
+                    value = _render_operand(val, operation, self._column)
                     clauses.append((f"{safe_col} {operation} {value}", False))
             return self._all_of(clauses)
         else:

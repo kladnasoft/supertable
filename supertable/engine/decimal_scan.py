@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from threading import Lock
 
+import duckdb
+
 from supertable.engine.engine_common import quote_identifier, read_vector_parts_with_presign_retry
 from supertable.utils.helper import fold_column_name
 
@@ -85,10 +87,36 @@ def _describe(con, storage, missing, *, presigned: bool, log_prefix: str):
         return found
 
     def describe(paths):
-        for path, actual in zip(unseen, paths):
-            relation = con.from_parquet(actual, hive_partitioning=False)
-            found[path] = tuple(leaf for name, kind in zip(relation.columns, relation.types)
-                                for leaf in _schema_leaves(kind, (name,)))
+        pairs = list(zip(unseen, paths))
+        for start in range(0, len(pairs), 128):
+            batch = pairs[start:start + 128]
+            layouts = defaultdict(list)
+            try:
+                rows = con.execute(
+                    "SELECT file_name, name, num_children, duckdb_type FROM parquet_schema(?)",
+                    [[actual for _, actual in batch]],
+                ).fetchall()
+                for actual, name, children, kind in rows:
+                    layouts[actual].append((name, children, kind))
+            except duckdb.BinderException:
+                # Some older DuckDB builds do not expose the flat type.
+                pass
+            for path, actual in batch:
+                rows = layouts[actual]
+                leaves = rows[1:]
+                if (rows and rows[0][1] == len(leaves)
+                        and all(not row[1] and row[2] for row in leaves)
+                        and len({fold_column_name(row[0]) for row in leaves}) == len(leaves)):
+                    flat = []
+                    for name, _, kind in leaves:
+                        matched = _DECIMAL.search(kind)
+                        decimal = (int(matched[1]), int(matched[2])) if matched else None
+                        flat.append(_Leaf((name,), kind, decimal, kind.casefold() in _INTEGER_TYPES))
+                    found[path] = tuple(flat)
+                else:
+                    relation = con.from_parquet(actual, hive_partitioning=False)
+                    found[path] = tuple(leaf for name, kind in zip(relation.columns, relation.types)
+                                        for leaf in _schema_leaves(kind, (name,)))
 
     read_vector_parts_with_presign_retry(
         con, storage, list(unseen), describe, presigned=presigned,
@@ -188,6 +216,23 @@ def _project(fields, scales) -> str:
 def decimal_projections(con, storage, files, metadata, *, columns=None,
                         presigned: bool = False, log_prefix: str = "") -> dict:
     """Projections and physical schema identities, keyed by file position."""
+    wanted = None if columns is None else set(map(fold_column_name, columns))
+    if wanted is not None:
+        def needs_decimals(records):
+            if records is None:
+                return True
+            for name, physical, logical, exact in records:
+                if logical != "DECIMAL" and " DECIMAL(" not in exact and (
+                    exact or physical != "FIXED_LEN_BYTE_ARRAY"
+                ):
+                    continue
+                folded = fold_column_name(name)
+                if any(folded == column or folded.startswith(column + ".") for column in wanted):
+                    return True
+            return False
+
+        if not wanted or not any(needs_decimals(metadata[path][1]) for path in files):
+            return {}
     layouts = {}
     missing = {}
     for path in files:
@@ -200,7 +245,7 @@ def decimal_projections(con, storage, files, metadata, *, columns=None,
     if missing:
         layouts.update(_describe(con, storage, missing, presigned=presigned, log_prefix=log_prefix))
     ordered = [layouts[path] for path in files]
-    scales = _target_scales(ordered, None if columns is None else set(map(fold_column_name, columns)))
+    scales = _target_scales(ordered, wanted)
     if not scales:
         return {}
     projections = {layout: _project(layout, scales) for layout in set(ordered)}

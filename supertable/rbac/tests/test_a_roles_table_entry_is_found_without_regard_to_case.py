@@ -108,7 +108,7 @@ def restricted_to(role_tables, columns, table="orders"):
     """``restrict_read_access`` for a query of *columns* of *table*, under a
     role whose tables are *role_tables*."""
     definition = TableDefinition(super_name="lake", simple_name=table, alias=table, columns=list(columns))
-    with patch.object(access_control, "_read_scope", return_value=role_tables):
+    with patch.object(access_control, "_read_scope", return_value=(role_tables, False)):
         return restrict_read_access("lake", "org", "role", [definition], [definition])
 
 

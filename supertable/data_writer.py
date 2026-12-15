@@ -1,6 +1,7 @@
 # supertable/data_writer.py
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 from collections.abc import Iterable
@@ -25,6 +26,7 @@ from supertable.config.settings import settings
 from supertable.errors import (
     CommitOutcome,
     CommitOutcomeUnknownError,
+    DeletionInProgressError,
     LockLostError,
     OperationReceiptError,
     RowIdCounterUnstableError,
@@ -47,12 +49,14 @@ from supertable.simple_table import (
 )
 from supertable.utils.helper import columns_read_as_one, fold_column_name
 from supertable.legacy_columns import names_need_attention, warn_legacy_share_columns, warn_legacy_writer
-from supertable.utils.schema import iter_arrow_arrays, iter_arrow_types
+from supertable.utils.schema import iter_arrow_arrays, iter_arrow_types, iter_polars_types
 from supertable.utils.arrow_maps import _holds_a_map, _list_of, _maps_as_lists, _without_maps  # noqa: F401
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.processing import (
     ROWID_COL,
+    SAFE_FLOAT_STATISTICS,
+    VERIFIED_FLOAT_KEY_COLUMNS,
     TIMESTAMP_COL,
     load_tombstone_parts,
     tombstone_parts,
@@ -60,6 +64,8 @@ from supertable.processing import (
     empty_delete_pairs,
     find_overlapping_files,
     resolve_overwrite_writes,
+    _is_text_version,
+    VersionNotComparable,
     identify_all_rowids,
     build_tombstone_file,
     reclaim_fully_dead_files,
@@ -242,21 +248,93 @@ _MILLISECOND_LIMIT = _INT64_EDGE // 1_000
 _CLOCK_UNITS = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
 
 
-def _refuse_struct_collision(name, fields) -> None:
+def _refuse_struct_collision(name, fields, *, delete_only=False) -> None:
     for group in columns_read_as_one(fields):
+        if delete_only and len(set(group)) == len(group):
+            continue
         raise ValueError(
             f"Column {name!r} contains conflicting Struct fields {', '.join(map(repr, group))}. "
             "Rename the fields so each has a distinct name."
         )
 
 
-def _polars_types(dtype):
-    yield dtype
-    if isinstance(dtype, (polars.List, polars.Array)):
-        yield from _polars_types(dtype.inner)
-    elif isinstance(dtype, polars.Struct):
-        for field in dtype.fields:
-            yield from _polars_types(field.dtype)
+_VERSION_ORDERS = "version_orders"
+
+
+def _saved_text_order(dtype):
+    dtype = str(dtype)
+    enum_prefix = "Enum(categories="
+    if dtype.startswith(enum_prefix) and dtype.endswith(")"):
+        return ast.literal_eval(dtype[len(enum_prefix):-1])
+    if dtype.casefold().startswith(("categorical", "string", "utf8", "varchar")):
+        return "lexical"
+    return None
+
+
+def _version_order(snapshot, frame, column):
+    """Keep the order first established for each textual column in the snapshot."""
+    orders = snapshot.get(_VERSION_ORDERS) or {}
+    changes = {}
+    order = None
+    active_key = fold_column_name(column) if column is not None else None
+    # Older snapshots have a schema but no version_orders. Capture its
+    # declarations before an append or compaction can replace the schema.
+    for name, dtype in _columns_recorded(snapshot.get("schema")).items():
+        key = fold_column_name(name)
+        if key in orders or key in changes:
+            continue
+        try:
+            declaration = _saved_text_order(dtype)
+        except (ValueError, SyntaxError):
+            if key == active_key:
+                raise VersionNotComparable(
+                    f"newer_than: the saved Enum declaration for {column!r} cannot be read"
+                ) from None
+            continue
+        if declaration is not None:
+            changes[key] = declaration
+
+    incoming_schema = frame.schema if frame is not None else {}
+    for name, incoming in incoming_schema.items():
+        if not _is_text_version(incoming):
+            continue
+        key = fold_column_name(name)
+        categories = incoming.categories.to_list() if isinstance(incoming, polars.Enum) else None
+        declaration = orders.get(key, changes.get(key, categories if categories is not None else "lexical"))
+        if isinstance(declaration, list) and categories is not None and declaration != categories:
+            old = set(declaration)
+            new = set(categories)
+            if old <= new and [item for item in categories if item in old] == declaration:
+                declaration = categories
+            elif name == column and (
+                not new <= old or [item for item in declaration if item in new] != categories
+            ):
+                raise VersionNotComparable(
+                    f"newer_than: column {column!r} uses an incompatible Enum category order. "
+                    "Include the existing categories in their saved order when adding categories."
+                )
+        if key not in orders or declaration != orders[key]:
+            changes[key] = declaration
+        if name == column:
+            order = _checked_version_order(frame, column, incoming, declaration)
+    return order, {**orders, **changes} if changes else None
+
+
+def _checked_version_order(frame, column, incoming, declaration):
+    if declaration == "lexical":
+        return polars.String
+    if isinstance(declaration, list) and all(isinstance(item, str) for item in declaration):
+        order = polars.Enum(declaration)
+        if incoming != order:
+            values = frame.get_column(column)
+            ranked = values.cast(polars.String).cast(order, strict=False)
+            if ranked.null_count() != values.null_count():
+                raise VersionNotComparable(
+                    f"newer_than: an incoming version in column {column!r} is outside the table's Enum category list. "
+                    "Declare the new category in an Enum that preserves the saved order."
+                )
+        return order
+    raise VersionNotComparable(f"newer_than: the saved ordering for column {column!r} cannot be read")
 
 
 def _timelike_before_polars(dtype):
@@ -296,7 +374,7 @@ def _check_arrow_times(column, name) -> None:
             )
 
 
-def _as_a_frame(data, uses_value=None):
+def _as_a_frame(data, uses_value=None, *, delete_only=False):
     """Convert writer input without losing names, map validity, or temporal values.
 
     Check the values in columns that the operation stores or compares.
@@ -306,7 +384,7 @@ def _as_a_frame(data, uses_value=None):
             for name, dtype in data.schema.items():
                 if uses_value is not None and not uses_value(name):
                     continue
-                if any(kind == polars.Object for kind in _polars_types(dtype)):
+                if any(kind == polars.Object for kind in iter_polars_types(dtype)):
                     raise ValueError(
                         f"Column {name!r} holds Python objects. Convert it to a supported scalar "
                         "type such as text or bytes before writing."
@@ -328,7 +406,9 @@ def _as_a_frame(data, uses_value=None):
                                 "Cast it to a decimal128 column or to text."
                             )
                         if pa.types.is_struct(kind):
-                            _refuse_struct_collision(field.name, (nested.name for nested in kind))
+                            _refuse_struct_collision(
+                                field.name, (nested.name for nested in kind), delete_only=delete_only
+                            )
                         check_values |= _timelike_before_polars(kind)
                     if check_values and (uses_value is None or uses_value(field.name)):
                         _check_arrow_times(data.column(position), field.name)
@@ -353,7 +433,7 @@ def _refuse_instants_no_read_returns(dataframe: DataFrame) -> None:
     for name, dtype in dataframe.schema.items():
         if name in (ROWID_COL, TIMESTAMP_COL):
             continue
-        if not any(kind == polars.Date or isinstance(kind, polars.Datetime) for kind in _polars_types(dtype)):
+        if not any(kind == polars.Date or isinstance(kind, polars.Datetime) for kind in iter_polars_types(dtype)):
             continue
         series = dataframe.get_column(name)
         column = series.to_arrow() if series.n_chunks() == 1 else series.to_frame().to_arrow().column(0)
@@ -900,7 +980,7 @@ class DataWriter:
                     raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from refused
                 progress.outcome = CommitOutcome.NOT_PUBLISHED
                 raise
-            except OperationReceiptError as refused:
+            except (OperationReceiptError, DeletionInProgressError, PermissionError) as refused:
                 if unanswered is not None:
                     return self._settle_unanswered_commit(
                         simple_name, token, snapshot_path, base_path, refused, lp, progress, receipt)
@@ -1093,10 +1173,11 @@ class DataWriter:
             store = getattr(self.catalog, "store_schema_and_read_mirrors", None)
             try:
                 if callable(store):
+                    fence = {"lock_token": token} if token else {}
                     try:
-                        formats = store(org, sup, simple_name, schema_json)
+                        formats = store(org, sup, simple_name, schema_json, **fence)
                     except redis.RedisError:
-                        formats = store(org, sup, simple_name, schema_json)
+                        formats = store(org, sup, simple_name, schema_json, **fence)
                     if isinstance(formats, list):
                         enabled = formats
                 else:
@@ -1118,11 +1199,13 @@ class DataWriter:
     def _recover_snapshot_outputs(self, simple_name, footers, lp, *, tidy=False):
         """Recover a published write's outputs from the latest fenced snapshot."""
         org, sup = self.super_table.organization, self.super_table.super_name
-        token = self.catalog.acquire_simple_lock(org, sup, simple_name,
-                                                 timeout_s=self._OUTPUT_RECOVERY_LOCK_TIMEOUT_S)
-        if not token:
-            raise TimeoutError("Published snapshot outputs could not be refreshed under the table lock")
+        token = uuid.uuid4().hex
         try:
+            token = self.catalog.acquire_simple_lock(org, sup, simple_name,
+                                                     timeout_s=self._OUTPUT_RECOVERY_LOCK_TIMEOUT_S,
+                                                     token=token, for_write=True)
+            if not token:
+                raise TimeoutError("Published snapshot outputs could not be refreshed under the table lock")
             leaf = self.catalog.get_own_leaf(org, sup, simple_name)
             if leaf is None:
                 # The table was dropped after publication. It owns no outputs now.
@@ -1139,7 +1222,8 @@ class DataWriter:
             self._sync_snapshot_outputs(simple_name, snapshot, footers, lp, tidy=tidy,
                                         token=token, snapshot_path=leaf["path"])
         finally:
-            self.catalog.release_simple_lock(org, sup, simple_name, token)
+            if token:
+                self.catalog.release_simple_lock(org, sup, simple_name, token)
 
     @staticmethod
     def _files_that_stay(snapshot: dict, removed) -> list:
@@ -1177,6 +1261,23 @@ class DataWriter:
         writer = snapshot.get("written_by")
         if isinstance(writer, dict) and writer.get("snapshot_version") != snapshot.get("snapshot_version"):
             warn_legacy_writer(lake, simple_name)
+
+    def _explain_missing_file_during_drop(self, simple_name, error):
+        source = error
+        seen = set()
+        while source is not None and id(source) not in seen:
+            if isinstance(source, SnapshotFileMissing):
+                try:
+                    self.catalog.check_deletion_pending(
+                        self.super_table.organization, self.super_table.super_name, simple_name,
+                    )
+                except DeletionInProgressError as pending:
+                    raise pending from error
+                except (redis.RedisError, OSError):
+                    pass
+                return
+            seen.add(id(source))
+            source = source.__cause__ or source.__context__
 
     def _get_table_config(self, simple_name: str) -> dict:
         """Return table config from local cache, falling back to Redis once."""
@@ -1839,7 +1940,7 @@ class DataWriter:
                 uses_value = used.__contains__
             else:
                 uses_value = lambda name: name not in (ROWID_COL, TIMESTAMP_COL)
-            given = _as_a_frame(data, uses_value)
+            given = _as_a_frame(data, uses_value, delete_only=delete_only)
             empty_write = not delete_only and all(
                 name in (ROWID_COL, TIMESTAMP_COL) for name in given.columns
             )
@@ -1868,7 +1969,9 @@ class DataWriter:
                     "lineage": _operation_lineage(lineage), "columns": incoming_columns,
                     "made_decimals": [name for name in made_decimals if uses_value(name)],
                 }, dataframe.select(polars.selectors.by_name(*names)) if names else None)
-                token = self.catalog.acquire_simple_lock(org, sup, simple_name, ttl_s=30, timeout_s=60)
+                token = uuid.uuid4().hex
+                token = self.catalog.acquire_simple_lock(org, sup, simple_name, ttl_s=30, timeout_s=60,
+                                                         token=token, for_write=True)
                 if not token:
                     raise TimeoutError(f"Could not acquire lock for simple '{simple_name}'")
                 prior = self.catalog.claim_operation(
@@ -1882,6 +1985,18 @@ class DataWriter:
             if empty_write:
                 logger.info(lp("the frame has no user columns: nothing is written"))
                 return self._no_op_receipt(simple_name, token, progress, fingerprint, (0, 0, 0, 0))
+
+            # The row-ID allocation belongs to the same lake as the commit.
+            # Lake teardown removes the counter and revokes existing leases.
+            if token is None:
+                token = uuid.uuid4().hex
+                token = self.catalog.acquire_simple_lock(
+                    self.super_table.organization, self.super_table.super_name, simple_name,
+                    ttl_s=30, timeout_s=60, token=token, for_write=True,
+                )
+                if not token:
+                    raise TimeoutError(f"Could not acquire lock for simple '{simple_name}'")
+            mark("lock")
 
             # --- Assign table-unique __rowid__ --------------------------------
             # Reserve a contiguous block of ids from the per-table Redis
@@ -1926,16 +2041,6 @@ class DataWriter:
                     polars.lit(datetime.now(timezone.utc)).alias("__timestamp__")
                 )
             mark("dedup_ts")
-
-            # --- Per-simple Redis lock ----------------------------------------
-            if token is None:
-                token = self.catalog.acquire_simple_lock(
-                    self.super_table.organization, self.super_table.super_name, simple_name,
-                    ttl_s=30, timeout_s=60
-                )
-                if not token:
-                    raise TimeoutError(f"Could not acquire lock for simple '{simple_name}'")
-            mark("lock")
 
             # --- Read last snapshot (via leaf pointer) ------------------------
             # Open, do not bootstrap.  Creating a table is a decision, not a
@@ -1987,6 +2092,9 @@ class DataWriter:
             # no entry.  The commit then publishes over nothing only.
             built_from_no_table = getattr(simple_table, "to_be_created", False) is True
             last_simple_table, last_simple_table_path = simple_table.get_simple_table_snapshot()
+            version_order, new_version_orders = (None, None) if delete_only else _version_order(
+                last_simple_table, dataframe, newer_than,
+            )
             # Whether the table's deletion vector is one this writer vouches
             # for (``processing.vector_is_vouched_for``): asked now, of the
             # snapshot as it was read.
@@ -2088,10 +2196,22 @@ class DataWriter:
             # matching below (which asks them whether the files agree about
             # the key's type before it lets DuckDB scan them).
             stored_stats_df = None
+            unsafe_float_files = set()
+            verified_float_columns: dict[str, list[str]] = {}
             # What the pruning met in the statistics for the key and version
             # columns: the matching asks the same of the same rows.
             stats_kinds_seen: dict = {}
             if overwrite_columns:
+                incoming_types = {
+                    name: dataframe.schema[name] for name in overwrite_columns if name in dataframe.columns
+                }
+                float_keys = {fold_column_name(name) for name, kind in incoming_types.items() if kind.is_float()}
+                if float_keys:
+                    unsafe_float_files = {
+                        resource["file"] for resource in (last_simple_table.get("resources") or ())
+                        if resource.get("file") and resource.get("float_statistics") != SAFE_FLOAT_STATISTICS
+                        and not float_keys.issubset(resource.get(VERIFIED_FLOAT_KEY_COLUMNS) or ())
+                    }
                 stats_file = last_simple_table.get("stats_file")
                 if stats_file:
                     stored_stats_df = load_stats(stats_file, allow_cache=True, profiler=profiler)
@@ -2109,8 +2229,7 @@ class DataWriter:
                             probe,
                             profiler=profiler,
                             probe_kinds=probe_kinds_from_df(dataframe, probe),
-                            incoming_types={
-                                c: dataframe.schema[c] for c in overwrite_columns if c in dataframe.columns},
+                            incoming_types=incoming_types,
                             also_walk=[newer_than] if newer_than else None,
                             kinds_out=stats_kinds_seen,
                             rows_of={
@@ -2118,6 +2237,7 @@ class DataWriter:
                                 for r in (last_simple_table.get("resources") or ()) if r.get("file")
                             },
                             never_ruled_out=legacy_names,
+                            unsafe_float_files=unsafe_float_files,
                         )
                         pruned = before - len(overlapping_files)
                         logger.debug(lp(
@@ -2185,6 +2305,9 @@ class DataWriter:
                     statistics=stored_stats_df,
                     kinds_seen=stats_kinds_seen or None,
                     never_ruled_out=legacy_names,
+                    version_order=version_order,
+                    unsafe_float_files=unsafe_float_files,
+                    verified_float_columns=verified_float_columns if unsafe_float_files else None,
                 )
                 if rows_without_rowid:
                     raise RowsWithoutRowIdError(
@@ -2934,6 +3057,20 @@ class DataWriter:
                 # files it wrote (schema_model_df) and, beside them, every
                 # column it listed before: the files the merge did not take
                 # are still the table's.
+                if do_insert:
+                    if new_version_orders is not None:
+                        last_simple_table[_VERSION_ORDERS] = new_version_orders
+                elif schema_model_df is not None:
+                    _, compacted_orders = _version_order(last_simple_table, None, None)
+                    if compacted_orders is not None:
+                        last_simple_table[_VERSION_ORDERS] = compacted_orders
+                if verified_float_columns:
+                    for resource in last_simple_table.get("resources") or ():
+                        certified = verified_float_columns.get(resource.get("file"))
+                        if certified:
+                            resource[VERIFIED_FLOAT_KEY_COLUMNS] = sorted(
+                                set(resource.get(VERIFIED_FLOAT_KEY_COLUMNS) or ()).union(certified),
+                            )
                 new_snapshot_dict, new_snapshot_path = simple_table.update(
                     new_resources, sunset_files, schema_model_df,
                     last_snapshot=last_simple_table,
@@ -2944,7 +3081,9 @@ class DataWriter:
                     placed=_placed,
                     files_columns=files_columns,
                     unchecked_name_files=self._unchecked_column_name_files(
-                        last_simple_table, stored_stats_df, sunset_files, new_resources, footer_md_cache),
+                        last_simple_table,
+                        combined_stats_df if combined_stats_df is not None else stored_stats_df,
+                        sunset_files, new_resources, footer_md_cache),
                 )
                 mark("update_simple")
 
@@ -3030,18 +3169,29 @@ class DataWriter:
             # before its commit, so there is nothing of it to remove.
             state = progress.outcome.value if progress.outcome is not None else "unattempted"
             logger.error(lp(f"write() ended with commit outcome {state}: {e!s}"))
+            if progress.outcome is None and token:
+                self._explain_missing_file_during_drop(simple_name, e)
             raise
         finally:
             # Release per-simple lock first
-            if token:
-                try:
+            try:
+                if token:
                     ok = self.catalog.release_simple_lock(
                         self.super_table.organization, self.super_table.super_name, simple_name, token
                     )
                     if not ok:
                         logger.debug(lp("Lock release skipped (token mismatch or already expired)."))
-                except Exception:
-                    pass
+            except Exception:
+                pass
+            except BaseException:
+                if token:
+                    try:
+                        self.catalog.release_simple_lock(
+                            self.super_table.organization, self.super_table.super_name, simple_name, token,
+                        )
+                    except BaseException:
+                        pass
+                raise
 
         # ---------- LOCK IS RELEASED HERE ----------
         # Monitoring enqueue + flush is fully outside any data locks.
@@ -3273,12 +3423,15 @@ class DataWriter:
             mark("access")
 
             # --- Per-simple Redis lock ----------------------------------------
+            token = uuid.uuid4().hex
             token = self.catalog.acquire_simple_lock(
                 self.super_table.organization,
                 self.super_table.super_name,
                 simple_name,
                 ttl_s=30,
                 timeout_s=60,
+                token=token,
+                for_write=True,
             )
             if not token:
                 raise TimeoutError(f"Could not acquire lock for simple '{simple_name}'")
@@ -3629,6 +3782,10 @@ class DataWriter:
                     lp=lp,
                 )
                 files_columns.model_is_rebuilt = model_is_rebuilt
+                if model_is_of_the_files:
+                    _, compacted_orders = _version_order(last_simple_table, None, None)
+                    if compacted_orders is not None:
+                        last_simple_table[_VERSION_ORDERS] = compacted_orders
                 new_snapshot_dict, new_snapshot_path = simple_table.update(
                     update_new_resources,
                     all_sunset,
@@ -3690,11 +3847,13 @@ class DataWriter:
         except BaseException as e:
             state = progress.outcome.value if progress.outcome is not None else "unattempted"
             logger.error(lp(f"compact() ended with commit outcome {state}: {e!s}"))
+            if progress.outcome is None and token:
+                self._explain_missing_file_during_drop(simple_name, e)
             raise
         finally:
             # Release per-simple lock first
-            if token:
-                try:
+            try:
+                if token:
                     ok = self.catalog.release_simple_lock(
                         self.super_table.organization,
                         self.super_table.super_name,
@@ -3703,8 +3862,17 @@ class DataWriter:
                     )
                     if not ok:
                         logger.debug(lp("Lock release skipped (token mismatch or already expired)."))
-                except Exception:
-                    pass
+            except Exception:
+                pass
+            except BaseException:
+                if token:
+                    try:
+                        self.catalog.release_simple_lock(
+                            self.super_table.organization, self.super_table.super_name, simple_name, token,
+                        )
+                    except BaseException:
+                        pass
+                raise
 
         # ---------- LOCK IS RELEASED HERE ----------
         # Monitoring + audit run after the lock is released so a slow
@@ -3802,7 +3970,7 @@ class DataWriter:
             for name, dtype in dataframe.schema.items():
                 if name in (ROWID_COL, TIMESTAMP_COL):
                     continue
-                for kind in _polars_types(dtype):
+                for kind in iter_polars_types(dtype):
                     if isinstance(kind, polars.Struct):
                         _refuse_struct_collision(name, (field.name for field in kind.fields))
         if overwrite_columns and not all(col in dataframe.columns for col in overwrite_columns):

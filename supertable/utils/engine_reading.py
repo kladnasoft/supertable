@@ -139,6 +139,7 @@ import copy
 import functools
 import hashlib
 import json
+import re
 import math
 import os
 import secrets
@@ -276,7 +277,11 @@ class EngineReading:
     #: "A value with a zone").  ``True`` for a reading that does not say.
     may_hold_a_zone: bool = True
     makes_date: bool = False
+    counts_rows_only: bool = False
+    row_policy_limit: Optional[int] = None
     selects: Tuple[EngineSelect, ...] = ()
+    original_relations: bool = False
+    quantified_operands: tuple = ()
 
     def names_for(self, alias_or_name: str) -> FrozenSet[str]:
         """Every name that could be a column of the table the query knows
@@ -291,6 +296,8 @@ class EngineReading:
         """The statement for the engine: *names* gives, for each of
         ``tables`` in order, what it is read as (``None`` for a CTE, which is
         left as it is)."""
+        if self.original_relations:
+            raise EngineReadingError("An unnamed subquery projection needs the query's original relation names")
         if len(names) != len(self.tables):
             raise EngineReadingError(
                 "the engine reads other tables in this query than it was "
@@ -747,6 +754,9 @@ def _may_hold_a_zone(node: Any, functions: FrozenSet[str]) -> bool:
 
 
 _DATE_FUNCTIONS = frozenset({"today", "current_date", "make_date", "last_day", "date_trunc"})
+_JSON_SCHEMA_FUNCTIONS = frozenset({
+    "json_transform", "json_transform_strict", "from_json", "from_json_strict",
+})
 
 
 def _names_a_date(node: Any) -> bool:
@@ -755,6 +765,27 @@ def _names_a_date(node: Any) -> bool:
     if isinstance(node, dict):
         return node.get("id") == "DATE" or any(_names_a_date(value) for value in node.values())
     return False
+
+
+def _json_schema_can_produce_date(node: Dict[str, Any]) -> bool:
+    children = node.get("children") or []
+    schema = children[1] if len(children) > 1 else None
+    value = schema.get("value") if isinstance(schema, dict) and schema.get("class") == "CONSTANT" else None
+    text = value.get("value") if isinstance(value, dict) else None
+    if not isinstance(text, str):
+        return True
+
+    def contains_date(layout):
+        if isinstance(layout, dict):
+            return any(contains_date(item) for item in layout.values())
+        if isinstance(layout, list):
+            return any(contains_date(item) for item in layout)
+        return isinstance(layout, str) and re.search(r"\bDATE\b", layout, re.IGNORECASE) is not None
+
+    try:
+        return contains_date(json.loads(text))
+    except (ValueError, RecursionError):
+        return True
 
 
 def _makes_a_date(node: Any, *, comparison_operand: bool = False) -> bool:
@@ -774,8 +805,10 @@ def _makes_a_date(node: Any, *, comparison_operand: bool = False) -> bool:
     if expression == "CONSTANT":
         return not comparison_operand and _names_a_date(node.get("value"))
     name = node.get("function_name")
-    if isinstance(name, str) and name.casefold() in _DATE_FUNCTIONS:
-        return True
+    if isinstance(name, str):
+        name = name.casefold()
+        if name in _DATE_FUNCTIONS or (name in _JSON_SCHEMA_FUNCTIONS and _json_schema_can_produce_date(node)):
+            return True
     if expression == "COLUMN_REF" and node.get("column_names") == ["current_date"]:
         return True
     is_comparison = expression in {"BETWEEN", "COMPARISON"}
@@ -1023,6 +1056,9 @@ class _Walk:
         self.selects: List[Tuple[_Frame, FrozenSet[str]]] = []
         self.output_names_matter = False
         self.name_sensitive_rewrites = set()
+        self.unnamed_subquery_output = False
+        self.quantified_operands = []
+        self.quantified_nodes = []
         # (where it stands, its key or position there, the constant, what is
         # written in its place): see ``_written_as_it_is_read``.  Made after
         # the walk, so that the tree can be had with and without them.
@@ -1240,16 +1276,13 @@ class _Walk:
             for index, item in enumerate(items):
                 first_table, first_rewrite = len(self.tables), len(self.replacements)
                 self.walk_slot(items, index, item, ctes, frame)
-                if (self.output_names_matter and isinstance(item, dict)
-                        and not item.get("alias") and item.get("class") != "STAR"):
+                if isinstance(item, dict) and not item.get("alias") and item.get("class") != "STAR":
                     if any(not is_cte for is_cte in self.is_cte[first_table:]):
-                        raise EngineReadingError(
-                            "an unnamed column contains a subquery on a stored table; "
-                            "give the column an alias so the enclosing query can name it"
+                        self.unnamed_subquery_output = True
+                    elif self.output_names_matter:
+                        self.name_sensitive_rewrites.update(
+                            id(original) for _, _, original, _ in self.replacements[first_rewrite:]
                         )
-                    self.name_sensitive_rewrites.update(
-                        id(original) for _, _, original, _ in self.replacements[first_rewrite:]
-                    )
             self.others(node, ctes, frame, skip=("cte_map", "from_table", "select_list", "type"))
             if frame.every_column:
                 for position in frame.tables:
@@ -1327,6 +1360,33 @@ class _Walk:
                     self.single_names.add(qualifier[0])
 
         if expression == "SUBQUERY":
+            if node.get("subquery_type") == "ANY":
+                subquery = (node.get("subquery") or {}).get("node") or {}
+                items = subquery.get("select_list") or []
+                left = node.get("child") or {}
+                right = _temporal_operand(items[0] if len(items) == 1 else None)
+                # Automatic conversion must retain the right operand's
+                # precision. TIMESTAMPTZ holds microseconds.
+                scalar = right[0] == "local" and right[1] != "TIMESTAMP_NS" and (
+                    items[0].get("class") == "CONSTANT" or
+                    (items[0].get("child") or {}).get("class") in {"COLUMN_REF", "CONSTANT"}
+                )
+                source = None
+                if frame is not None and not frame.other_sources and len(frame.tables) == 1:
+                    position = frame.tables[0]
+                    parts = left.get("column_names") or []
+                    table = self.tables[position]
+                    qualifier = table.get("alias") or table.get("table_name")
+                    if (not self.is_cte[position] and not table.get("column_name_alias") and (len(parts) == 1 or
+                            (len(parts) == 2 and name_as_compared(parts[0]) == name_as_compared(qualifier)))):
+                        source = (table.get("schema_name") or "", table["table_name"])
+                self.quantified_operands.append((
+                    _temporal_operand(left),
+                    right,
+                    source,
+                    scalar,
+                ))
+                self.quantified_nodes.append(node)
             self.named_query(node.get("subquery"), ctes, False)
             self.others(node, ctes, frame, skip=("subquery",))
             return None
@@ -1445,7 +1505,7 @@ def _bound_rows(node: Dict[str, Any], row_cap: int) -> None:
 # The reading
 # ---------------------------------------------------------------------------
 
-def engine_reading(sql: str, row_cap: Optional[int] = None) -> EngineReading:
+def engine_reading(sql: str, row_cap: Optional[int] = None, *, local_quantifiers: tuple = ()) -> EngineReading:
     """DuckDB's reading of *sql*, judged, and written back with a placeholder
     for each table (see the module text).
 
@@ -1459,12 +1519,100 @@ def engine_reading(sql: str, row_cap: Optional[int] = None) -> EngineReading:
         raise EngineReadingError("there is no query to read")
     cap = None if row_cap is None else int(row_cap)
     if len(sql) > _REMEMBERED_CHARS:
-        return _read.__wrapped__(sql, cap)
-    return _read(sql, cap)
+        return _read.__wrapped__(sql, cap, local_quantifiers)
+    return _read(sql, cap, local_quantifiers)
+
+
+def _plain_table_select(node: Dict[str, Any]) -> bool:
+    source = node.get("from_table") or {}
+    return (
+        node.get("type") == "SELECT_NODE"
+        and source.get("type") == "BASE_TABLE"
+        and not source.get("column_name_alias")
+        and not source.get("sample")
+        and not (node.get("cte_map") or {}).get("map")
+        and not any(node.get(name) for name in (
+            "where_clause", "group_expressions", "group_sets", "having", "qualify", "sample",
+        ))
+    )
+
+
+def _temporal_operand(expression) -> Tuple[str, str]:
+    """The kind of a quantified comparison operand the syntax alone proves."""
+    if not isinstance(expression, dict):
+        return "unknown", ""
+    kind = expression.get("class")
+    if kind == "COLUMN_REF":
+        names = expression.get("column_names") or []
+        name = name_as_compared(names[-1]) if names else ""
+        return "column", name
+    type_id = (expression.get("cast_type") or {}).get("id")
+    if kind == "CONSTANT":
+        type_id = ((expression.get("value") or {}).get("type") or {}).get("id")
+    if type_id in {"TIMESTAMP_TZ", "TIMESTAMP WITH TIME ZONE"}:
+        return "zoned", ""
+    if type_id in {"DATE", "TIMESTAMP", "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP_SEC"}:
+        return "local", type_id
+    if kind == "CONSTANT" or (kind == "CAST" and type_id and type_id not in {"USER", "UNBOUND"}):
+        return "other", ""
+    return "unknown", ""
+
+
+def _literal_limit(node: Dict[str, Any]) -> Optional[int]:
+    modifiers = node.get("modifiers") or []
+    if len(modifiers) != 1 or modifiers[0].get("type") != "LIMIT_MODIFIER":
+        return None
+    limit = modifiers[0].get("limit") or {}
+    offset = modifiers[0].get("offset") or {}
+    n = (limit.get("value") or {}).get("value")
+    skip = (offset.get("value") or {}).get("value") if offset else 0
+    if type(n) is int and n >= 0 and type(skip) is int and skip >= 0 and n + skip < 2 ** 63:
+        return n + skip
+    return None
+
+
+def _counts_rows_only(node: Dict[str, Any]) -> bool:
+    items = node.get("select_list") or []
+    return (
+        _plain_table_select(node)
+        and (not node.get("modifiers") or _literal_limit(node) is not None)
+        and bool(items)
+        and all(item.get("function_name") == "count_star" and item.get("class") == "FUNCTION"
+                and not item.get("filter") and not item.get("children") and not item.get("distinct")
+                and not (item.get("order_bys") or {}).get("orders") for item in items)
+    )
+
+
+def _limit_for_row_policy(node: Dict[str, Any]) -> Optional[int]:
+    items = node.get("select_list") or []
+    if _plain_table_select(node) and all(
+        item.get("class") in {"COLUMN_REF", "CONSTANT", "STAR"}
+        and not any(item.get(key) for key in ("expr", "exclude_list", "replace_list", "rename_list"))
+        for item in items
+    ):
+        return _literal_limit(node)
+    if (node.get("type") == "SELECT_NODE" and len(items) == 1
+            and (node.get("from_table") or {}).get("type") == "EMPTY"
+            and not (node.get("cte_map") or {}).get("map")
+            and not any(node.get(key) for key in ("where_clause", "qualify", "having", "modifiers"))):
+        item = items[0]
+        if item.get("subquery_type") == "EXISTS":
+            subquery = (item.get("subquery") or {}).get("node") or {}
+            if _plain_table_select(subquery) and not subquery.get("modifiers") and all(
+                expr.get("class") in {"COLUMN_REF", "CONSTANT"} for expr in subquery.get("select_list") or ()
+            ):
+                return 1
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _quantified_cast_query():
+    return _statement_of(_ask(_READ, f"SELECT CAST(v AS TIMESTAMPTZ) FROM (SELECT 0) AS __st_{_NONCE}(v)")[0],
+                         "a quantified timestamp comparison")
 
 
 @functools.lru_cache(maxsize=512)
-def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
+def _read(sql: str, row_cap: Optional[int], local_quantifiers: tuple = ()) -> EngineReading:
     try:
         answered = _ask(_READ, sql)
     except Exception as e:
@@ -1482,6 +1630,8 @@ def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
     except Exception:                                      # pragma: no cover
         may_hold_a_zone = True
     makes_date = _makes_a_date(statement)
+    counts_rows_only = _counts_rows_only(node)
+    row_policy_limit = _limit_for_row_policy(node)
 
     walk = _Walk()
     walk.query(node, frozenset())
@@ -1566,13 +1716,25 @@ def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
                 conditions=digests,
             ))
 
-    # The query with its tables replaced, and nothing else changed: what any
+    for index in local_quantifiers:
+        quantified = walk.quantified_nodes[index]
+        wrapped = copy.deepcopy(_quantified_cast_query())
+        wrapped["node"]["from_table"]["subquery"] = quantified["subquery"]
+        quantified["subquery"] = wrapped
+
+    # The query with its tables replaced and its local-time comparison made
+    # explicit: what any
     # writing of it has to be read back as.
     as_it_is = _without_locations(statement)
 
     # DuckDB's own writing, of the tree with the constants and the names that
     # make DuckDB read it back as it is (see the module text).
-    template = _written_with_literals(statement, walk, as_it_is, expected)
+    # A rewritten subquery has a different implicit output name. Supplying an
+    # explicit alias changes binding inside the SELECT. The executor uses a
+    # private database with the planned relations under their original names.
+    template = sql if walk.unnamed_subquery_output else _written_with_literals(
+        statement, walk, as_it_is, expected,
+    )
     if template is None:
         if walk.name_sensitive_rewrites:
             raise EngineReadingError(
@@ -1597,7 +1759,11 @@ def _read(sql: str, row_cap: Optional[int]) -> EngineReading:
         conditions=frozenset().union(*(digests for _, digests in walk.selects)),
         may_hold_a_zone=may_hold_a_zone,
         makes_date=makes_date,
+        counts_rows_only=counts_rows_only,
+        row_policy_limit=row_policy_limit,
         selects=tuple(selects),
+        original_relations=walk.unnamed_subquery_output,
+        quantified_operands=tuple(walk.quantified_operands),
     )
 
 

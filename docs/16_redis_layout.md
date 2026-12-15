@@ -39,8 +39,10 @@ The sentinel pattern `^_[a-z0-9][a-z0-9_-]*_$` is reserved. `is_reserved_org_nam
 | `meta_mirrors` | `L:meta:mirrors` | JSON string: `formats`, `ts` |
 | `meta_namespace_deletion_intent` | `L:meta:deletion-intent` | JSON string: `intent_id`, `started_at_ms`; set by `SuperTable.delete()` before storage is removed, deleted with the root as its last step, no TTL |
 | `meta_table_deletion_intent` | `L:meta:deletion-intent:table:<simple>` | Owner token for managed table teardown |
+| `meta_storage_workers` | `L:meta:deletion-intent:workers` | Hash of active storage owner tokens by table name, with `*` for the whole lake. No TTL. |
 | `meta_parquet_manifest` | `L:meta:mirrors:parquet:<simple>` | Current verified manifest pointer |
-| `meta_parquet_generation` | `L:meta:mirrors:parquet:<simple>:generation:<generation>` | Retained record of a published manifest generation |
+| `meta_parquet_generation` | `L:meta:mirrors:parquet:<simple>:generation:<generation>` | Publication acknowledgement retained for 24 hours |
+| `meta_parquet_generation_index` | `L:meta:mirrors:parquet:<simple>:generation_index` | Sorted set of acknowledgement keys scored by expiry. Table drop removes indexed acknowledgements in batches. |
 | `meta_operation_generation` | `L:meta:root:operations:<simple>:generation` | Table incarnation for prepared operation IDs |
 | `meta_operation_receipt` | `L:meta:root:operations:<simple>:receipt:<operation_id>` | Expiring record of the role, request, attempt and result |
 | `meta_table_names` | `L:meta:table_names` | Set of simple-table names, populated by writer acceleration updates |
@@ -48,6 +50,8 @@ The sentinel pattern `^_[a-z0-9][a-z0-9_-]*_$` is reserved. `is_reserved_org_nam
 | `meta_rowid_seq` | `L:meta:rowid_seq:doc:<simple>` | Integer string incremented with `INCRBY` |
 | `meta_table_config` | `L:meta:table_config:doc:<simple>` | JSON string: per-table configuration and `modified_ms` |
 | `schema` | `L:schema:doc:<simple>` | JSON string: schema acceleration data |
+
+Unindexed acknowledgements expire at their original TTL when one was set. Lake drop removes the remaining catalog keys, including acknowledgements that `e02b658` wrote without a TTL.
 
 Root and leaf versions are independent. Snapshot history is linked by `previous_snapshot` inside storage JSON documents; there is no Redis history-list key for table versions. See [catalog](05_redis_catalog.md).
 

@@ -37,6 +37,7 @@ import hashlib
 import io
 import os
 import re
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from threading import Lock
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -50,8 +51,9 @@ from supertable.mirroring.mirror_common import put_whole, sha256_object
 #: The folder, beside a table's ``data``, of the files made for its mirrors.
 LIVE_DIR = "mirror_live"
 
-_LIVE_NAME = re.compile(r"^(?P<state>[0-9a-f]{16}|[0-9a-f]{64})_r(?P<rows>\d+)_s(?P<size>\d+)_")
-_VERIFIED_NAME = re.compile(r"^[0-9a-f]{64}_r\d+_s\d+_(?P<sha256>[0-9a-f]{64})_")
+_STATE = r"(?:[0-9a-f]{16}|[0-9a-f]{64})"
+_LIVE_NAME = re.compile(rf"^(?P<state>{_STATE})(?:_g(?P<global>{_STATE}))?_r(?P<rows>\d+)_s(?P<size>\d+)_")
+_VERIFIED_NAME = re.compile(rf"^[0-9a-f]{{64}}(?:_g{_STATE})?_r\d+_s\d+_(?P<sha256>[0-9a-f]{{64}})_")
 
 #: The level the files made here are compressed at.  They are copies for
 #: other readers; what is written fast is what matters under the table's lock.
@@ -59,6 +61,8 @@ _COMPRESSION_LEVEL = 1
 _UNTOUCHED_STATES = WeakKeyDictionary()
 _UNTOUCHED_LOCK = Lock()
 _UNTOUCHED_MAX = 4096
+_ROW_ID_RANGES = WeakKeyDictionary()
+_ROW_ID_RANGE_LIMIT = 65536
 
 
 def live_dir(super_table, table_name: str) -> str:
@@ -85,8 +89,11 @@ def _listed(storage, directory: str) -> Dict[str, Tuple[str, int, int]]:
         name = str(entry).rstrip("/").split("/")[-1]
         match = _LIVE_NAME.match(name)
         if match:
-            found[match.group("state")] = (
+            entry = (
                 os.path.join(directory, name), int(match.group("rows")), int(match.group("size")))
+            found[match["state"]] = entry
+            if match["global"]:
+                found[match["global"]] = entry
     return found
 
 
@@ -102,8 +109,72 @@ def _row_id_digest(frame, column):
     return hashlib.sha256(values.tobytes()).hexdigest()
 
 
+def _legacy_state(path, identity, verified):
+    text = f"v1\x1f{path}\x1f\x1f{identity}" if verified else f"{path}\x1f{identity}"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    return digest if verified else digest[:16]
+
+
+def _in_range(frame, ids, limits):
+    first, last = limits
+    start = bisect_left(ids, first) if first is not None else 0
+    stop = bisect_right(ids, last) if last is not None else 0
+    return frame.slice(start, stop - start) if start or stop < frame.height else frame
+
+
+def _footer_row_id_range(footer, rowid_col):
+    columns = [i for i in range(footer.num_columns) if footer.schema.column(i).path == rowid_col]
+    if not columns:
+        return None, None
+    if len(columns) != 1:
+        return None
+    first = last = None
+    for i in range(footer.num_row_groups):
+        group = footer.row_group(i)
+        column = group.column(columns[0])
+        stats = column.statistics
+        if column.physical_type not in {"INT32", "INT64"} or column.num_values != group.num_rows or stats is None:
+            return None
+        if stats.null_count == group.num_rows:
+            continue
+        if not stats.has_min_max or type(stats.min) is not int or type(stats.max) is not int or stats.min > stats.max:
+            return None
+        first = stats.min if first is None else min(first, stats.min)
+        last = stats.max if last is None else max(last, stats.max)
+    return first, last
+
+
+def _remember_range(ranges, key, limits):
+    if ranges is not None:
+        with _UNTOUCHED_LOCK:
+            ranges[key] = limits
+            ranges.move_to_end(key)
+            if len(ranges) > _ROW_ID_RANGE_LIMIT:
+                ranges.popitem(last=False)
+
+
+def _row_id_range(storage, path, key, rowid_col, source_footers, ranges):
+    footer = (source_footers or {}).get(path)
+    if footer is None and ranges is not None:
+        with _UNTOUCHED_LOCK:
+            limits = ranges.get(key)
+            if limits is not None:
+                ranges.move_to_end(key)
+                return limits
+    try:
+        if footer is None:
+            footer = storage.read_parquet_metadata(path)
+        limits = _footer_row_id_range(footer, rowid_col)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    if limits is not None:
+        _remember_range(ranges, key, limits)
+    return limits
+
+
 def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
-                  footers: Optional[Dict[str, Any]] = None, *, verified: bool = False) -> Dict[str, Any]:
+                  footers: Optional[Dict[str, Any]] = None, *, verified: bool = False,
+                  source_footers: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """*simple_snapshot* as a mirror is to copy it: every file of it holds
     live rows only.
 
@@ -143,6 +214,8 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
     ).drop_nulls(rowid_col).unique()
     global_identity = None
     untouched = None
+    ranges = None
+    global_ids = None
     by_file: Dict[str, polars.DataFrame] = {}
     if processing.vector_is_vouched_for(simple_snapshot):
         of_the_table = polars.col(file_col).is_in(files)
@@ -155,11 +228,13 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
     else:
         # Older vectors can name the wrong file even while it is still live.
         # The reader uses the row ID globally, as must each mirror.
-        elsewhere = pairs.select(rowid_col).unique()
+        elsewhere = pairs.select(rowid_col).unique().sort(rowid_col)
+        global_ids = elsewhere.get_column(rowid_col).to_numpy()
         global_identity = _row_id_digest(elsewhere, rowid_col)
         try:
             with _UNTOUCHED_LOCK:
                 untouched = _UNTOUCHED_STATES.setdefault(storage, OrderedDict())
+                ranges = _ROW_ID_RANGES.setdefault(storage, OrderedDict())
         except TypeError:
             # A custom storage need not support weak references or hashing.
             pass
@@ -170,23 +245,34 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
     for resource in resources:
         path = resource.get("file") if isinstance(resource, dict) else None
         named = by_file.get(path) if path else None
-        if not path or (named is None and elsewhere.height == 0):
+        elsewhere_here = elsewhere
+        outside_here = outside
+        identity_here = global_identity
+        range_key = (path, int(resource.get("file_size") or 0)) if path and global_identity is not None else None
+        if range_key is not None:
+            limits = _row_id_range(storage, path, range_key, rowid_col, source_footers, ranges)
+            if limits is not None:
+                elsewhere_here = _in_range(elsewhere, global_ids, limits)
+                if elsewhere_here is not elsewhere:
+                    identity_here = _row_id_digest(elsewhere_here, rowid_col)
+                    if verified:
+                        outside_here = identity_here
+        if not path or (named is None and elsewhere_here.height == 0):
             out.append(resource)                      # no row of it is taken out
             continue
         if verified:
             inside = _row_id_digest(named, rowid_col) if named is not None else ""
-            state = hashlib.sha256(f"v1\x1f{path}\x1f{inside}\x1f{outside}".encode()).hexdigest()
-        elif global_identity is None:
-            state = _state(path, named.height if named is not None else 0, elsewhere.height)
+            state = hashlib.sha256(f"v1\x1f{path}\x1f{inside}\x1f{outside_here}".encode()).hexdigest()
+        elif identity_here is None:
+            state = _state(path, named.height if named is not None else 0, elsewhere_here.height)
         else:
-            state = hashlib.sha256(f"{path}\x1f{global_identity}".encode()).hexdigest()[:16]
+            state = _legacy_state(path, identity_here, verified=False)
         if untouched is not None:
             with _UNTOUCHED_LOCK:
                 if state in untouched:
                     untouched.move_to_end(state)
                     out.append(resource)
                     continue
-        needed.add(state)
         found = made.get(state)
         if found is not None and verified:
             live_path, _, _ = found
@@ -197,11 +283,13 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
             except FileNotFoundError:
                 found = None
         if found is None:
-            found = _make(processing, storage, directory, state, path, resource, named, elsewhere, rowid_col,
-                          footers=footers, verified=verified)
+            state, found = _make(
+                processing, storage, directory, state, path, resource, named, elsewhere_here, rowid_col,
+                footers=footers, verified=verified, ranges=ranges, range_key=range_key,
+                global_state=_legacy_state(path, global_identity, verified) if global_identity else None,
+            )
             if found is None:
                 # The vector removes nothing from this file.
-                needed.discard(state)
                 out.append(resource)
                 if untouched is not None:
                     with _UNTOUCHED_LOCK:
@@ -210,6 +298,7 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
                             untouched.popitem(last=False)
                 continue
         live_path, rows, size = found
+        needed.add(live_path)
         if rows > 0:
             live = {**resource, "file": live_path, "file_size": size, "rows": rows}
             if verified:
@@ -235,16 +324,15 @@ def forget_live_files(super_table, table_name: str) -> int:
     and nothing else removes them before the table is dropped."""
     made = _listed(super_table.storage, live_dir(super_table, table_name))
     _remove(super_table.storage, made, keep=set())
-    return len(made)
+    return len({entry[0] for entry in made.values()})
 
 
 def _make(processing, storage, directory: str, state: str, path: str, resource: Dict[str, Any],
           named: Optional[polars.DataFrame], elsewhere: polars.DataFrame,
           rowid_col: str, footers: Optional[Dict[str, Any]] = None,
-          *, verified: bool = False) -> Optional[Tuple[str, int, int]]:
-    """Write the live rows of the data file *path* and return ``(path, rows,
-    bytes)`` of what was written, or ``None`` if it can be reused as it is. The
-    footer of what was written is put into *footers*, when one is given."""
+          *, verified: bool = False, ranges=None, range_key=None,
+          global_state=None) -> Tuple[str, Optional[Tuple[str, int, int]]]:
+    """Return the state and the live file, or the state and ``None`` for an untouched file."""
     try:
         frame = processing._read_parquet_safe(
             path, file_size=int(resource.get("file_size") or 0), must_exist=True)
@@ -265,8 +353,21 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
         logger.warning(f"[mirror] {path} was read by the engine's own reader after: {first}")
     if frame is None:                                  # pragma: no cover - must_exist raises
         raise RuntimeError(f"{path}: named by the table's snapshot and could not be read")
+    if range_key is not None:
+        # Use the system column read by this mirror, not a file name in the
+        # older vector. These bounds describe an immutable data file.
+        values = frame.get_column(rowid_col) if rowid_col in frame.columns else None
+        limits = (None, None) if values is None else (
+            (values.min(), values.max()) if values.dtype in {polars.Int32, polars.Int64} else None
+        )
+        if limits is not None:
+            _remember_range(ranges, range_key, limits)
+            local = _in_range(elsewhere, elsewhere.get_column(rowid_col).to_numpy(), limits)
+            if local is not elsewhere:
+                elsewhere = local
+                state = _legacy_state(path, _row_id_digest(elsewhere, rowid_col), verified)
     if rowid_col not in frame.columns:
-        return None
+        return state, None
     dead = named if named is not None else elsewhere
     if named is not None and elsewhere.height:
         dead = polars.concat([named, elsewhere]).unique()
@@ -277,18 +378,21 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
     dead_ids = dead.get_column(rowid_col).cast(frame.schema[rowid_col])
     live = frame.filter((~polars.col(rowid_col).is_in(dead_ids.implode())).fill_null(True))
     if live.height == frame.height:
-        return None
+        return state, None
     data = b""
     if live.height:
         buffer = io.BytesIO()
-        live.write_parquet(
-            buffer, compression="zstd", compression_level=_COMPRESSION_LEVEL, statistics=True,
-            row_group_size=processing._PARQUET_ROW_GROUP_SIZE)
+        processing.write_parquet_with_safe_statistics(
+            live, buffer, _COMPRESSION_LEVEL, statistics_safe=processing.parquet_statistics_are_safe(live),
+        )
         data = buffer.getvalue()
     # A file with no row left is written too, empty: its name is what tells
     # the next mirror, without a read, that nothing of the data file is left.
     suffix = f"{hashlib.sha256(data).hexdigest()}_data.parquet" if verified else os.path.basename(path)
-    name = f"{state}_r{live.height}_s{len(data)}_{suffix}"
+    # The scoped identity is stable across unrelated deletes. The global
+    # identity also lets a new process reuse it for the same deletion vector.
+    fallback = f"_g{global_state}" if global_state and global_state != state else ""
+    name = f"{state}{fallback}_r{live.height}_s{len(data)}_{suffix}"
     live_path = os.path.join(directory, name)
     storage.makedirs(directory)
     if verified:
@@ -301,14 +405,12 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
             footers[live_path] = pq.read_metadata(io.BytesIO(data))
         except Exception as e:                         # the mirror reads the file for it instead
             logger.debug(f"[mirror] the footer of {live_path} was not kept: {e}")
-    return live_path, int(live.height), len(data)
+    return state, (live_path, int(live.height), len(data))
 
 
 def _remove(storage, made: Dict[str, Tuple[str, int, int]], keep: Set[str]) -> None:
     """Delete the files made for states the table is no longer in."""
-    for state, (path, _rows, _size) in made.items():
-        if state in keep:
-            continue
+    for path in {entry[0] for entry in made.values()} - keep:
         try:
             storage.delete(path)
         except Exception as e:

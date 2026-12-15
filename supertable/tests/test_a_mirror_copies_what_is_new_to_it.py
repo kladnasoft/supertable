@@ -364,6 +364,40 @@ def test_the_commits_count_on_whatever_the_tables_versions_are(lake):
     assert lake.state("delta")["version"] == 3
 
 
+@pytest.mark.parametrize("older_step", ["extra_commit", "version_gap", "missing_copy"])
+def test_delta_reconciles_an_older_writer_beside_the_mirror_record(lake, older_step):
+    deltalake = pytest.importorskip("deltalake")
+    lake.file("a", first=1)
+    b = lake.file("b", first=3)
+    lake.delta("a", version=1)
+    record = lake.state("delta")
+    if older_step == "missing_copy":
+        lake.storage.delete(os.path.join(lake.delta_dir, "files", lake.name("a")))
+        desired = ["a", "b"]
+        expected = [1, 2, 3, 4]
+    else:
+        name = f"files/{lake.name('b')}"
+        lake.storage.copy(b, os.path.join(lake.delta_dir, name))
+        add = dict(next(action["add"] for action in lake.actions(0) if "add" in action),
+                   path=name, size=os.path.getsize(b))
+        add.pop("stats", None)
+        # Older clients add a commit by snapshot version and leave the
+        # sidecar from the newer client in place.
+        older_version = 1 if older_step == "extra_commit" else 2
+        with open(lake.commit(older_version), "w") as commit:
+            commit.write(json.dumps({"add": add}) + "\n")
+        desired = ["b"]
+        expected = [3, 4]
+    assert lake.state("delta") == record
+
+    lake.delta(*desired, version=4)
+    versions = lake.commits()
+    assert versions == list(range(len(versions)))
+    assert set(lake.named()) == {lake.name(name) for name in desired}
+    result = deltalake.DeltaTable(lake.delta_dir).to_pyarrow_table()["k"].to_pylist()
+    assert sorted(result) == expected
+
+
 def test_a_table_with_no_file_yet_has_no_delta_table(lake):
     lake.delta()
 

@@ -1,7 +1,7 @@
 # supertable/rbac/access_control.py
 
 import json as _json
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import redis as _redis
 
@@ -16,7 +16,12 @@ from supertable.rbac import role_manager as _role_manager
 from supertable.rbac.role_manager import RoleManager
 from supertable.rbac.permissions import has_permission, Permission, RoleType
 from supertable.rbac.filter_builder import FilterBuilder
-from supertable.rbac.row_column_security import normalize_allowed_columns, normalize_excluded_columns
+from supertable.rbac.row_column_security import (
+    EXACT_POLICY_IDENTIFIERS,
+    normalize_allowed_columns,
+    normalize_excluded_columns,
+    uses_exact_policy_identifiers,
+)
 from supertable.utils.helper import fold_column_name
 from supertable.utils.sql_parser import SQLParser
 
@@ -150,6 +155,44 @@ def _check_operation_access(
     role_tables = _normalize_tables(role_info.get("tables", {}))
     _check_table_access(role_tables, table_name, label)
     return role_tables
+
+
+def policy_snapshot_columns(snapshot: dict) -> list[str]:
+    """The complete names of the pinned snapshot for a legacy policy."""
+    from supertable.processing import columns_of_a_file
+    from supertable.simple_table import _columns_recorded, schema_covers_the_files
+
+    resources = snapshot.get("resources") or ()
+    if not resources or schema_covers_the_files(snapshot):
+        return list(_columns_recorded(snapshot.get("schema")))
+    names = set()
+    for resource in resources:
+        name = resource.get("file")
+        columns = columns_of_a_file(name) if name else None
+        if columns is None:
+            raise PermissionError("Cannot establish the complete column names for this legacy role policy.")
+        names.update(columns)
+    return sorted(names)
+
+
+def _legacy_identifier_resolver(columns_for_table):
+    columns = None
+
+    def resolve(name):
+        nonlocal columns
+        stripped = name.strip()
+        if name == stripped:
+            return name
+        if columns is None:
+            columns = {fold_column_name(column) for column in columns_for_table()}
+        if fold_column_name(name) in columns:
+            return name
+        folded = fold_column_name(stripped)
+        if stripped and folded not in {"*", "__rowid__", "__timestamp__"} and folded in columns:
+            return stripped
+        raise PermissionError(f"Legacy role column {name!r} is missing. Update the policy with the intended spelling.")
+
+    return resolve
 
 
 def _check_scope_access(
@@ -586,7 +629,7 @@ def _read_scope(
         and default_entry.get("exclude_columns") in (None, [])
     ):
         return None
-    return role_tables
+    return role_tables, not uses_exact_policy_identifiers(role_info)
 
 
 def restrict_read_access(
@@ -595,6 +638,7 @@ def restrict_read_access(
         role_name: str,
         tables: List[TableDefinition],
         physical_tables: List[TableDefinition],
+        *, policy_columns=None,
 ) -> Dict[str, "RbacViewDef"]:
     """
     Check whether *role_name* can read the requested tables/columns.
@@ -655,6 +699,16 @@ def restrict_read_access(
     if all(scope is None for scope in scopes.values()):
         return {}
 
+    resolvers = {}
+
+    def identifier_resolver(lake, table, legacy):
+        if not legacy or policy_columns is None:
+            return None
+        key = (lake, table)
+        if key not in resolvers:
+            resolvers[key] = _legacy_identifier_resolver(lambda: policy_columns(lake, table))
+        return resolvers[key]
+
     # ── Phase 1: Validate physical tables (merged, CTE-free) ──────── #
     #
     # This validates the *complete* set of physical columns the query
@@ -663,18 +717,21 @@ def restrict_read_access(
     # by get_physical_tables().
 
     for pt in physical_tables:
-        role_tables = scopes[pt.super_name or super_name]
-        if role_tables is None:
+        lake = pt.super_name or super_name
+        scope = scopes[lake]
+        if scope is None:
             # Unrestricted in that table's SuperTable.
             continue
-
+        role_tables, legacy = scope
         table_entry = _resolve_table_entry(role_tables, pt.simple_name)
         if not _entry_allows_access(table_entry):
             raise PermissionError(
                 f"You don't have permission to read table '{pt.simple_name}'."
             )
 
-        allowed_columns, excluded_columns = _column_policy(table_entry)
+        allowed_columns, excluded_columns = _column_policy(
+            table_entry, resolve_identifier=identifier_resolver(lake, pt.simple_name, legacy),
+        )
         if not allowed_columns:
             raise PermissionError(
                 f"You don't have permission to read any columns in '{pt.simple_name}'."
@@ -698,16 +755,19 @@ def restrict_read_access(
         # The table's own SuperTable's role (a CTE's name is carried under
         # the reader's SuperTable, and has no entry there or is skipped by
         # the engine, which has no snapshot for it).
-        role_tables = scopes.get(td.super_name or super_name)
-        if role_tables is None:
+        lake = td.super_name or super_name
+        scope = scopes.get(lake)
+        if scope is None:
             continue
+        role_tables, legacy = scope
         table_entry = _resolve_table_entry(role_tables, td.simple_name)
         if not _entry_allows_access(table_entry):
             # Not a physical table in the role (CTE alias) — the engine
             # will also skip this alias since it has no snapshot.
             continue
 
-        allowed_columns, excluded_columns = _column_policy(table_entry)
+        resolve_identifier = identifier_resolver(lake, td.simple_name, legacy)
+        allowed_columns, excluded_columns = _column_policy(table_entry, resolve_identifier=resolve_identifier)
         filters = table_entry.get("filters", ["*"])
 
         # Row-level filtering from per-table filters
@@ -718,7 +778,10 @@ def restrict_read_access(
                     table_name="__PLACEHOLDER__",
                     columns=["*"],
                     role_info={"filters": filters},
+                    resolve_identifier=resolve_identifier,
                 )
+            except PermissionError:
+                raise
             except Exception as exc:
                 # A filter that cannot be rendered is a broken policy.  Serving
                 # the table unfiltered would turn a rendering bug straight into
@@ -804,8 +867,10 @@ def granted_table_names(role_tables: dict, table_names: List[str]) -> List[str]:
     return [name for name in table_names if _entry_allows_access(_resolve_table_entry(role_tables, name))]
 
 
-def _column_policy(entry: dict) -> tuple[List[str], List[str]]:
+def _column_policy(entry: dict, *, resolve_identifier=None) -> tuple[List[str], List[str]]:
     allowed = normalize_allowed_columns(entry.get("columns"))
+    if resolve_identifier is not None and allowed != ["*"]:
+        allowed = list(dict.fromkeys(resolve_identifier(name) for name in allowed))
     try:
         excluded = normalize_excluded_columns(entry.get("exclude_columns"))
     except ValueError as error:
@@ -830,9 +895,11 @@ def _check_column_policy(
     if allowed != ["*"]:
         denied |= requested - {fold_column_name(name) for name in allowed}
     if denied:
+        spelling = any(name != name.strip() and fold_column_name(name.strip()) in denied for name in allowed)
+        remedy = " Ask the role owner to update the policy with the intended column spellings." if spelling else ""
         raise PermissionError(
             f"You don't have permission to columns: {denied} "
-            f"in table '{table_name}'."
+            f"in table '{table_name}'.{remedy}"
         )
 
 
@@ -872,6 +939,7 @@ def resolve_role_access_context(
         "role_id": role_info.get("role_id", ""),
         "role": role_type.value,
         "enabled": role_info.get("enabled", True),
+        EXACT_POLICY_IDENTIFIERS: role_info.get(EXACT_POLICY_IDENTIFIERS),
         "tables": tables,
     }
     fingerprint = _hashlib.sha256(
@@ -922,6 +990,8 @@ def check_requested_columns(
 def visible_columns_for_policy(
     entry: dict,
     available_columns: _Iterable[str],
+    *, snapshot: Optional[dict] = None,
+    role_info: Optional[dict] = None,
 ) -> List[str]:
     """Resolve include-minus-exclude against the schema's actual spellings."""
     available = [str(name) for name in available_columns]
@@ -931,7 +1001,10 @@ def visible_columns_for_policy(
         if folded in folded_available:
             raise PermissionError("Schema contains case-colliding columns")
         folded_available[folded] = name
-    allowed, exclusions = _column_policy(entry)
+    resolve_identifier = None
+    if snapshot is not None and role_info is not None and not uses_exact_policy_identifiers(role_info):
+        resolve_identifier = _legacy_identifier_resolver(lambda: policy_snapshot_columns(snapshot))
+    allowed, exclusions = _column_policy(entry, resolve_identifier=resolve_identifier)
     excluded = {fold_column_name(name) for name in exclusions}
     if allowed == ["*"]:
         allowed_set = set(folded_available)

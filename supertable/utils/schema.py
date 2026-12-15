@@ -1,13 +1,24 @@
-"""Arrow type and value traversal shared by input and result validation."""
+"""Type and value traversal shared by input, Parquet and result validation."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 
+import polars
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from supertable.utils.arrow_maps import _list_of
+
+
+def iter_polars_types(dtype) -> Iterator:
+    """Yield the type itself, then its descendants in field order."""
+    yield dtype
+    if isinstance(dtype, (polars.List, polars.Array)):
+        yield from iter_polars_types(dtype.inner)
+    elif isinstance(dtype, polars.Struct):
+        for field in dtype.fields:
+            yield from iter_polars_types(field.dtype)
 
 
 def arrow_child_types(dtype: pa.DataType) -> tuple[pa.DataType, ...]:

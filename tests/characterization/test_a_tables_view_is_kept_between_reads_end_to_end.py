@@ -60,6 +60,11 @@ class _Recording:
         self.sql.append(str(sql))
         return self._con.execute(sql, *args, **kwargs)
 
+    def cursor(self):
+        cursor = type(self)(self._con.cursor())
+        cursor.sql = self.sql
+        return cursor
+
     def sent(self, starting_with):
         return [sql for sql in self.sql if sql.startswith(starting_with)]
 
