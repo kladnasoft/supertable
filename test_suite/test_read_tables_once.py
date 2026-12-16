@@ -28,7 +28,7 @@ import pyarrow as pa
 import pytest
 import redis
 
-from test_suite.test_access_check_read import _outcome, _round_trips
+from test_suite.test_access_check_read import _calls, _outcome, _round_trips
 
 ORG = "correctness"
 A_ROOT = '{"version": 3, "ts": 1794000000000}'
@@ -173,23 +173,15 @@ def test_what_is_compared_is_of_every_kind(catalog, lakes):
 
 
 def _commands(client, do) -> list:
-    """Every command Redis received while ``do()`` ran, as ``"NAME key"``,
-    read from ``MONITOR``."""
-    token = "tables-test-" + uuid.uuid4().hex
-    watcher = redis.Redis(**{**client.connection_pool.connection_kwargs, "socket_timeout": 30})
-    received = []
-    try:
-        with watcher.monitor() as monitor:
-            do()
-            client.echo(token)
-            for seen in monitor.listen():
-                words = seen["command"].split(" ")
-                if words[-1] == token:
-                    break
-                received.append(" ".join(words[:2]))
-    finally:
-        watcher.close()
-    return received
+    """Every command *client* sent while ``do()`` ran and every command a
+    script it called ran, as ``"NAME key"``, read from ``MONITOR``; and what
+    another connection sent on a key *client* named.  Not the commands of the
+    server's other clients (``_calls``), which never name this test's keys."""
+    calls = _calls(client, do)
+    named = {words[1] for call, by_client, ran in calls if by_client for words in (call, *ran) if len(words) > 1}
+    return [" ".join(words[:2]) for call, by_client, ran in calls
+            if by_client or named & {words[1] for words in (call, *ran) if len(words) > 1}
+            for words in (call, *ran)]
 
 
 def test_each_read_is_one_transaction_of_reads_and_nothing_else(catalog, lakes):

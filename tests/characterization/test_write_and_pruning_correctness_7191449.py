@@ -232,7 +232,7 @@ def test_plain_appends_preserve_version_order_before_the_first_update(lake, monk
     assert _read(lake, "SELECT k, v FROM facts ORDER BY k").rows() == [(1, live), (2, live)]
 
 
-def test_compaction_records_the_order_of_an_older_enum_schema(lake):
+def test_compaction_keeps_the_order_of_an_older_enum_schema(lake):
     enum = pl.Enum(["b", "a"])
     for key in (1, 2):
         _write(lake, pl.DataFrame({"k": [key], "v": pl.Series(["a"], dtype=enum)}))
@@ -240,13 +240,15 @@ def test_compaction_records_the_order_of_an_older_enum_schema(lake):
     name = lake[0].super_name
     leaf = catalog.get_leaf(ORG, name, TABLE)
     legacy = dict(leaf["payload"])
-    del legacy["version_orders"]
+    legacy.pop("version_orders", None)
     catalog.set_leaf_payload_cas(ORG, name, TABLE, legacy, leaf["path"])
 
     lake[1].compact(ROLE, TABLE, small_only=False)
 
+    # The order is the Enum's, recorded or said by the schema: a text "b" is older than the live "a".
     payload = catalog.get_leaf(ORG, name, TABLE)["payload"]
-    assert payload["version_orders"]["v"] == ["b", "a"]
+    assert (payload.get("version_orders") or {}).get("v", ["b", "a"]) == ["b", "a"]
+    assert _write(lake, pl.DataFrame({"k": [1], "v": ["b"]}), ["k"], newer_than="v") == (2, 0, 0, 0)
 
 
 def test_categorical_versions_compare_as_text(lake):

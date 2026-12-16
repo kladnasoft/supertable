@@ -97,6 +97,14 @@ class SuperSnapshot:
     #: in UTC, and are empty otherwise.
     columns_of_dates: Optional[Tuple[str, ...]] = ()
     columns_with_a_zone: Optional[Tuple[str, ...]] = ()
+    #: The columns ``files`` hold, as DuckDB compares names, by their
+    #: statistics (``processing.columns_held``); ``None`` where that is not
+    #: known.  What a view of the files shows, for the engine to say of a
+    #: name that it is this table's column without binding the query
+    #: (``engine.duckdb._quantified_casts_to_check``).  Set with the two
+    #: above, and in no other session.
+    columns_held: Optional[frozenset] = None
+    plain_columns: frozenset = frozenset()  # every leaf is a known non-temporal scalar
     #: Resolved scan path -> storage key for files with uncertain physical names.
     files_to_check_names: Dict[str, str] = field(default_factory=dict)
     #: Resolved scan path -> (storage key, recorded leaves) for possible decimal coercion.

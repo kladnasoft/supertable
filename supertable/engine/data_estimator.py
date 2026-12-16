@@ -24,6 +24,7 @@ from supertable.redis_catalog import RedisCatalog  # Redis leaf pointers for sna
 
 from supertable.utils.sql_parser import TableDefinition
 from supertable.processing import (
+    columns_held,
     columns_of_dates_and_zones,
     columns_of_several_types,
     legacy_file_candidates,
@@ -176,6 +177,59 @@ def share_markers_a_read_does_not_take(leaf, taken) -> List[str]:
     return found
 
 
+def bounds_on_columns_shown(occurrences, views=(), share_columns=()):
+    """*occurrences* (``SQLParser.get_predicate_constraints`` for one table)
+    without the bounds on columns the table's view does not show the reader.
+
+    A bound rules a file out because it is a condition on that table's rows.
+    It is one only while DuckDB binds the column's name to the table, and
+    DuckDB binds it to the view the reader is given of the table.  A column
+    the role's column list, its exclusions or a share's ``_allowed_columns``
+    leave out is not in that view, and the name is then looked for further
+    out: in
+
+        SELECT (SELECT count(*) FROM t WHERE secret = 42) FROM (SELECT 42 AS secret) AS w
+
+    ``secret`` is ``w.secret`` to a role that is not shown ``t.secret``, and
+    every row of ``t`` is counted.  The bound was applied to ``t`` all the
+    same: the pruned read lost the rows of the files it ruled out, and what
+    it kept told the role which files hold which values of the column it may
+    not read.
+
+    *views* are the ``RbacViewDef`` of every alias the query reads the table
+    under, *share_columns* the ``_allowed_columns`` of the snapshots its
+    files are listed from.  Names are compared as DuckDB compares them
+    (``fold_column_name``), which is how the view is made
+    (``engine_common.rbac_view_select``).  An occurrence left with no bound
+    rules nothing out (``prune_files_by_predicates``).  With nothing hidden,
+    *occurrences* is returned as it is.
+    """
+    if not views and not share_columns:
+        return occurrences
+    from supertable.rbac.row_column_security import normalize_allowed_columns
+
+    lists = [list(getattr(view, "allowed_columns", None) or []) for view in views]
+    hidden = {fold_column_name(str(name)) for view in views
+              for name in (getattr(view, "excluded_columns", None) or ())}
+    for columns in share_columns:
+        try:
+            lists.append(normalize_allowed_columns(columns))
+        except ValueError:
+            # A list in no known shape: the read is refused when the share's
+            # policy is applied (``data_reader._apply_share_policy``).
+            lists.append([])
+    shown = [{fold_column_name(str(name)) for name in allowed} for allowed in lists if allowed != ["*"]]
+    if not shown and not hidden:
+        return occurrences
+
+    def is_shown(column) -> bool:
+        name = fold_column_name(str(column))
+        return name not in hidden and all(name in allowed for allowed in shown)
+
+    return [{column: bound for column, bound in occurrence.items() if is_shown(column)}
+            for occurrence in occurrences]
+
+
 class DataEstimator:
     """
     Estimates which files will be read for a query and validates read access.
@@ -222,6 +276,7 @@ class DataEstimator:
         # identical — this switch is what lets a test assert that instead of
         # trusting it.  It is a correctness escape hatch, not a tuning knob.
         self.fullscan = bool(fullscan)
+        self.has_quantified_comparison = False
         # Lazily-built key→path resolver; see _to_duckdb_path.
         self._resolve_plan = None
         self.catalog = RedisCatalog()
@@ -234,6 +289,11 @@ class DataEstimator:
         # ``estimate`` for why a second catalog read cannot be used for them.
         self.resolved_snapshots: Dict[Tuple[str, str], Dict] = {}
         self.policy_snapshots: Dict[Tuple[str, str], Tuple[Dict, Dict]] = {}
+        # (super_name, simple_name) -> the ``RbacViewDef`` of every alias the
+        # query reads that table under: what the reader's role shows of it.
+        # A bound on a column that is not shown rules no file out
+        # (``bounds_on_columns_shown``).  Handed over by the reader.
+        self.reader_views: Dict[Tuple[str, str], List] = {}
         # (super_name, simple_name) -> where that table's catalog entry
         # carries a share's row filter or column list outside the snapshot a
         # read takes them from (``share_markers_a_read_does_not_take``).  The
@@ -741,6 +801,7 @@ class DataEstimator:
         rows_of: Optional[Dict[str, int]] = None,
         never_ruled_out: Collection[str] = (),
         unsafe_float_files: Collection[str] = (),
+        share_columns: Collection = (),
     ) -> List[str]:
         """Narrow *raw_keys* to those that could satisfy the query predicates.
 
@@ -754,6 +815,11 @@ class DataEstimator:
         *profiler*, when supplied, accumulates the same IO/pruning counters the
         write path emits (``read_pruned_files``) so the read monitoring payload
         can surface them.
+
+        A predicate on a column the reader is not shown of this table (by its
+        role, ``reader_views``, or by *share_columns*, the ``_allowed_columns``
+        of the snapshots the files are listed from) rules no file out: see
+        ``bounds_on_columns_shown``.
         """
         if self.fullscan:
             logger.debug(
@@ -771,6 +837,8 @@ class DataEstimator:
         if not occurrences:
             return raw_keys
         try:
+            occurrences = bounds_on_columns_shown(
+                occurrences, self.reader_views.get((super_name, simple_name), ()), share_columns)
             return prune_files_by_predicates(
                 raw_keys, stats_df, occurrences, profiler=profiler,
                 rows_of=rows_of, never_ruled_out=never_ruled_out,
@@ -1059,6 +1127,7 @@ class DataEstimator:
 
                 current_version = 0
                 current_snapshot_data = None
+                share_columns: List = []
                 for snapshot in snapshots:
                     ts = int(snapshot.get("last_updated_ms", 0))
                     if ts > max_freshness_ms:
@@ -1073,6 +1142,8 @@ class DataEstimator:
                     if not_taken:
                         self.share_markers_not_taken.setdefault(
                             (super_name, simple_name), []).extend(not_taken)
+                    if current_snapshot_data.get("_allowed_columns") is not None:
+                        share_columns.append(current_snapshot_data["_allowed_columns"])
 
                     current_version = current_snapshot_data.get("snapshot_version", 0)
                     current_schema = self._schema_to_dict(current_snapshot_data.get("schema", {}))
@@ -1138,6 +1209,7 @@ class DataEstimator:
                         profiler=prune_profiler, rows_of=rows_of,
                         never_ruled_out=legacy_names,
                         unsafe_float_files=uncertified,
+                        share_columns=share_columns,
                     )
                 files_before_prune += len(raw_keys)
                 files_pruned += len(raw_keys) - len(survivors)
@@ -1224,6 +1296,9 @@ class DataEstimator:
                             read_in_turn, stats_df, declared_types, super_snapshot.legacy_physical_names,
                             confirmed_zoned=confirmed_zoned)
                         super_snapshot.confirmed_zoned_columns = frozenset(confirmed_zoned)
+                        if self.has_quantified_comparison:
+                            (super_snapshot.columns_held, super_snapshot.plain_columns) = columns_held(
+                                read_in_turn, stats_df)
                     supers.append(super_snapshot)
 
                     # Keep the snapshot these files were listed from, for the

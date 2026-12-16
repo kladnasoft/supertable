@@ -1,6 +1,5 @@
 # route: supertable.mirroring.mirror_formats
 
-from contextlib import nullcontext
 import os
 import uuid
 from enum import Enum
@@ -15,9 +14,10 @@ from supertable.redis_catalog import RedisCatalog
 from supertable.mirroring.mirror_delta import write_delta_table
 from supertable.mirroring.mirror_iceberg import write_iceberg_table
 from supertable.mirroring.mirror_parquet import write_parquet_table  # Parquet mirror support
-from supertable.mirroring.mirror_live import forget_live_files, live_snapshot
+from supertable.mirroring.mirror_live import forget_live_files, has_live_files, live_snapshot
 from supertable.mirroring.mirror_common import HANDED
 from supertable.mirroring import mirror_manifest
+from supertable.storage.storage_interface import ask_before_change
 
 
 class FormatMirror(str, Enum):
@@ -102,17 +102,26 @@ class MirrorFormats:
         format's folder is removed, enabled now or not: a mirror may have
         been written while its format was.
 
-        Full drops pass the owner of the storage cleanup claim. Establish
-        its publication fence before removing any mirror objects.
+        Full drops pass the holder of the table's lock. Claim the table's
+        storage and establish its publication fence before removing any
+        mirror objects.  The acknowledgements of the versioned mirror's
+        generations go before its folder does: the folder is what names them.
         """
         base = os.path.join(super_table.organization, super_table.super_name)
+        versioned = False
         if publication is not None:
             catalog, token = publication
-            catalog.begin_table_deletion(super_table.organization, super_table.super_name, table_name, token)
+            versioned = catalog.begin_table_deletion(
+                super_table.organization, super_table.super_name, table_name, token)
         removed = 0
         for folder in MirrorFormats.FOLDERS:
-            if folder == mirror_manifest.FOLDER and publication is None:
-                continue
+            if folder == mirror_manifest.FOLDER:
+                if publication is None:
+                    continue
+                if versioned is not False:
+                    catalog.retire_parquet_generations(
+                        super_table.organization, super_table.super_name, table_name, token,
+                        mirror_manifest.published_generations(super_table, table_name))
             count = super_table.storage.delete_tree(os.path.join(base, folder, table_name))
             removed += count if isinstance(count, int) else 0
         return removed
@@ -135,6 +144,7 @@ class MirrorFormats:
         check_control_access(super_name=sup, organization=org, role_name=role_name, table_name=table_name)
         catalog = MirrorFormats._catalog(super_table)
         token = uuid.uuid4().hex
+        released = False
         try:
             token = catalog.acquire_simple_lock(org, sup, table_name, timeout_s=10, token=token, for_write=True)
             if not token:
@@ -150,8 +160,33 @@ class MirrorFormats:
             )
             return mirror_manifest.resolve_manifest(super_table, table_name, catalog)
         finally:
-            if token:
-                catalog.release_simple_lock(org, sup, table_name, token)
+            # An interruption (Ctrl-C) that stops the release before it has run
+            # to its end leaves the lock renewed for as long as the process
+            # lives.  So the release is sent again, three times at most, until
+            # one sending has returned or raised an Exception.  Every ``finally``
+            # here begins with ``try``: CPython 3.10 raises a pending interruption
+            # at the first instruction of a clause that an exception enters,
+            # unless that instruction opens a ``try``.
+            try:
+                if token:
+                    catalog.release_simple_lock(org, sup, table_name, token)
+                released = True
+            except Exception:
+                released = True
+                raise
+            finally:
+                try:
+                    if token and not released:
+                        catalog.release_simple_lock(org, sup, table_name, token)
+                    released = True
+                except Exception:
+                    released = True
+                finally:
+                    try:
+                        if token and not released:
+                            catalog.release_simple_lock(org, sup, table_name, token)
+                    except Exception:
+                        pass
 
     # ---------- mirroring (internal) ----------------------------------------
     @staticmethod
@@ -180,8 +215,18 @@ class MirrorFormats:
         the table's columns, and take those of a file that is new to them
         from here; a file that is not here is read for them.
         """
+        org, sup = super_table.organization, super_table.super_name
         enabled = mirrors
-        if enabled is None:
+        if enabled is None and publication is not None and tidy:
+            # A compaction, under its table lock: the read claims the table's
+            # storage for the mirror step where a mirror is on, in the same
+            # round trip.  A write has read the formats with its schema.
+            catalog, token, _ = publication
+            try:
+                enabled = catalog.mirrors_for_output(org, sup, table_name, token)
+            except redis.RedisError:
+                enabled = catalog.mirrors_for_output(org, sup, table_name, token)
+        elif enabled is None:
             try:
                 enabled = MirrorFormats.get_enabled(super_table)
             except redis.RedisError:
@@ -189,15 +234,27 @@ class MirrorFormats:
         if not enabled and not tidy:
             return
 
-        guard = nullcontext()
-        if publication is not None:
-            catalog, token, _ = publication
-            guard = catalog.mirror_storage_write(super_table.organization, super_table.super_name, table_name, token)
-        with guard:
+        if publication is None:
+            MirrorFormats._write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication)
+            return
+        if not enabled:
+            # Tidying a table that has no mirror removes what was made for
+            # one while it had.  Where nothing was, which is every table
+            # that never had a mirror, there is nothing to remove and so
+            # nothing to claim.  A listing that fails is left to the removal
+            # to meet and report.
+            try:
+                if not has_live_files(super_table, table_name):
+                    return
+            except Exception:   # noqa: BLE001
+                pass
+        catalog, token, _ = publication
+        with catalog.mirror_storage_write(org, sup, table_name, token):
             MirrorFormats._write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication)
 
     @staticmethod
     def _write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication):
+        ask_before_change()
         if not enabled:
             try:
                 forget_live_files(super_table, table_name)
@@ -262,6 +319,7 @@ class MirrorFormats:
             if fmt not in enabled:
                 continue
             try:
+                ask_before_change()
                 write(super_table, table_name, simple_snapshot)
             except Exception as e:
                 logger.warning(f"[mirror] '{table_name}': the {fmt} mirror was not written: {e}")
@@ -271,6 +329,7 @@ class MirrorFormats:
                 if publication is None:
                     raise ValueError("A versioned Parquet mirror requires the native publication fence.")
                 catalog, token, path = publication
+                ask_before_change()
                 manifest_snapshot = simple_snapshot if settings.SUPERTABLE_MIRROR_LIVE_ROWS else live_snapshot(
                     super_table, table_name, native_snapshot, footers=known, verified=True,
                     source_footers=footers)

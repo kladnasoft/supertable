@@ -31,7 +31,7 @@ from supertable.legacy_columns import SYSTEM_COLUMNS
 from supertable.storage.storage_factory import get_storage
 from supertable.storage.storage_interface import StorageInterface
 from supertable.utils.profiler import Profiler, get_null_profiler
-from supertable.utils.schema import iter_arrow_arrays, iter_polars_types
+from supertable.utils.schema import frame_as_arrow, iter_arrow_arrays, iter_polars_types, polars_arrow_chunks
 from supertable.data_classes import PredInterval
 
 # Target row-group size for all Parquet writes.
@@ -2237,12 +2237,12 @@ def parquet_statistics_are_safe(frame: polars.DataFrame) -> bool:
             if frame.get_column(name).is_nan().any():
                 return False
         elif any(kind in floats for kind in iter_polars_types(dtype)):
-            column = frame.get_column(name).to_frame().to_arrow().column(0)
-            for values in iter_arrow_arrays(column):
-                if pa.types.is_float16(values.type):
-                    values = values.cast(pa.float32())
-                if pa.types.is_floating(values.type) and pc.any(pc.is_nan(values)).as_py():
-                    return False
+            for column in polars_arrow_chunks(frame.get_column(name)):
+                for values in iter_arrow_arrays(column):
+                    if pa.types.is_float16(values.type):
+                        values = values.cast(pa.float32())
+                    if pa.types.is_floating(values.type) and pc.any(pc.is_nan(values)).as_py():
+                        return False
     return True
 
 
@@ -2269,7 +2269,7 @@ def write_parquet_with_safe_statistics(frame, destination, compression_level, *,
     }
     if not statistics_safe:
         try:
-            table = frame.to_arrow()
+            table = frame_as_arrow(frame)
             bounded, unbounded = set(), set()
             dictionaries = set()
             for index, (name, column) in enumerate(zip(table.column_names, table.columns)):
@@ -2483,6 +2483,7 @@ def filter_stale_incoming_rows(
         dead_rowids=None,
         version_order=None,
         observe_keys=None,
+        saved_version_order=None,
 ) -> polars.DataFrame:
     """
     Remove rows from *incoming_df* that are stale or already present in existing data.
@@ -2659,30 +2660,96 @@ def filter_stale_incoming_rows(
             joined = keys.join(shown, on=overwrite_columns, how="inner", nulls_equal=True)
             if joined.height:
                 matched.append(joined)
+    # A delete compares in the table's order, as an upsert does
+    # (``data_writer._version_order``).  An incoming version that order does
+    # not hold, or an Enum declaration an upsert is refused for (one that is
+    # not the table's categories in their order, some of them left out), has
+    # no place to be compared in: a delete is refused for it where it meets
+    # a live version, with the words an upsert is refused with before it
+    # gets here.  (An Enum that adds categories to the order is the order
+    # this write compares in, and never gets here.)
+    contradicts = False
+    if (isinstance(comparison_type, polars.Enum) and isinstance(incoming_type, polars.Enum)
+            and comparison_type != incoming_type):
+        table_list, own_list = comparison_type.categories.to_list(), incoming_type.categories.to_list()
+        own_set = set(own_list)
+        contradicts = not (own_set <= set(table_list) and [c for c in table_list if c in own_set] == own_list)
+    # *saved_version_order*: the table's order as it stood before this
+    # write's Enum declaration added categories to it.  The longer list is
+    # recorded by the commit; a write that publishes nothing makes none, and
+    # must not decide by a place no record keeps (see below).  A row is
+    # stale "by the place" where its comparison sets a category the saved
+    # order lacks against another value: another declaration could have
+    # placed that category on the other side.  It is stale "by the order"
+    # where the comparison is of two values the saved order holds, of equal
+    # values, or of no incoming version: no place changes that.  A row is
+    # stale when one group of files holds a version not older than it, so it
+    # rests on no record only where every group that makes it stale does so
+    # by the place.
+    saved_type = polars.Enum(saved_version_order) if saved_version_order is not None else None
+    by_place: List[polars.Series] = []
+    by_order: List[polars.Series] = []
     for joined in matched:
         with p.span("newer_than.join_filter"):
             if invalid_version is not None and invalid_version in joined.columns and joined.get_column(invalid_version).any():
                 raise VersionNotComparable(
                     f"newer_than: a live version in column {original_version!r} is outside "
-                    "the table's Enum category list."
+                    "the table's Enum category list. Declare its category in an Enum that keeps the "
+                    "table's categories in their order, in a write that stores a row (a plain write, "
+                    "or a row that is new or newer), then repeat this write."
                 )
             # An incoming row is kept where the group has no version for its
             # key (every one of them NULL), or an older one.
             incoming = polars.col(newer_than_col)
             if comparison_type != incoming_type:
-                incoming = incoming.cast(polars.String).cast(comparison_type)
+                ordered = incoming.cast(polars.String).cast(comparison_type, strict=False)
+                if isinstance(comparison_type, polars.Enum):
+                    met = polars.col(greatest).is_not_null() & incoming.is_not_null()
+                    if joined.select((met & (ordered.is_null() | contradicts)).any()).item():
+                        raise VersionNotComparable(
+                            f"newer_than: column {original_version!r} uses an incompatible Enum category order. "
+                            "Include the existing categories in their saved order when adding categories."
+                            if contradicts else
+                            f"newer_than: an incoming version in column {original_version!r} is outside the "
+                            "table's Enum category list. Declare the new category in an Enum that preserves "
+                            "the saved order."
+                        )
+                incoming = ordered
             newer = _is_newer(
                 incoming, polars.col(greatest),
                 comparison_type, joined.schema[greatest],
                 column=original_version)
             kept = (polars.col(greatest).is_null() | newer).fill_null(False)
             stale.append(joined.filter(~kept).get_column(position))
+            if saved_type is not None:
+                version, there = polars.col(newer_than_col), polars.col(greatest)
+                unplaced = (version.cast(polars.String).cast(saved_type, strict=False).is_null()
+                            | there.cast(polars.String).cast(saved_type, strict=False).is_null())
+                placed_by_this_write = (
+                    version.is_not_null() & unplaced
+                    & (version.cast(polars.String) != there.cast(polars.String))
+                ).fill_null(False)
+                by_place.append(joined.filter(~kept & placed_by_this_write).get_column(position))
+                by_order.append(joined.filter(~kept & ~placed_by_this_write).get_column(position))
 
     if not stale:
         return original_df
     stale_rows = polars.concat(stale).unique()
     if stale_rows.len() == 0:
         return original_df
+    if by_place and stale_rows.len() == original_df.height and polars.concat(by_place).is_in(
+            polars.concat(by_order).implode()).not_().any():
+        # Every row is stale, so the write publishes nothing (an upsert stores
+        # no row, a delete makes no commit), and with it no record of where
+        # the new category stands; and a row is stale only by that place: a
+        # later declaration could place the category elsewhere, and the same
+        # version over the same row would then get in.
+        raise VersionNotComparable(
+            f"newer_than: column {original_version!r} declares an Enum category the table's order does not "
+            "hold yet, and a row of this write is stale only by where that declaration places it. The write "
+            "would publish nothing, and so record no place for the category. Declare the category in a write "
+            "that stores a row (a plain write, or a row that is new or newer), then repeat this one."
+        )
     return (
         original_df.with_row_index(position)
         .filter(~polars.col(position).is_in(stale_rows.implode()))
@@ -5043,6 +5110,7 @@ def resolve_overwrite_writes(
         version_order=None,
         unsafe_float_files: Collection[str] = (),
         verified_float_columns: Optional[Dict[str, list[str]]] = None,
+        saved_version_order=None,
 ) -> Tuple[polars.DataFrame, List[Tuple[str, int]]]:
     """Single-pass overwrite resolution: stale filtering + delete-vector pairs.
 
@@ -5210,6 +5278,7 @@ def resolve_overwrite_writes(
             dead_rowids=dead_rowids,
             version_order=version_order,
             observe_keys=observe_keys,
+            saved_version_order=saved_version_order,
         )
     else:
         filtered = incoming_df
@@ -5484,6 +5553,7 @@ def reclaim_fully_dead_files(
         profiler: Optional[Profiler] = None,
         named_by_this_write: Optional[polars.DataFrame] = None,
         names_are_true: bool = False,
+        keep: Optional[Callable[[frozenset], Collection[str]]] = None,
 ) -> Tuple[Set[str], Optional[str], Optional[polars.DataFrame]]:
     """Drop data files whose every physical row is in the deletion-vector.
 
@@ -5518,6 +5588,9 @@ def reclaim_fully_dead_files(
     And the pairs taken out of the vector are the ones of the row ids that
     left with a file, under whichever name: a pair that names a dropped file
     for a row another file holds stays, and that row stays hidden.
+
+    *keep* (optional) is given the files found fully dead and says which of
+    them stay all the same, with the pairs that hide their rows.
 
     Returns ``(sunset_files, new_tombstone_path, new_dv)``:
       - nothing fully dead → ``(set(), None, None)`` — caller keeps its current
@@ -5569,6 +5642,8 @@ def reclaim_fully_dead_files(
                 f"[reclaim] {len(with_a_live_row)} file(s) are named by as many pairs of the deletion "
                 f"vector as they have rows and hold a row it does not name; they are kept"
             )
+    if keep is not None and fully_dead:
+        fully_dead = fully_dead - set(keep(frozenset(fully_dead)))
     if not fully_dead:
         return set(), None, None
 
@@ -7246,6 +7321,113 @@ def remember_file_key_values(
         logging.debug(f"[key-values] not kept for {file}: {e}")
 
 
+# ---------------------------------------------------------------------------
+# The float key columns of older files that were read and hold no NaN
+# ---------------------------------------------------------------------------
+# A file without the current float statistics marker can carry float bounds
+# that leave finite rows out (a NaN in one page of a row group of several), so
+# a write keyed on a float column reads such a file whatever its bounds say.
+# The read shows whether the column holds a NaN.  Where it holds none the
+# bounds are right, and the write records that in the snapshot it publishes
+# (``VERIFIED_FLOAT_KEY_COLUMNS``): the writes after it trust those bounds.
+#
+# A write that publishes nothing recorded nothing.  A ``newer_than`` write
+# whose rows are all stale is one, and every such write read every such file
+# again, the whole table on each call, however often it was repeated.
+#
+# So what a read proved is kept by the process as well, like the key values
+# above: by the file's path and size, for as long as the process lives.  A
+# data file is immutable and its name is never used twice, so what was true of
+# a file stays true.  A later write of the process keyed on the column trusts
+# the file's bounds instead of reading it, and records the proof in the
+# snapshot it publishes, for the processes after it.  A process that has not
+# met a file reads it once, as before.
+#
+# Only ``DataWriter`` tells and asks, and it tells only what
+# ``resolve_overwrite_writes`` observed in a frame holding every row of the
+# file, dead rows included.  Least recently used files go first once more
+# than ``_PROVED_FLOAT_COLUMNS_MAX_FILES`` are kept; a file that went is read
+# again.
+
+_PROVED_FLOAT_COLUMNS_MAX_FILES = 65536
+
+
+class _ProvedFloatColumns:
+    """``(file path, file size) -> the float columns proved to hold no NaN``,
+    as a sorted tuple of folded names."""
+
+    __slots__ = ("_lock", "_entries")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: "OrderedDict[Tuple[str, int], Tuple[str, ...]]" = OrderedDict()
+
+    def get(self, file: str, file_size) -> Tuple[str, ...]:
+        key = (file, int(file_size or 0))
+        with self._lock:
+            known = self._entries.get(key)
+            if known is None:
+                return ()
+            self._entries.move_to_end(key)
+            return known
+
+    def add(self, file: str, file_size, columns) -> None:
+        key = (file, int(file_size or 0))
+        with self._lock:
+            known = self._entries.get(key, ())
+            if not all(column in known for column in columns):
+                self._entries[key] = tuple(sorted({*known, *columns}))
+            self._entries.move_to_end(key)
+            while len(self._entries) > _PROVED_FLOAT_COLUMNS_MAX_FILES:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_PROVED_FLOAT_COLUMNS = _ProvedFloatColumns()
+
+
+def _forget_float_proofs_after_fork():
+    # A parent thread may hold the old cache's lock indefinitely in the child.
+    global _PROVED_FLOAT_COLUMNS
+    _PROVED_FLOAT_COLUMNS = _ProvedFloatColumns()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_float_proofs_after_fork)
+
+
+def proved_float_columns(file: str, file_size) -> Tuple[str, ...]:
+    """The float columns of *file* this process has proved to hold no NaN
+    (folded names), or ``()``.  Never a reason for a write to fail: whatever
+    goes wrong here leaves the file unproved, which only means it is read."""
+    try:
+        return _PROVED_FLOAT_COLUMNS.get(file, file_size) if file else ()
+    except (TypeError, ValueError, OverflowError):
+        return ()
+
+
+def remember_proved_float_columns(proved: Dict[str, Collection[str]], resources) -> None:
+    """Keep, for the life of the process, the float columns *proved* names as
+    holding no NaN: ``file -> folded column names``, as
+    ``resolve_overwrite_writes`` observed them (*verified_float_columns*).
+    *resources* are the snapshot's, for each file's size.  Keeping is never a
+    reason for a write to fail."""
+    if not proved:
+        return
+    try:
+        for resource in resources or ():
+            if not isinstance(resource, dict):
+                continue
+            columns = proved.get(resource.get("file"))
+            if columns:
+                _PROVED_FLOAT_COLUMNS.add(resource["file"], resource.get("file_size"), columns)
+    except (TypeError, ValueError, OverflowError) as e:
+        logging.debug(f"[float-bounds] what was proved is not kept: {e}")
+
+
 class _IncomingKeyValues:
     """The distinct values of one key column of the incoming rows."""
 
@@ -8691,6 +8873,227 @@ def legacy_file_candidates(snapshot: Optional[Dict], stored_stats_df) -> frozens
                      if count is None or counts.get(by_file.get(file)) != count)
 
 
+#: Whether a legacy file holds two spellings of one system column that a
+#: read shows as two columns (set in one row, or of two types), by
+#: ``(storage, path, folded name)``: the file does not change, so it is read
+#: for this once a process (``files_kept_for_their_names``).
+_SPELLINGS_APART: "OrderedDict[Tuple[Any, str, str], bool]" = OrderedDict()
+#: A row id whose value under a spelling is set, by ``(storage, path,
+#: spelling)``: while the deletion vector does not hide it, the file holds a
+#: live value there, and is not read again to be told so.
+_LIVE_VALUE_AT: "OrderedDict[Tuple[Any, str, str], Any]" = OrderedDict()
+_SPELLINGS_APART_LOCK = threading.Lock()
+_SPELLINGS_APART_LIMIT = 65536
+
+
+def _remembered(cache: "OrderedDict", key, value=None, *, store: bool = False):
+    with _SPELLINGS_APART_LOCK:
+        if store:
+            cache[key] = value
+            while len(cache) > _SPELLINGS_APART_LIMIT:
+                cache.popitem(last=False)
+            return value
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        return None
+
+
+def _as_a_read_types_it(dtype):
+    """*dtype*, read by polars from a Parquet file, as DuckDB types that
+    column when a read compares two columns' types (``DESCRIBE``): a column
+    of no type is an INTEGER, categories are text, a duration is a BIGINT,
+    a timestamp is one type at milli- and microseconds and another at
+    nanoseconds, every zoned timestamp one type."""
+    base = dtype.base_type()
+    if dtype == polars.Null:
+        return polars.Int32
+    if base in (polars.Categorical, polars.Enum):
+        return polars.String
+    if base == polars.Duration:
+        return polars.Int64
+    if base == polars.Datetime:
+        if dtype.time_zone is not None:
+            return ("TIMESTAMP WITH TIME ZONE",)
+        return polars.Datetime("ns" if dtype.time_unit == "ns" else "us")
+    if base in (polars.List, polars.Array):
+        return ("LIST", _as_a_read_types_it(dtype.inner))
+    if base == polars.Struct:
+        return ("STRUCT", tuple((field.name, _as_a_read_types_it(field.dtype)) for field in dtype.fields))
+    return dtype
+
+
+def files_kept_for_their_names(snapshot: Optional[Dict], stored_stats_df, dead,
+                               combined_dv: Optional[polars.DataFrame] = None,
+                               profiler: Optional[Profiler] = None, *,
+                               incoming_suffixes=()) -> frozenset[str]:
+    """Of *dead*, the files a write that is about to drop them keeps.
+
+    A user column spelled as a case variant of a system column
+    (``__ROWID__``) is shown under a name that a read decides from every
+    file of the table holding such a spelling, in the snapshot's order
+    (``engine.legacy_columns.file_projections``): a column for each spelling
+    where a file holds two spellings of the column set in one row or of two
+    types, one column named by the first spelling met otherwise, and the
+    suffixes in the order the spellings are met.  Dropping a file can change
+    that, and a value of a row that stays is then shown under another name.
+    Such a file stays, hidden by the deletion vector as ``compact_tombstones``
+    keeps it; of several, the fewest that leave every value where it was.  A
+    file whose leaving moves no value of a row that stays leaves, as before.
+
+    The names are the statistics' (a file's footer where they do not tell
+    them).  A file is read only where the names cannot answer: whether its
+    two spellings of a column are set in one row (once a process), and
+    whether a value that would be shown under another name is in a row that
+    stays (*combined_dv* hides a row by its id).  Where a file cannot be
+    read, every file of *dead* that holds such a spelling stays.
+    """
+    from supertable.legacy_columns import is_suffixed_system_column, unused_spelling
+
+    candidates = legacy_file_candidates(snapshot, stored_stats_df)
+    if not candidates or not (dead or incoming_suffixes):
+        return frozenset()
+    # A perfectly ordinary file can occupy a suffix needed by another
+    # file. Include it in the layout comparison when reclaim might free it.
+    inspect = candidates.union(dead)
+    if incoming_suffixes:
+        # Even a modern file can already hold a literal suffix.
+        inspect = {r["file"] for r in snapshot["resources"] if r.get("file")}
+    order = [resource.get("file") for resource in (snapshot or {}).get("resources", ())
+             if isinstance(resource, dict) and resource.get("file") in inspect]
+    p = profiler or get_null_profiler()
+    # Until every name is known, any dead file might reserve a suffix.
+    dropped: Optional[List[str]] = None
+    try:
+        columns_of = {resource.get("file"): resource.get("columns")
+                      for resource in snapshot.get("resources", ()) if isinstance(resource, dict)}
+        by_file, layouts = ({}, []) if stored_stats_df is None or not stored_stats_df.height else \
+            stats_derived(stored_stats_df, ("column kinds",), lambda: _column_kinds(stored_stats_df))
+
+        def names_of(file: str) -> Tuple[str, ...]:
+            if file in by_file:
+                names = tuple(dict.fromkeys(_column_of_leaf(name, exact) or name.partition(".")[0]
+                                            for name, _, _, exact in layouts[by_file[file]]))
+                if columns_of.get(file) == len(names) + len(SYSTEM_COLUMNS):
+                    return names
+            footer = _read_footer_metadata(file, profiler=p)
+            if footer is None:
+                raise ValueError(f"the columns of {file} cannot be told")
+            return tuple(name for name in footer.schema.to_arrow_schema().names if name not in SYSTEM_COLUMNS)
+
+        names = {file: names_of(file) for file in order}
+        spelled = {file: [(position, name) for position, name in enumerate(names[file])
+                          if fold_column_name(name) in SYSTEM_COLUMNS]
+                   for file in order}
+        holders = [file for file in order if spelled[file]]
+        dropped = [file for file in order if file in dead and (
+            spelled[file] or any(map(is_suffixed_system_column, names[file])))]
+        if not dropped and not incoming_suffixes:
+            return frozenset()
+        # Names a suffix must not take: the columns of every file that stays.
+        every = {file: {fold_column_name(_column_of_leaf(name, exact) or name.partition(".")[0])
+                        for name, _, _, exact in layouts[n]} for file, n in by_file.items()}
+        every.update((file, {fold_column_name(name) for name in names[file]}) for file in order)
+
+        def taken_without(leaving: Set[str]) -> Set[str]:
+            return {name for file, held in every.items() if file not in leaving for name in held}
+
+        storage = getattr(_get_storage(), "endpoint", None)
+
+        def apart(file: str, folded: str) -> bool:
+            spellings = [name for _, name in spelled[file] if fold_column_name(name) == folded]
+            if len(spellings) < 2:
+                return False
+            key = (storage, file, folded)
+            known = _remembered(_SPELLINGS_APART, key)
+            if known is not None:
+                return known
+            frame = _read_parquet_safe(file, profiler=p, columns=spellings, must_exist=True)
+            if len({_as_a_read_types_it(frame.schema[name]) for name in spellings}) > 1:
+                answer = True
+            else:
+                answer = bool(frame.select(polars.sum_horizontal(
+                    [polars.col(name).is_not_null().cast(polars.Int32) for name in spellings]) > 1).to_series().any())
+            return _remembered(_SPELLINGS_APART, key, answer, store=True)
+
+        def shown(leaving: Set[str]) -> Dict[Tuple[str, int], str]:
+            # engine.legacy_columns.file_projections, for these spellings.
+            files = [file for file in holders if file not in leaving]
+            apart_columns = {folded for folded in SYSTEM_COLUMNS
+                             if any(apart(file, folded) for file in files)}
+            free = taken_without(leaving)
+            assigned: Dict[Tuple[str, ...], str] = {}
+            out: Dict[Tuple[str, int], str] = {}
+            for file in files:
+                first: Dict[str, int] = {}
+                for position, name in spelled[file]:
+                    folded = fold_column_name(name)
+                    if folded not in apart_columns and folded in first:
+                        out[(file, position)] = out[(file, first[folded])]
+                        continue
+                    first.setdefault(folded, position)
+                    key = (folded, name) if folded in apart_columns else (folded,)
+                    if key not in assigned:
+                        assigned[key] = unused_spelling(name, free)
+                    out[(file, position)] = assigned[key]
+            return out
+
+        dead_ids = (combined_dv.select(polars.col(ROWID_COL).cast(polars.Int64)).unique()
+                    if combined_dv is not None and combined_dv.height else None)
+        live: Dict[Tuple[str, str], bool] = {}
+
+        def has_a_live_value(file: str, name: str) -> bool:
+            if (file, name) in live:
+                return live[(file, name)]
+            key = (storage, file, name)
+            seen = _remembered(_LIVE_VALUE_AT, key)
+            if seen is not None and (dead_ids is None or not dead_ids.filter(
+                    polars.col(ROWID_COL) == seen).height):
+                live[(file, name)] = True
+                return True
+            # A file without row ids holds no row the vector hides.
+            frame = _read_parquet_safe(file, profiler=p, must_exist=True, columns=[name, ROWID_COL])
+            frame = frame.filter(polars.col(name).is_not_null())
+            if ROWID_COL in frame.columns:
+                frame = frame.select(polars.col(ROWID_COL).cast(polars.Int64))
+                if dead_ids is not None:
+                    frame = frame.join(dead_ids, on=ROWID_COL, how="anti")
+                if frame.height:
+                    _remembered(_LIVE_VALUE_AT, key, frame.item(0, 0), store=True)
+            live[(file, name)] = frame.height > 0
+            return live[(file, name)]
+
+        before = shown(set())
+        if incoming_suffixes:
+            assigned = {fold_column_name(alias) for alias in before.values()}
+            for name in incoming_suffixes:
+                if fold_column_name(name) in assigned:
+                    raise ValueError(f"Column {name!r} is already the displayed name of a legacy "
+                                     "column. Choose a different name to preserve existing values.")
+            return frozenset()
+
+        def moves(leaving: Set[str]) -> bool:
+            after = shown(leaving)
+            return any(before[place] != name and has_a_live_value(place[0], names[place[0]][place[1]])
+                       for place, name in after.items())
+
+        if not moves(set(dropped)):
+            return frozenset()
+        # The fewest: each in turn, the latest first, leaves if the others'
+        # leaving with it moves nothing.
+        leaving: Set[str] = set()
+        for file in reversed(dropped):
+            if not moves(leaving | {file}):
+                leaving.add(file)
+        return frozenset(file for file in dropped if file not in leaving)
+    except Exception as e:  # noqa: BLE001 - what cannot be told is kept
+        if incoming_suffixes:
+            raise ValueError(f"Cannot safely add a suffixed column to this legacy layout. {e}") from e
+        logging.warning(f"[reclaim] the files that decide how legacy columns are shown could not be "
+                        f"told; every such file this write empties is kept: {e}")
+        return frozenset(dead if dropped is None else dropped)
+
+
 def recorded_file_column_names(stats) -> frozenset[str]:
     """Names to reserve when exposing legacy physical columns under suffixes."""
     if stats is None or not stats.height:
@@ -8838,6 +9241,30 @@ def columns_of_dates_and_zones(
         return dates, frozenset(with_zone), frozenset(not_recorded - with_zone)
     except Exception:
         return None                      # a file the statistics do not describe
+
+
+def columns_held(file_keys: List[str], stored_stats_df: Optional[polars.DataFrame]):
+    """Names present in the scan, and the subset known to be plain scalars
+    with no temporal type in *any* of the file layouts. Never take the last
+    published schema as proof of the types in older files."""
+    if not file_keys or stored_stats_df is None or stored_stats_df.height == 0:
+        return None, frozenset()
+    try:
+        of_file, kinds = stats_derived(
+            stored_stats_df, ("column kinds",), lambda: _column_kinds(stored_stats_df))
+        held, uncertain = set(), set()
+        for n in {of_file[fk] for fk in file_keys}:
+            for name, _physical, _logical, exact in kinds[n]:
+                column = _column_of_leaf(name, exact)
+                if column is None:
+                    return None, frozenset()
+                folded = fold_column_name(column)
+                held.add(folded)
+                if exact not in {"INT32", "INT64", "BOOLEAN", "FLOAT", "DOUBLE", "BYTE_ARRAY STRING"}:
+                    uncertain.add(folded)
+        return frozenset(held), frozenset(held - uncertain)
+    except Exception:
+        return None, frozenset()
 
 
 #: From how many kinds of one column on the order of the files can decide the
@@ -9680,8 +10107,9 @@ def compact_tombstones(
     are anti-joined out and the survivors written to a new file; the original
     is sunset. Survivors keep their original ``__rowid__`` (no remapping).
 
-    After this call the caller clears the tombstone pointer, for the rows that
-    were taken out: they no longer exist on disk.
+    The caller clears the pointer only when no pairs remain. Older snapshots
+    can still reference the original files. Where removal could change legacy
+    column names, the current snapshot keeps the file and its deletion pairs.
 
     *left_out* (optional) takes the pairs of the vector that were NOT taken
     out, as ``(__file__, __rowid__)`` frames: a pair that names a file the
@@ -9727,7 +10155,8 @@ def compact_tombstones(
     # row-ids with ``tombstone_df.filter(col(__file__) == file_path)`` inside
     # the loop re-scans the WHOLE vector per file — O(vector x files), and the
     # vector runs to ``MAX_TOMBSTONE_ROWS`` (1 M by default) while ``compact()``
-    # always drains it in full.  One ``partition_by`` is O(vector) total.
+    # processes the full vector, even when some pairs must be kept.
+    # One ``partition_by`` is O(vector) total.
     # ``include_key=False`` keeps the (wide, repeated) path column out of the
     # partitions; each partition is therefore already the single ``__rowid__``
     # column the anti-join needs.
@@ -9800,8 +10229,11 @@ def compact_tombstones(
             continue
 
         legacy_spellings = _legacy_system_spellings(existing_df.columns)
-        if legacy_spellings and (kept_df.is_empty() or len(legacy_spellings) > len({
-                fold_column_name(name) for name in legacy_spellings})):
+        from supertable.legacy_columns import is_suffixed_system_column
+
+        reserves_suffix = kept_df.is_empty() and any(map(is_suffixed_system_column, existing_df.columns))
+        if reserves_suffix or (legacy_spellings and (kept_df.is_empty() or len(legacy_spellings) > len({
+                fold_column_name(name) for name in legacy_spellings}))):
             # Dropping the file or an overlapping row can change the suffix
             # assigned to a legacy user column across the entire table.
             # Keep its original file and the vector that hides its dead rows.

@@ -85,8 +85,13 @@ THREE_STEPS = ["GET lock:leaf:doc:orders", "EVALSHA meta:leaf:doc:orders", "EVAL
 LOCK_KEYS = "lock:leaf:doc:orders meta:deletion-intent meta:deletion-intent:table:orders"
 ACQUIRE_LOCK = f"EVALSHA {LOCK_KEYS}"
 AFTER_THE_COMMIT = f"EVALSHA {LOCK_KEYS} schema:doc:orders meta:table_names meta:mirrors"
-MIRROR_CLAIM = f"EVAL {LOCK_KEYS} meta:deletion-intent:workers"
-MIRROR_RELEASE = "EVAL meta:deletion-intent:workers"
+# A mirror step claims the table's storage, with the schema.  A write to a
+# lake this process last saw without a mirror sends the schema as it did, and
+# when it finds a mirror on, asks for the claim by itself.  Either way it is
+# given up with the lock, in the lock's round trip.
+MIRROR_CLAIM = f"EVALSHA {LOCK_KEYS} meta:deletion-intent:workers"
+AFTER_THE_COMMIT_MIRRORED = f"{AFTER_THE_COMMIT} meta:deletion-intent:workers"
+UNLOCK_AND_RELEASE = "EVALSHA lock:leaf:doc:orders meta:deletion-intent:workers"
 
 # The access check: is the role store initialised, the role's id and its
 # document, and is the lake read-only, in one script sent as a read.
@@ -493,10 +498,13 @@ def test_the_same_writes_both_ways_leave_the_same_everything(hermetic_fakeredis,
     # ten round trips fewer on a table that exists, eleven on the write that
     # creates it (three of them the entry of an empty table and the two
     # reads of its snapshot, which a first write no longer makes), six on a
-    # compaction (which opens its table as it did)
+    # compaction (which opens its table as it did), and eleven on a mirrored
+    # write once this process knows the lake is mirrored: the claim on the
+    # mirror's storage then comes with the schema instead of by itself
     fewer = {after["step"]: before["trips"] - after["trips"] for before, after in zip(was, now)}
     assert fewer.pop("the first write") == 11
     assert fewer.pop("a compaction") == 6
+    assert [fewer.pop(step) for step in ("an upsert", "a delete")] == [11, 11]
     assert set(fewer.values()) == {10}
 
 
@@ -689,12 +697,20 @@ def test_the_formats_read_after_the_commit_are_the_ones_mirrored_to(lake):
     _result, trips = lake.write(_rows(3))
 
     assert trips.count("GET meta:mirrors") == 0, "no read of its own: it came with the two writes"
-    assert trips[-4:-1] == [AFTER_THE_COMMIT, MIRROR_CLAIM, MIRROR_RELEASE]
+    assert trips[-3:] == [AFTER_THE_COMMIT, MIRROR_CLAIM, UNLOCK_AND_RELEASE]
     assert len(lake.mirrored()) == 2, "both files of the table are in the mirror"
 
+    # a mirrored write goes to Redis as often as one that is not
+    _result, trips = lake.write(_rows(6))
+    assert trips == APPEND[:-2] + [AFTER_THE_COMMIT_MIRRORED, UNLOCK_AND_RELEASE]
+    assert len(lake.mirrored()) == 3
+
     MirrorFormats.set_with_lock(lake.super_table, [])
-    lake.write(_rows(6))
-    assert len(lake.mirrored()) == 2, "switched off: the mirror is left as it was"
+    _result, trips = lake.write(_rows(9))
+    assert trips[-2:] == [AFTER_THE_COMMIT_MIRRORED, "EVALSHA lock:leaf:doc:orders"], "nothing was claimed"
+    _result, trips = lake.write(_rows(12))
+    assert trips == APPEND
+    assert len(lake.mirrored()) == 3, "switched off: the mirror is left as it was"
 
 
 def test_a_bookkeeping_trip_that_fails_does_not_fail_the_write_or_its_mirror(lake):
@@ -708,8 +724,8 @@ def test_a_bookkeeping_trip_that_fails_does_not_fail_the_write_or_its_mirror(lak
 
     lake.state["fail"] = None
     assert result[2] == 3
-    assert trips[-6:] == [AFTER_THE_COMMIT, AFTER_THE_COMMIT, "GET meta:mirrors",
-                          MIRROR_CLAIM, MIRROR_RELEASE, "EVALSHA lock:leaf:doc:orders"]
+    assert trips[-5:] == [AFTER_THE_COMMIT, AFTER_THE_COMMIT, "GET meta:mirrors",
+                          MIRROR_CLAIM, UNLOCK_AND_RELEASE]
     assert len(lake.mirrored()) == 2
     assert lake.read() == _expected(range(6))
 

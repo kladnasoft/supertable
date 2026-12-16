@@ -76,7 +76,7 @@ For a non-admin reader, an absent matching table entry denies access. `columns=[
 
 A stored legacy list of table names is accepted by access checks as unrestricted row/column entries, but new role creation should use the dictionary form shown above.
 
-Current role policies preserve the spelling of column grants, exclusions, filter keys and filter references. Legacy policies resolve a padded grant or filter identifier against the snapshot they read. The exact column wins when present. A trimmed spelling can bind when the complete snapshot has that column and lacks the padded form. Exclusions keep their exact spellings. A padded wildcard cannot grant access to all columns. Saving the table policy with `RoleManager.update_role` records its exact spellings.
+Current role policies preserve the spelling of column grants, exclusions, filter keys and filter references. Legacy policies resolve a padded grant or filter identifier against the snapshot they read. The exact column wins when present. A trimmed spelling can bind when the complete snapshot has that column and lacks the padded form. Exclusions keep their exact spellings. A padded wildcard cannot grant access to all columns. Saving the table policy with `RoleManager.update_role` records its exact spellings. Only a table the query reads is resolved this way: the name of a CTE is no table and has no snapshot, so a query with a CTE is read under a legacy role whose `"*"` entry has a padded name as the same query without the CTE is (it used to be refused with "Cannot establish the snapshot for this legacy role policy").
 
 ### Administrative read behavior
 

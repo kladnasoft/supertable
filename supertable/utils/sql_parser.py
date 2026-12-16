@@ -786,6 +786,11 @@ class SQLParser:
     def quantified_operands(self):
         return self._reading.quantified_operands if self._reading is not None else ()
 
+    def quantified_sides(self):
+        """For each of ``quantified_operands``, what DuckDB's reading says of
+        its two sides without binding the query (``engine_reading``)."""
+        return self._reading.quantified_sides if self._reading is not None else ()
+
     def _engine_reads(self, scopes, found) -> List[bool]:
         """Accept only bounds that collectively cover each executed SELECT."""
         if self._dialect != "duckdb":
@@ -1464,6 +1469,22 @@ class SQLParser:
     def makes_date(self) -> bool:
         """Whether DuckDB's query tree produces a DATE expression."""
         return bool(getattr(getattr(self, "_reading", None), "makes_date", False))
+
+    def distinct_beside_or(self) -> bool:
+        """Whether the query holds an IS [NOT] DISTINCT FROM comparison and
+        an OR, a NOT or a WITH query, as the engine reads it: what DuckDB can
+        decide wrongly from a column's bounds (``engine_reading``).
+
+        A parser that has no reading of the engine's asks for it here: the
+        statement that runs is written from that reading, and a text the
+        engine does not read is refused, not run."""
+        reading = getattr(self, "_reading", None)
+        if reading is None:
+            try:
+                reading = _engine_reading.engine_reading(self.original_query)
+            except Exception:
+                return False
+        return bool(getattr(reading, "distinct_beside_or", True))
 
     def counts_rows_only(self) -> bool:
         return bool(getattr(getattr(self, "_reading", None), "counts_rows_only", False))

@@ -19,6 +19,7 @@ import hashlib
 from typing import Any, Dict, List, Set, Tuple
 
 from supertable.config.defaults import logger
+from supertable.storage.storage_interface import ask_before_change
 
 
 def _binary_copy_if_possible(storage, src_path: str, dst_path: str) -> bool:
@@ -171,6 +172,7 @@ def write_parquet_table(super_table, table_name: str, simple_snapshot: Dict[str,
                         continue
             if not already_present:
                 new_destinations.append(destination)
+            ask_before_change()
             if not _binary_copy_if_possible(storage, source, destination):
                 raise RuntimeError(f"Failed to copy data file into Parquet mirror: {source}")
     except BaseException:
@@ -179,6 +181,8 @@ def write_parquet_table(super_table, table_name: str, simple_snapshot: Dict[str,
         raise
 
     to_remove = sorted(prev_paths - current)
+    if to_remove:
+        ask_before_change()
     left = [rel for rel in to_remove if not _remove_copy(storage, os.path.join(base, rel))]
 
     if left:

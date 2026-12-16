@@ -1156,8 +1156,19 @@ def _empty_relation_select(
         matching = names.get(name, [])
         if not matching:
             continue
+        if name in matching and name in (ROWID_COL, TIMESTAMP_COL):
+            # Another spelling of a system column is a legacy user column:
+            # only its files show it, under a suffix.
+            matching = [name]
         if len(matching) > 1:
-            raise ValueError(f"column {name!r} has ambiguous spellings in the empty table schema: {matching}")
+            # Spellings of one type are one column, as in a read of files,
+            # shown as the schema spells it first.
+            try:
+                kinds = {duckdb_type_for_polars(declared[spelled], strict=True) for spelled in matching}
+            except ValueError:
+                kinds = set()
+            if len(kinds) != 1:
+                raise ValueError(f"column {name!r} has ambiguous spellings in the empty table schema: {matching}")
         column = matching[0]
         try:
             kind = duckdb_type_for_polars(declared[column], strict=True)
@@ -1360,8 +1371,8 @@ def rewrite_query_with_hashed_tables(
     DuckDB writes its own reading back with the authorized view names.
     For unnamed outputs containing stored-table subqueries, the original
     text preserves DuckDB's output names and SELECT binding. In that case
-    the caller supplies ``original_relations`` and binds those names in a
-    private database before running the statement.
+    the caller supplies ``original_relations`` and binds those names for
+    this read alone before running the statement.
 
       * The reading that runs is judged where it is taken, by the read
         gate's rules: one SELECT, no table function but a row generator, no
@@ -1416,8 +1427,8 @@ def rewrite_query_with_hashed_tables(
     if reading.original_relations and original_relations is not None:
         for table, name in zip(reading.tables, names):
             if not table.is_cte:
-                # Aliases of the same stored table have the same complete,
-                # authorized relation in the private database.
+                # Aliases of the same stored table have the same authorized
+                # relation, showing what any of them asks for.
                 original_relations.setdefault((table.schema, table.name), name)
         return reading.template
     return reading.write(names)
@@ -2623,6 +2634,25 @@ def _row_filter_columns_cached(clause: str) -> Optional[tuple]:
         seen.add(folded)
         out.append(name)
     return tuple(out)
+
+
+@lru_cache(maxsize=512)
+def row_filter_names(where_clause: str) -> Optional[frozenset]:
+    """Every identifier a row-filter predicate holds, or ``None``.
+
+    ``None`` is for a predicate that can bind a column it does not name
+    (``*``, ``COLUMNS(...)``, a subquery) and for one that does not parse.
+    A struct's own name and a qualifier are in the answer, which
+    ``row_filter_columns`` leaves out, so no name the predicate binds is
+    missing from it.
+    """
+    try:
+        tree = sqlglot.parse_one(where_clause, read="duckdb")
+    except Exception:
+        return None
+    if tree is None or tree.find(exp.Star, exp.Columns, exp.Select, exp.Subquery) is not None:
+        return None
+    return frozenset(identifier.name for identifier in tree.find_all(exp.Identifier) if identifier.name)
 
 
 def widen_projection_for_row_filter(

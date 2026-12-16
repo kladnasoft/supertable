@@ -443,6 +443,7 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
     # Before the commit that names them.  A write that stops here has copied
     # files no commit names; they are written over when it is tried again.
     for name, file in to_add:
+        mirror_common.ask_before_change()
         if not _binary_copy_if_possible(storage, file.source, os.path.join(files_dir, name)):
             raise RuntimeError(f"Failed to copy data file into Delta table dir: {file.source}")
 

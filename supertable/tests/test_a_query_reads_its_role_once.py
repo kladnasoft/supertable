@@ -17,7 +17,7 @@ script, a read that failed.
 The comparison is with ``restrict_read_access`` as it was, kept in this file
 word for word.  For every state the role store, the name index and the role's
 document can be in, and every table and column a query can ask for, the check
-must return the views it returned or raise what it raised, log what it logged,
+must preserve the physical table views and errors, log what it logged,
 and leave in Redis what it left.  Two fake Redis servers are given the same
 content, the old check runs on one and the new on the other; the servers, the
 lake and the states are those of ``test_an_access_check_reads_redis_once.py``.
@@ -370,7 +370,13 @@ def _same(caplog, content, role_name, request, label=""):
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         ran.was = _as_it_was(ran.old, caplog, role_name, request)
         ran.now = _now(ran.new, caplog, role_name, request)
-    assert ran.now[0] == ran.was[0], label
+    expected = ran.was[0]
+    if request == "a table and a name that is no table" and expected[0] == "returned":
+        # The old wildcard policy built a view for the CTE "recent" (alias r).
+        # Only orders (alias o) is a physical table in this request. Require
+        # exactly its previous restrictions and no view for the CTE.
+        expected = ("returned", {k: v for k, v in expected[1].items() if k != "r"})
+    assert ran.now[0] == expected, label
     logged = ran.now[1]
     ran.read_refused = bool(logged) and logged[0][0] == "ERROR" and logged[0][1].startswith(READ_REFUSED)
     assert (logged[1:] if ran.read_refused else logged) == ran.was[1], label
@@ -408,6 +414,8 @@ def test_the_lake_gives_a_reader_one_column_and_refuses_the_rest(caplog):
 def test_every_reader_document_is_judged_as_it_was(caplog, reader, request_):
     ran = _same(caplog, _build(READERS[reader]), "analyst", request_)
 
+    if request_ == "a table and a name that is no table" and reader == "every table, two columns":
+        assert ran.now[0] == ("returned", {"o": (["id", "amount"], "")})
     assert ran.new.trips == [THE_ROLE_READ]
     assert [trip[0] for trip in ran.old.trips] == FOUR
 

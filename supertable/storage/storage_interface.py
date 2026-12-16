@@ -1,7 +1,8 @@
 # route: supertable.storage.storage_interface
 import abc
 import json
-from typing import Any, Dict, Iterator, List, Optional
+from contextvars import ContextVar
+from typing import Any, Callable, Dict, Iterator, List, Optional
 import pyarrow as pa
 
 from supertable.utils.helper import fold_column_name
@@ -18,6 +19,21 @@ def json_text(data: Any) -> str:
     and the handling of non-finite numbers are as they were.
     """
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+#: What work that runs under a storage claim (a drop, a mirror step: see
+#: ``RedisCatalog.storage_claim``) has asked before each change it makes: a
+#: call that raises once the claim is no longer surely the worker's.  Set for
+#: the thread that does the work, and ``None`` for everything else, which is
+#: asked nothing.
+before_change: ContextVar[Optional[Callable[[], None]]] = ContextVar("supertable_before_change", default=None)
+
+
+def ask_before_change() -> None:
+    """Raise what the work's claim raises when the work must stop here."""
+    ask = before_change.get()
+    if ask is not None:
+        ask()
 
 
 class StorageInterface(abc.ABC):
@@ -139,10 +155,16 @@ class StorageInterface(abc.ABC):
         # ``path`` itself: an exact object when a key and a prefix collide on
         # a flat namespace, or — on a local filesystem — the directory tree
         # that is now empty.  Either way it must go.
-        if self.exists(path) and self._delete_if_present(path) and removed == 0:
+        if self.exists(path) and self._remove_emptied_folder(path) and removed == 0:
             removed = 1
 
         return removed
+
+    def _remove_emptied_folder(self, path: str) -> bool:
+        """``delete_tree``'s last step: *path* itself, once every object
+        listed beneath it is removed.  A backend whose folders are things of
+        their own (a disk) removes only what is empty here."""
+        return self._delete_if_present(path)
 
     def _iter_tree_keys(self, path: str) -> Iterator[str]:
         """Yield every object key beneath *path*, as logical (un-prefixed) paths."""
@@ -160,7 +182,13 @@ class StorageInterface(abc.ABC):
                     yield full
 
     def _delete_if_present(self, path: str) -> bool:
-        """``delete(path)``, tolerating only "it was already gone"."""
+        """``delete(path)``, tolerating only "it was already gone".
+
+        A drop asks first (``before_change``).  A worker stopped for longer
+        than its claim lasts goes on to find the folder another's: what is
+        under it then is not this worker's to remove.
+        """
+        ask_before_change()
         try:
             self.delete(path)
             return True

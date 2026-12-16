@@ -720,6 +720,7 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
     # used to be named where it lies in the table's own folder, which the
     # table deletes it from when it is done with it.
     for name, file in taken.new:
+        mirror_common.ask_before_change()
         if not _binary_copy_if_possible(storage, file.source, os.path.join(data_dir, name)):
             raise RuntimeError(f"Failed to copy data file into Iceberg table dir: {file.source}")
 
@@ -858,6 +859,7 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
     mirror_common.put_whole(storage, os.path.join(metadata_dir, _HINT), str(version).encode("utf-8"))
 
     # Convenience pointer (keep previous behavior, but point to the standard metadata)
+    mirror_common.ask_before_change()
     storage.write_json(
         os.path.join(base, "latest.json"),
         {

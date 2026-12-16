@@ -48,15 +48,24 @@ from supertable.simple_table import (
     schema_is_of_the_files,
 )
 from supertable.utils.helper import columns_read_as_one, fold_column_name
-from supertable.legacy_columns import names_need_attention, warn_legacy_share_columns, warn_legacy_writer
-from supertable.utils.schema import iter_arrow_arrays, iter_arrow_types, iter_polars_types
+from supertable.legacy_columns import is_suffixed_system_column, names_need_attention, warn_legacy_share_columns, warn_legacy_writer
+from supertable.utils.schema import (
+    frame_as_arrow,
+    iter_arrow_arrays,
+    iter_arrow_types,
+    iter_polars_types,
+    polars_arrow_chunks,
+)
 from supertable.utils.arrow_maps import _holds_a_map, _list_of, _maps_as_lists, _without_maps  # noqa: F401
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.processing import (
     ROWID_COL,
+    TOMBSTONE_FILE_COL,
     SAFE_FLOAT_STATISTICS,
     VERIFIED_FLOAT_KEY_COLUMNS,
+    proved_float_columns,
+    remember_proved_float_columns,
     TIMESTAMP_COL,
     load_tombstone_parts,
     tombstone_parts,
@@ -74,6 +83,7 @@ from supertable.processing import (
     mark_the_vector,
     statistics_are_to_be_filled,
     legacy_file_candidates,
+    files_kept_for_their_names,
     record_files_not_described,
     build_stats_file,
     extract_stats_rows,
@@ -181,7 +191,7 @@ def _operation_fingerprint(kind, options, frame=None):
                 logical[name] = target
         if logical:
             frame = frame.with_columns(polars.selectors.by_name(name).cast(dtype) for name, dtype in logical.items())
-        table = frame.rechunk().to_arrow()
+        table = frame_as_arrow(frame.rechunk())
 
         class DigestStream(io.RawIOBase):
             def writable(self):
@@ -243,6 +253,176 @@ def _arrow_input(data):
     return data
 
 
+def _storage_type(arrow_type):
+    """*arrow_type* with every extension type in it as its storage type."""
+    types = pa.types
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        return _storage_type(arrow_type.storage_type)
+    if types.is_dictionary(arrow_type):
+        value = _storage_type(arrow_type.value_type)
+        if isinstance(arrow_type.value_type, pa.BaseExtensionType):
+            if types.is_string(value) or types.is_large_string(value):
+                return value
+            if getattr(types, "is_string_view", lambda _: False)(value):
+                return pa.large_string()
+            if getattr(types, "is_binary_view", lambda _: False)(value):
+                return pa.large_binary()
+        return pa.dictionary(arrow_type.index_type, value, ordered=arrow_type.ordered)
+    if types.is_map(arrow_type):
+        key, item = arrow_type.key_field, arrow_type.item_field
+        return pa.map_(key.with_type(_storage_type(key.type)), item.with_type(_storage_type(item.type)),
+                       keys_sorted=arrow_type.keys_sorted)
+    if types.is_struct(arrow_type):
+        fields = [arrow_type.field(at) for at in range(arrow_type.num_fields)]
+        return pa.struct([field.with_type(_storage_type(field.type)) for field in fields])
+    if types.is_fixed_size_list(arrow_type) or types.is_large_list(arrow_type) or types.is_list(arrow_type):
+        value = arrow_type.value_field
+        return _list_of(arrow_type)(value.with_type(_storage_type(value.type)))
+    if arrow_type.num_fields:
+        # In particular, casting a list view containing an extension map
+        # can terminate the process inside Arrow's child validation.
+        raise ValueError(f"Unsupported Arrow container {arrow_type} around an extension type. "
+                         "Convert the column to an ordinary list or struct before writing.")
+    return arrow_type
+
+
+def _holds_an_extension(arrow_type):
+    """Whether an Arrow extension type is in *arrow_type* (a flat type is asked one question)."""
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        return True
+    if not arrow_type.num_fields and not pa.types.is_dictionary(arrow_type):
+        return False
+    if pa.types.is_dictionary(arrow_type):
+        return _holds_an_extension(arrow_type.value_type)
+    return any(_holds_an_extension(arrow_type.field(i).type) for i in range(arrow_type.num_fields))
+
+
+def _storage_array(array, target):
+    """Preserve all buffers of extension storage, including view data.
+
+    Arrow casts through an extension can silently lose the external
+    buffers of string_view and binary_view. Strip each wrapper at its
+    own level and rebuild only containers whose children changed.
+    """
+    while isinstance(array, pa.ExtensionArray):
+        array = array.storage
+    if array.type == target:
+        return array
+    if pa.types.is_dictionary(array.type):
+        if pa.types.is_dictionary(target):
+            values = _storage_array(array.dictionary, target.value_type)
+            return pa.DictionaryArray.from_arrays(array.indices, values, ordered=target.ordered)
+        # Preserve text, rather than introducing a categorical column.
+        # take has no view kernel, so convert the bare values first.
+        values = array.dictionary
+        while isinstance(values, pa.ExtensionArray):
+            values = values.storage
+        return pc.take(values if values.type == target else values.cast(target), array.indices)
+    if pa.types.is_struct(target):
+        # A sliced struct's fields already include its offset.
+        return pa.StructArray.from_arrays(
+            [_storage_array(array.field(i), field.type) for i, field in enumerate(target)],
+            fields=list(target), mask=array.is_null() if array.null_count else None)
+    if pa.types.is_map(target) or _list_of(target) is not None:
+        # List and map values are unsliced. Keep offsets and validity.
+        child = _storage_array(array.values, target.field(0).type)
+        return pa.Array.from_buffers(target, len(array), array.buffers()[:target.num_buffers],
+                                     children=[child], null_count=array.null_count, offset=array.offset)
+    raise ValueError(f"Cannot preserve Arrow type {array.type} as {target}.")
+
+
+def _storage_column(column):
+    if not _holds_an_extension(column.type):
+        return column
+    target = _storage_type(column.type)
+    return pa.chunked_array([_storage_array(chunk, target) for chunk in column.chunks], type=target)
+
+
+def _extensions_as_storage(data):
+    """An Arrow table or record batch with every column of an extension type
+    (``pa.opaque``, ``arrow.uuid``, a registered ``pa.ExtensionType``), and
+    every such type inside a list, a struct, a map or a dictionary, as its
+    storage type.
+
+    An extension type is a name over a storage type, and polars loads the
+    storage.  The checks made of an Arrow table before polars has it look at
+    types: under the name they saw no seconds, no time of day and no map, so
+    ``timestamp[s]`` 2^63-1 was stored as -1 s, a time of day past 24:00 as
+    NULL and a NULL map as an empty one, where the same column without the
+    name is refused or kept.  pyarrow gives the storage of what it is handed
+    (the values are not copied), and everything after sees the column polars
+    was going to load.  A table without an extension type is asked nothing
+    but its types.
+    """
+    schema = data.schema
+    if not any(map(_holds_an_extension, schema.types)):
+        return data
+    table = data if isinstance(data, pa.Table) else pa.Table.from_batches([data])
+    try:
+        columns = [_storage_column(column) for column in table.columns]
+        fields = [field.with_type(column.type) for field, column in zip(schema, columns)]
+        return pa.Table.from_arrays(columns, schema=pa.schema(fields, metadata=schema.metadata))
+    except pa.ArrowException as refused:
+        raise ValueError(
+            f"The frame holds an Arrow extension type that cannot be taken as its storage type "
+            f"({str(refused)[:200]}). Cast the column to its storage type before writing it."
+        ) from None
+
+
+_POLARS_EXTENSION = getattr(polars, "BaseExtension", None)
+
+
+def _polars_storage(expr, dtype):
+    """*expr* with every polars extension type of *dtype* as its storage
+    type, or ``None`` when *dtype* has none."""
+    if isinstance(dtype, _POLARS_EXTENSION):
+        storage = expr.ext.storage()
+        inner = _polars_storage(storage, dtype.ext_storage())
+        return storage if inner is None else inner
+    if isinstance(dtype, (polars.List, polars.Array)):
+        inner = _polars_storage(polars.element(), dtype.inner)
+        if inner is None:
+            return None
+        if isinstance(dtype, polars.List):
+            return expr.list.eval(inner)
+        # By a list: ``arr.eval`` cannot give a Date of an extension type (polars 1.40.1 panics).
+        return expr.arr.to_list().list.eval(inner).list.to_array(dtype.size)
+    if isinstance(dtype, polars.Struct):
+        fields = [(field.name, _polars_storage(polars.field(field.name), field.dtype)) for field in dtype.fields]
+        fields = [inner.alias(name) for name, inner in fields if inner is not None]
+        return expr.struct.with_fields(fields) if fields else None
+    return None
+
+
+def _polars_extensions_as_storage(frame, schema):
+    """*frame* with every polars extension type in it (``polars.Extension``:
+    what ``ext.to`` makes, and what polars loads an Arrow extension type as
+    when it is registered or told to) as its storage type.
+
+    The writer's checks of a frame look at its types, and saw none under an
+    extension: a date the engine reads as infinity, a time of day finer than
+    a microsecond and a 128-bit whole number were stored unchecked.  The
+    files held the storage type already; now the frame does.  A frame
+    without an extension type is asked nothing but its types (*schema*).
+    """
+    if _POLARS_EXTENSION is None:
+        return frame
+    for name, dtype in schema.items():
+        if not isinstance(dtype, (_POLARS_EXTENSION, polars.List, polars.Array, polars.Struct)):
+            continue                                   # a flat type is asked one question
+        if not any(isinstance(kind, _POLARS_EXTENSION) for kind in iter_polars_types(dtype)):
+            continue
+        try:
+            storage = frame.get_column(name).to_frame().select(_polars_storage(polars.nth(0), dtype)).to_series()
+        except BaseException as e:
+            # What polars cannot give as its storage is handed on as it is.
+            if type(e).__name__ != "PanicException" and not isinstance(e, polars.exceptions.PolarsError):
+                raise
+            continue
+        frame = frame.with_columns(storage.alias(name))
+    return frame
+
+
 _INT64_EDGE = 2 ** 63 - 1
 _MILLISECOND_LIMIT = _INT64_EDGE // 1_000
 _CLOCK_UNITS = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
@@ -271,11 +451,11 @@ def _saved_text_order(dtype):
     return None
 
 
-def _version_order(snapshot, frame, column):
+def _version_order(snapshot, frame, column, delete_only=False):
     """Keep the order first established for each textual column in the snapshot."""
     orders = snapshot.get(_VERSION_ORDERS) or {}
     changes = {}
-    order = None
+    order = saved = None
     active_key = fold_column_name(column) if column is not None else None
     # Older snapshots have a schema but no version_orders. Capture its
     # declarations before an append or compaction can replace the schema.
@@ -296,6 +476,8 @@ def _version_order(snapshot, frame, column):
 
     incoming_schema = frame.schema if frame is not None else {}
     for name, incoming in incoming_schema.items():
+        if delete_only and name != column:
+            continue
         if not _is_text_version(incoming):
             continue
         key = fold_column_name(name)
@@ -305,8 +487,10 @@ def _version_order(snapshot, frame, column):
             old = set(declaration)
             new = set(categories)
             if old <= new and [item for item in categories if item in old] == declaration:
+                if name == column:
+                    saved = declaration
                 declaration = categories
-            elif name == column and (
+            elif name == column and not delete_only and (
                 not new <= old or [item for item in declaration if item in new] != categories
             ):
                 raise VersionNotComparable(
@@ -316,16 +500,16 @@ def _version_order(snapshot, frame, column):
         if key not in orders or declaration != orders[key]:
             changes[key] = declaration
         if name == column:
-            order = _checked_version_order(frame, column, incoming, declaration)
-    return order, {**orders, **changes} if changes else None
+            order = _checked_version_order(frame, column, incoming, declaration, delete_only)
+    return order, {**orders, **changes} if changes else None, saved
 
 
-def _checked_version_order(frame, column, incoming, declaration):
+def _checked_version_order(frame, column, incoming, declaration, delete_only=False):
     if declaration == "lexical":
         return polars.String
     if isinstance(declaration, list) and all(isinstance(item, str) for item in declaration):
         order = polars.Enum(declaration)
-        if incoming != order:
+        if incoming != order and not delete_only:
             values = frame.get_column(column)
             ranked = values.cast(polars.String).cast(order, strict=False)
             if ranked.null_count() != values.null_count():
@@ -381,7 +565,11 @@ def _as_a_frame(data, uses_value=None, *, delete_only=False):
     """
     try:
         if isinstance(data, polars.DataFrame):
-            for name, dtype in data.schema.items():
+            schema = data.schema
+            stored = _polars_extensions_as_storage(data, schema)
+            if stored is not data:
+                data, schema = stored, stored.schema
+            for name, dtype in schema.items():
                 if uses_value is not None and not uses_value(name):
                     continue
                 if any(kind == polars.Object for kind in iter_polars_types(dtype)):
@@ -393,6 +581,7 @@ def _as_a_frame(data, uses_value=None, *, delete_only=False):
         else:
             data = _arrow_input(data)
             if isinstance(data, (pa.Table, pa.RecordBatch)):
+                data = _extensions_as_storage(data)
                 for position, field in enumerate(data.schema):
                     if field.name == "":
                         raise ValueError(
@@ -435,9 +624,7 @@ def _refuse_instants_no_read_returns(dataframe: DataFrame) -> None:
             continue
         if not any(kind == polars.Date or isinstance(kind, polars.Datetime) for kind in iter_polars_types(dtype)):
             continue
-        series = dataframe.get_column(name)
-        column = series.to_arrow() if series.n_chunks() == 1 else series.to_frame().to_arrow().column(0)
-        for value in iter_arrow_arrays(column):
+        for value in chain.from_iterable(map(iter_arrow_arrays, polars_arrow_chunks(dataframe.get_column(name)))):
             kind = value.type
             timestamp = pa.types.is_timestamp(kind)
             if not (timestamp or pa.types.is_date32(kind)):
@@ -643,11 +830,11 @@ def _refuse_times_finer_than_a_microsecond(dataframe) -> None:
             continue
         if not _holds_a_time(dtype):
             continue
-        column = dataframe.get_column(name).to_arrow()
-        if not _holds_a_time_in_nanoseconds(column.type):
-            continue
+        columns = [column for column in polars_arrow_chunks(dataframe.get_column(name), whole=True)
+                   if _holds_a_time_in_nanoseconds(column.type)]
         try:
-            column.cast(_times_in_microseconds(column.type))
+            for column in columns:
+                column.cast(_times_in_microseconds(column.type))
         except pa.ArrowInvalid:
             raise ValueError(
                 f"Column '{name}' holds a time of day finer than a microsecond. The engine reads "
@@ -1200,6 +1387,7 @@ class DataWriter:
         """Recover a published write's outputs from the latest fenced snapshot."""
         org, sup = self.super_table.organization, self.super_table.super_name
         token = uuid.uuid4().hex
+        released = False
         try:
             token = self.catalog.acquire_simple_lock(org, sup, simple_name,
                                                      timeout_s=self._OUTPUT_RECOVERY_LOCK_TIMEOUT_S,
@@ -1222,8 +1410,33 @@ class DataWriter:
             self._sync_snapshot_outputs(simple_name, snapshot, footers, lp, tidy=tidy,
                                         token=token, snapshot_path=leaf["path"])
         finally:
-            if token:
-                self.catalog.release_simple_lock(org, sup, simple_name, token)
+            # An interruption (Ctrl-C) that stops the release before it has run
+            # to its end leaves the lock renewed for as long as the process
+            # lives.  So the release is sent again, three times at most, until
+            # one sending has returned or raised an Exception.  Every ``finally``
+            # here begins with ``try``: CPython 3.10 raises a pending interruption
+            # at the first instruction of a clause that an exception enters,
+            # unless that instruction opens a ``try``.
+            try:
+                if token:
+                    self.catalog.release_simple_lock(org, sup, simple_name, token)
+                released = True
+            except Exception:
+                released = True
+                raise
+            finally:
+                try:
+                    if token and not released:
+                        self.catalog.release_simple_lock(org, sup, simple_name, token)
+                    released = True
+                except Exception:
+                    released = True
+                finally:
+                    try:
+                        if token and not released:
+                            self.catalog.release_simple_lock(org, sup, simple_name, token)
+                    except Exception:
+                        pass
 
     @staticmethod
     def _files_that_stay(snapshot: dict, removed) -> list:
@@ -1918,6 +2131,7 @@ class DataWriter:
             t_last = now
 
         token = None
+        released = False
         fingerprint = None
         result_tuple = None
         stats_payload = None
@@ -2092,9 +2306,12 @@ class DataWriter:
             # no entry.  The commit then publishes over nothing only.
             built_from_no_table = getattr(simple_table, "to_be_created", False) is True
             last_simple_table, last_simple_table_path = simple_table.get_simple_table_snapshot()
-            version_order, new_version_orders = (None, None) if delete_only else _version_order(
-                last_simple_table, dataframe, newer_than,
-            )
+            # A delete with ``newer_than`` compares its versions in the
+            # table's order, as an upsert does (see ``_version_order``).
+            version_order, new_version_orders, saved_version_order = (
+                (None, None, None) if delete_only and not newer_than else _version_order(
+                    last_simple_table, dataframe, newer_than, delete_only=delete_only,
+                ))
             # Whether the table's deletion vector is one this writer vouches
             # for (``processing.vector_is_vouched_for``): asked now, of the
             # snapshot as it was read.
@@ -2212,6 +2429,23 @@ class DataWriter:
                         if resource.get("file") and resource.get("float_statistics") != SAFE_FLOAT_STATISTICS
                         and not float_keys.issubset(resource.get(VERIFIED_FLOAT_KEY_COLUMNS) or ())
                     }
+                    if unsafe_float_files:
+                        # What this process has itself proved of these files
+                        # in an earlier write, which may have published
+                        # nothing to record it in (``processing``: "The float
+                        # key columns of older files that were read and hold
+                        # no NaN").  A file it clears is not read again, and
+                        # this write records of it what it would have recorded
+                        # had it read it.
+                        for resource in last_simple_table.get("resources") or ():
+                            file = resource.get("file")
+                            if file not in unsafe_float_files:
+                                continue
+                            proved = proved_float_columns(file, resource.get("file_size"))
+                            if proved and float_keys.issubset(
+                                    {*proved, *(resource.get(VERIFIED_FLOAT_KEY_COLUMNS) or ())}):
+                                unsafe_float_files.discard(file)
+                                verified_float_columns[file] = sorted(float_keys)
                 stats_file = last_simple_table.get("stats_file")
                 if stats_file:
                     stored_stats_df = load_stats(stats_file, allow_cache=True, profiler=profiler)
@@ -2306,6 +2540,7 @@ class DataWriter:
                     kinds_seen=stats_kinds_seen or None,
                     never_ruled_out=legacy_names,
                     version_order=version_order,
+                    saved_version_order=saved_version_order,
                     unsafe_float_files=unsafe_float_files,
                     verified_float_columns=verified_float_columns if unsafe_float_files else None,
                 )
@@ -2318,6 +2553,15 @@ class DataWriter:
                 # whatever shape the resolver handed back (it returns a frame;
                 # a legacy caller or a test double may still return tuples).
                 resolved_delete_pairs = as_delete_pairs(resolved_delete_pairs)
+                if unsafe_float_files:
+                    # What the matching proved of the older files it read is
+                    # kept by the process too: a write whose rows are all
+                    # stale ends below, with no snapshot to record it in.
+                    remember_proved_float_columns(
+                        {file: verified_float_columns[file] for file in unsafe_float_files
+                         if file in verified_float_columns},
+                        last_simple_table.get("resources"),
+                    )
                 mark("resolve_overwrite")
                 _counts = profiler.counts
                 _fallback = bool(_counts.get("overwrite_resolve_fallback"))
@@ -2500,6 +2744,12 @@ class DataWriter:
                 footer_md_cache = {}
                 tombstone_dir = os.path.join(simple_table.simple_dir, "tombstone")
                 do_insert = (not delete_only and dataframe.height > 0)
+                if do_insert and last_simple_table.get("resources"):
+                    suffixes = [name for name in dataframe.columns if name.startswith("__")
+                                and is_suffixed_system_column(name)]
+                    if suffixes:
+                        files_kept_for_their_names(last_simple_table, stored_stats_df, (),
+                                                  profiler=profiler, incoming_suffixes=suffixes)
 
                 def _write_data_branch():
                     sub = Profiler()
@@ -2611,7 +2861,16 @@ class DataWriter:
                     and bool(_live)
                     and combined_tombstone_df.height >= min(_live)
                 )
+                # A file whose leaving would show a value of another file
+                # under another name stays with its vector pairs, as a drain
+                # keeps it (files_kept_for_their_names).
+                _kept_for_names: set = set()
                 if _reclaim_possible:
+                    def _keep(dead, _found=_kept_for_names, _dv=combined_tombstone_df):
+                        kept = files_kept_for_their_names(last_simple_table, stored_stats_df, dead,
+                                                          _dv, profiler=profiler)
+                        _found.update(kept)
+                        return kept
                     reclaimed_files, reclaimed_tomb_path, reclaimed_dv = (
                         reclaim_fully_dead_files(
                             resources=last_simple_table.get("resources") or [],
@@ -2621,6 +2880,7 @@ class DataWriter:
                             profiler=profiler,
                             named_by_this_write=new_delete_pairs,
                             names_are_true=vector_vouched_for,
+                            keep=_keep,
                         )
                     )
                     if reclaimed_files:
@@ -2689,9 +2949,17 @@ class DataWriter:
                         compaction_gate = bool(groups_to_merge(_groups, table_config))
                         if not compaction_gate:
                             profiler.add("compact_gate_no_group_has_enough", 1)
+                # The pairs of a file kept for its names are not counted: no
+                # drain takes them out, and counted they would start one at
+                # every later delete.
+                _pairs_kept = (
+                    combined_tombstone_df.filter(
+                        polars.col(TOMBSTONE_FILE_COL).is_in(list(_kept_for_names))).height
+                    if _kept_for_names and combined_tombstone_df is not None else 0
+                )
                 tombstone_threshold_hit = (
                     combined_tombstone_df is not None
-                    and combined_tombstone_df.height >= _max_tombstone_rows(table_config)
+                    and combined_tombstone_df.height - _pairs_kept >= _max_tombstone_rows(table_config)
                 )
 
                 # Snapshot the shared I/O counters BEFORE the compaction phases so
@@ -3057,11 +3325,11 @@ class DataWriter:
                 # files it wrote (schema_model_df) and, beside them, every
                 # column it listed before: the files the merge did not take
                 # are still the table's.
-                if do_insert:
+                if do_insert or (delete_only and newer_than):
                     if new_version_orders is not None:
                         last_simple_table[_VERSION_ORDERS] = new_version_orders
                 elif schema_model_df is not None:
-                    _, compacted_orders = _version_order(last_simple_table, None, None)
+                    _, compacted_orders, _ = _version_order(last_simple_table, None, None)
                     if compacted_orders is not None:
                         last_simple_table[_VERSION_ORDERS] = compacted_orders
                 if verified_float_columns:
@@ -3181,17 +3449,33 @@ class DataWriter:
                     )
                     if not ok:
                         logger.debug(lp("Lock release skipped (token mismatch or already expired)."))
+                released = True
             except Exception:
-                pass
-            except BaseException:
-                if token:
-                    try:
+                released = True
+            finally:
+                # An interruption (Ctrl-C) that stops the release before it has
+                # run to its end leaves the lock renewed for as long as the
+                # process lives.  So the release is sent again, three times at
+                # most, until one sending has returned or raised an Exception.
+                # Every ``finally`` here begins with ``try``: CPython 3.10 raises
+                # a pending interruption at the first instruction of a clause
+                # that an exception enters, unless that instruction opens a ``try``.
+                try:
+                    if token and not released:
                         self.catalog.release_simple_lock(
                             self.super_table.organization, self.super_table.super_name, simple_name, token,
                         )
-                    except BaseException:
+                    released = True
+                except Exception:
+                    released = True
+                finally:
+                    try:
+                        if token and not released:
+                            self.catalog.release_simple_lock(
+                                self.super_table.organization, self.super_table.super_name, simple_name, token,
+                            )
+                    except Exception:
                         pass
-                raise
 
         # ---------- LOCK IS RELEASED HERE ----------
         # Monitoring enqueue + flush is fully outside any data locks.
@@ -3278,24 +3562,14 @@ class DataWriter:
           2. Read the current snapshot via the leaf pointer. The simple
              table must already exist — compaction is **not** a
              bootstrap.
-          3. If a deletion-vector exists, run ``compact_tombstones``
-             unconditionally — physically removing tombstoned rows from
-             the affected parquet files and clearing the vector. This
-             must happen before step 4 so the small-file step never
-             rewrites a file the vector still references (which would
-             resurrect dead rows onto disk and orphan the vector). The
-             lazy ``max_tombstone_rows`` threshold gates only ``write``;
-             ``compact()`` is explicit maintenance and always drains.
-          4. Run ``compact_resources`` to merge small parquet files in
-             memory-bounded chunks. When ``small_only=True`` (default),
-             only files that are still small qualify (under three
-             quarters of ``max_memory_chunk_size`` stored and under the
-             decoded-size threshold, ``processing._is_small_file``) —
-             large files are left untouched. Every small file is merged:
-             the selection a write applies when the file count opens the
-             gate (``select_small_files_to_merge``) is not used here.
-             ``small_only=False`` rewrites every resource regardless of
-             size.
+          3. Process a nonempty deletion vector before merging files.
+             Remove matching rows where the file can be rewritten safely.
+             Keep pairs whose rows could not be located or whose removal
+             could change a legacy column name. Clear the vector only when
+             no pairs remain. The write threshold does not apply here.
+          4. Consider all small Parquet files for merging in memory-bounded
+             chunks. With ``small_only=False``, also consider larger files.
+             Incompatible types and legacy layouts can prevent a merge.
           5. Commit the new snapshot via ``simple_table.update``,
              leaf-CAS, ``bump_root``, optional mirroring, and the same
              monitoring + audit pipeline as ``write``.
@@ -3314,14 +3588,10 @@ class DataWriter:
                 write access on the target table (checked via
                 ``check_write_access`` — same as ``write``).
             simple_name: target table.
-            force_tombstones: retained for API/lineage compatibility.
-                ``compact()`` always drains an existing deletion-vector
-                regardless of this flag (the vector must be consumed
-                before small-file compaction to stay consistent).
-            small_only: only consider files that are still small
-                (``processing._is_small_file``) for compaction. Set to
-                False to rewrite every file (e.g. for a full-table
-                re-encode).
+            force_tombstones: retained for API and lineage compatibility.
+                Both values process the vector and preserve unresolved pairs.
+            small_only: limit merging to small files by stored and estimated
+                decoded size. False removes this size filter.
             compression_level: zstd compression level for new parquets.
             lineage: optional provenance dict — same conventions as
                 ``write``. If omitted a minimal compaction lineage is
@@ -3366,6 +3636,7 @@ class DataWriter:
             t_last = now
 
         token = None
+        released = False
         fingerprint = None
         stats_payload: dict | None = None
         result: dict = {
@@ -3494,9 +3765,8 @@ class DataWriter:
             # leaving them permanently unreclaimable. Failing loud leaves the
             # prior snapshot + vector intact for a retry, and matches the
             # write-path carry-forward read (required=True) above.  Read directly
-            # (not via the in-process cache): compact() always drains the vector,
-            # so there is no carry-forward hit to gain and it never re-seeds the
-            # cache after draining — the loop-caching win lives on the write path.
+            # without using the in-process cache. This pass can leave
+            # vector entries in place for unmatched IDs and legacy files.
             tombstone_df = (
                 load_tombstone_parts(
                     tombstone_parts(tombstone_path), required=True)
@@ -3783,7 +4053,7 @@ class DataWriter:
                 )
                 files_columns.model_is_rebuilt = model_is_rebuilt
                 if model_is_of_the_files:
-                    _, compacted_orders = _version_order(last_simple_table, None, None)
+                    _, compacted_orders, _ = _version_order(last_simple_table, None, None)
                     if compacted_orders is not None:
                         last_simple_table[_VERSION_ORDERS] = compacted_orders
                 new_snapshot_dict, new_snapshot_path = simple_table.update(
@@ -3862,17 +4132,27 @@ class DataWriter:
                     )
                     if not ok:
                         logger.debug(lp("Lock release skipped (token mismatch or already expired)."))
+                released = True
             except Exception:
-                pass
-            except BaseException:
-                if token:
-                    try:
+                released = True
+            finally:
+                # Sent again after an interruption, as in ``write``.
+                try:
+                    if token and not released:
                         self.catalog.release_simple_lock(
                             self.super_table.organization, self.super_table.super_name, simple_name, token,
                         )
-                    except BaseException:
+                    released = True
+                except Exception:
+                    released = True
+                finally:
+                    try:
+                        if token and not released:
+                            self.catalog.release_simple_lock(
+                                self.super_table.organization, self.super_table.super_name, simple_name, token,
+                            )
+                    except Exception:
                         pass
-                raise
 
         # ---------- LOCK IS RELEASED HERE ----------
         # Monitoring + audit run after the lock is released so a slow

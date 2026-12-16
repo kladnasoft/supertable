@@ -245,6 +245,7 @@ class RoleManager:
 
         if not self._catalog.rbac_get_superadmin_role_id(org, sup):
             lock_token = uuid.uuid4().hex
+            released = False
             try:
                 lock_token = self._catalog.acquire_simple_lock(
                     org, sup, "roles_init", ttl_s=10, timeout_s=30, token=lock_token,
@@ -263,10 +264,39 @@ class RoleManager:
                     role_id = self._create_role(sysadmin_data, allow_reserved=True)
                     logger.info(f"Default superadmin role created: {role_id}")
             finally:
-                if lock_token:
-                    self._catalog.release_simple_lock(
-                        self.organization, self.super_name, "roles_init", lock_token,
-                    )
+                # An interruption (Ctrl-C) that stops the release before it has
+                # run to its end leaves the lock renewed for as long as the
+                # process lives.  So the release is sent again, three times at
+                # most, until one sending has returned or raised an Exception.
+                # Every ``finally`` here begins with ``try``: CPython 3.10 raises
+                # a pending interruption at the first instruction of a clause
+                # that an exception enters, unless that instruction opens a ``try``.
+                try:
+                    if lock_token:
+                        self._catalog.release_simple_lock(
+                            self.organization, self.super_name, "roles_init", lock_token,
+                        )
+                    released = True
+                except Exception:
+                    released = True
+                    raise
+                finally:
+                    try:
+                        if lock_token and not released:
+                            self._catalog.release_simple_lock(
+                                self.organization, self.super_name, "roles_init", lock_token,
+                            )
+                        released = True
+                    except Exception:
+                        released = True
+                    finally:
+                        try:
+                            if lock_token and not released:
+                                self._catalog.release_simple_lock(
+                                    self.organization, self.super_name, "roles_init", lock_token,
+                                )
+                        except Exception:
+                            pass
 
     # ── CRUD ────────────────────────────────────────────────────────── #
 

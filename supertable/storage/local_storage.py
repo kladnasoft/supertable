@@ -1,4 +1,6 @@
 # route: supertable.storage.local_storage
+import errno
+import hashlib
 import json
 import os
 import glob
@@ -11,7 +13,45 @@ import time
 from typing import Any, Dict, List, Optional
 
 from supertable.config.homedir import get_app_home, unwritable_app_home
-from supertable.storage.storage_interface import StorageInterface, json_text
+from supertable.storage.storage_interface import StorageInterface, ask_before_change, before_change, json_text
+
+
+def _stage_prefix(path: str) -> str:
+    # A successor may revoke only another attempt at the very same name.
+    digest = hashlib.sha256(os.fsencode(os.path.basename(path))).hexdigest()
+    return f".st-stage-{digest}-"
+
+
+def _publish_claimed(temporary: str, target: str) -> None:
+    """Invalidate a stalled predecessor's rename before replacing a pointer.
+
+    A lease check alone cannot protect the interval inside rename. List
+    before checking the lease, so a delayed cleanup never sees staging
+    names created by its successor. Each attempt uses a new random name.
+    Missing source means this attempt was superseded. No persistent lock
+    survives a process exit, and a stopped process cannot block publication.
+    """
+    folder = os.path.dirname(target)
+    name = os.path.basename(target)
+    if ((os.path.basename(folder) == "_delta_log" and name.endswith(".json"))
+            or (os.path.basename(folder) == "metadata" and name.endswith(".metadata.json"))):
+        # Both formats number immutable versions. A new version must never
+        # replace an existing one, including during recovery.
+        ask_before_change()
+        os.link(temporary, target)
+        return
+    prefix = _stage_prefix(target)
+    stale = [entry for entry in os.listdir(folder)
+             if entry.startswith(prefix) and entry != os.path.basename(temporary)]
+    ask_before_change()
+    for entry in stale:
+        try:
+            os.unlink(os.path.join(folder, entry))
+        except FileNotFoundError:
+            pass
+    ask_before_change()
+    os.replace(temporary, target)
+
 
 class LocalStorage(StorageInterface):
     """
@@ -110,15 +150,19 @@ class LocalStorage(StorageInterface):
         os.makedirs(directory, exist_ok=True)
 
         # write to a temp file in the same directory to ensure atomic rename on the same filesystem
-        fd, tmp_path = tempfile.mkstemp(prefix=".tmp-json-", dir=directory)
+        claimed = before_change.get() is not None
+        prefix = _stage_prefix(full) + os.urandom(16).hex() if claimed else ".tmp-json-"
+        fd, tmp_path = tempfile.mkstemp(prefix=prefix, dir=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as tmpf:
                 tmpf.write(json_text(data))
                 tmpf.flush()
                 os.fsync(tmpf.fileno())
 
-            # atomic replace
-            os.replace(tmp_path, full)
+            if claimed:
+                _publish_claimed(tmp_path, full)
+            else:
+                os.replace(tmp_path, full)
 
             # fsync the directory to persist the rename on POSIX
             try:
@@ -166,12 +210,62 @@ class LocalStorage(StorageInterface):
         For directories, shutil.rmtree() is used to remove the directory and its contents.
         """
         full = self._mutation_path(path)
+        if before_change.get() is not None and os.unlink in os.supports_dir_fd:
+            # Drop and mirror cleanup remove individual entries. Pin the
+            # parent *before* checking the lease, so a pause after the
+            # check cannot redirect unlink to a re-created directory.
+            parent, name = os.path.split(full)
+            fd = os.open(parent, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
+            try:
+                ask_before_change()
+                os.unlink(name, dir_fd=fd)
+            finally:
+                os.close(fd)
+            return
+        ask_before_change()
         if os.path.isfile(full) or os.path.islink(full):
             os.remove(full)
         elif os.path.isdir(full):
             shutil.rmtree(full)
         else:
             raise FileNotFoundError(f"File or folder not found: {path}")
+
+    def _remove_emptied_folder(self, path: str) -> bool:
+        """``delete_tree``'s last step on a disk: the folder *path*, once
+        every file listed beneath it is removed.
+
+        Only empty directories are removed here (``os.rmdir``, from the
+        bottom up): this step never removes a file by itself, so a worker
+        stopped in it for longer than its storage claim lasts, that goes on to
+        find the name written again, removes nothing that was written.  It
+        used to be one ``shutil.rmtree``, which took the folder with whatever
+        it held by then.  What came into the folder after the listing is
+        removed as the listed files were, one by one, each asked about first
+        (``_delete_if_present``); a link is removed, never followed.
+        """
+        full = self._mutation_path(path)
+        if os.path.islink(full) or not os.path.isdir(full):
+            return self._delete_if_present(path)
+        ask_before_change()
+        for _ in range(3):
+            try:
+                for root, dirs, _files in os.walk(full, topdown=False):
+                    for name in dirs:
+                        if os.path.islink(os.path.join(root, name)):
+                            self._delete_if_present(os.path.join(root, name))
+                    try:
+                        os.rmdir(root)
+                    except FileNotFoundError:
+                        if root == full:
+                            return False
+                return True
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+            for key in self._iter_tree_keys(path):
+                self._delete_if_present(key)
+        os.rmdir(full)
+        return True
 
     def get_directory_structure(self, path: str) -> dict:
         """
@@ -278,14 +372,21 @@ class LocalStorage(StorageInterface):
         path = self._mutation_path(path)
         directory = os.path.dirname(path)
         os.makedirs(directory, exist_ok=True)
-        beside = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+        claimed = before_change.get() is not None
+        if claimed:
+            beside = os.path.join(directory, _stage_prefix(path) + os.urandom(16).hex())
+        else:
+            beside = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.{time.monotonic_ns()}.tmp")
         fd = os.open(beside, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(beside, path)
+            if claimed:
+                _publish_claimed(beside, path)
+            else:
+                os.replace(beside, path)
         finally:
             try:
                 if os.path.exists(beside):
@@ -324,6 +425,7 @@ class LocalStorage(StorageInterface):
         temporary = f"{dst_path}.{os.urandom(8).hex()}.tmp"
         try:
             shutil.copyfile(src_path, temporary)
+            ask_before_change()
             os.replace(temporary, dst_path)
         finally:
             try:

@@ -2,35 +2,57 @@
 """
 Generic Redis-backed distributed lock.
 
-Uses SET NX EX for acquisition with retry/backoff, and Lua scripts for
-atomic compare-and-delete (release) and compare-and-extend (extend).
+A lock is a key that holds its owner's token and has a time to live (the
+lease).  ``acquire`` takes it with ``SET key token NX EX ttl``, or with a
+callable of the caller's that does as much in a script of its own
+(``try_acquire``, the catalog's table lock for writers), and tries again
+until its timeout.  ``release`` and ``extend`` are Lua scripts that compare
+the token first (compare-and-delete, compare-and-extend), so neither can
+touch a lock that has passed to somebody else.
 
-A background heartbeat thread automatically extends held locks at half-TTL,
-so operations of any duration are safe. The TTL controls *crash recovery
-time*, not operation timeout: if the holder dies, the heartbeat dies with
-it, and the lock expires within one TTL cycle.
+Each instance renews its leases in a daemon thread. It chooses the next
+wait from the shortest lease at that moment, with a minimum wait of one
+second and a target of half the lease. A new lease acquired during this
+wait can expire before its first renewal. The lease bounds the time a key
+can remain after renewal stops. It does not bound the operation.
 
-Locks still held when the interpreter exits are released by one exit hook,
-shared by every instance (see "Exit cleanup" below). An instance is known to
-it only while it holds a lock, so one that holds none is freed like any other
-object.
+* A retiring heartbeat sets its own stop event while holding the same
+  mutex that protects acquisition. A new holder can replace that heartbeat
+  before the previous thread finishes exiting.
+* A failed extension records the lost token and removes it from renewal.
+  The caller can check ``is_known_lost`` or ``is_held``. Publication checks
+  ownership in Redis because the caller can lose it after a local check.
+* Release compares the token in Redis and stops local renewal in a
+  ``finally`` block. An interrupted request can be sent again safely even
+  if another worker has since acquired the lock. The table lock holders
+  use nested cleanup blocks to retry unfinished releases after interrupts.
+* Cleanup is best effort. A live process that never reaches release can
+  keep renewing a lease. Closely spaced asynchronous exceptions inside
+  mutex cleanup can also strand a thread. Redis expires the key once
+  renewals stop.
+* One shared exit hook tries to release locks still held at interpreter
+  shutdown (see "Exit cleanup" below).  An instance is known
+  to it only while it holds a lock, so one that holds none is freed like any
+  other object.
 
 This module does NOT create its own Redis connection. It receives a
 ``redis.Redis`` client from the caller — ensuring it always participates
 in whatever connection topology (Sentinel, SSL, etc.) the application uses.
 
-Usage::
+Usage (the token is made first, so that the ``finally`` releases it even
+when an interruption arrives before ``acquire`` has returned it)::
 
+    import uuid
     from supertable.redis_connector import create_redis_client
     from supertable.locking.redis_lock import RedisLocking
 
     locker = RedisLocking(create_redis_client())
-    token = locker.acquire("my:lock:key", ttl_s=30, timeout_s=10)
-    if token:
-        try:
+    token = uuid.uuid4().hex
+    try:
+        if locker.acquire("my:lock:key", ttl_s=30, timeout_s=10, token=token):
             ...
-        finally:
-            locker.release("my:lock:key", token)
+    finally:
+        locker.release("my:lock:key", token)
 """
 
 from __future__ import annotations
@@ -192,7 +214,11 @@ class RedisLocking:
                             self._held[key] = (token, ttl_ms)
                             self._lost.pop((key, token), None)
                             _note_holder(self)
-                            if self._hb_thread is None or not self._hb_thread.is_alive():
+                            # A heartbeat that is stopped, or has found nothing
+                            # held and is ending, renews nothing more, though its
+                            # thread may be alive for a moment yet.
+                            if (self._hb_thread is None or self._hb_stop.is_set()
+                                    or not self._hb_thread.is_alive()):
                                 self._start_heartbeat()
                         return token
                 except redis.RedisError as e:
@@ -251,20 +277,29 @@ class RedisLocking:
 
     # ------------------------------------------------------------------ release
 
-    def release(self, key: str, token: str, strict: bool = False) -> bool:
+    def release(self, key: str, token: str, strict: bool = False,
+                *, try_release: Optional[Callable[[], int]] = None) -> bool:
         """
         Release the lock on *key* only if it is still held by *token*.
 
         Uses a Lua script for atomic compare-and-delete.
         Returns ``True`` if the lock was released, ``False`` otherwise.
 
+        *try_release* stands in for that script, as *try_acquire* does for
+        ``acquire``'s: a caller's own script that deletes the key only if it
+        holds *token* and answers 1 when it did, with whatever else of the
+        caller's goes with the lock.
+
         ``False`` is also the answer when Redis could not be asked, unless
         *strict*: then the error is raised, once this instance has stopped
         renewing the lock, so that a caller can tell "the lock was not ours"
         from "nobody knows".
         """
+        if try_release is None:
+            def try_release():
+                return self._release_if_token(keys=[key], args=[token])
         try:
-            res = self._release_if_token(keys=[key], args=[token])
+            res = try_release()
             return int(res or 0) == 1
         except redis.RedisError as e:
             logger.debug(f"[redis-lock] release error on {key}: {e}")
@@ -274,7 +309,7 @@ class RedisLocking:
         except BaseException:
             # Repeating this token-checked delete cannot release a successor.
             try:
-                self._release_if_token(keys=[key], args=[token])
+                try_release()
             except BaseException:
                 pass
             raise
@@ -343,6 +378,10 @@ class RedisLocking:
             # Compute sleep interval from held locks
             with self._held_lock:
                 if not self._held:
+                    # This thread ends, and says so where ``acquire`` registers
+                    # a lease: one registered from now on gets a heartbeat of
+                    # its own.  Only its own event: it may have been replaced.
+                    stop.set()
                     break
                 min_ttl_ms = min(ttl_ms for _, ttl_ms in self._held.values())
 

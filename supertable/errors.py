@@ -110,7 +110,8 @@ class DeletionInProgressError(RuntimeError):
         if simple_name is not None:
             path = f"{path}/{simple_name}"
         if storage_active:
-            message = f"Storage work is active for {path}. Retry after it finishes."
+            message = (f"Storage work is active for {path}. Retry after it finishes. The claim of a worker "
+                       "that has stopped ends by itself within 30 seconds of its last renewal.")
         elif simple_name is not None:
             message = (f"Deletion is pending for table {path}. Call SimpleTable.resume_delete "
                        "with the lake, table name and role to finish the drop.")

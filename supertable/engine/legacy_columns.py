@@ -119,7 +119,7 @@ def _load_layouts(con, storage, paths, to_check, *, presigned, log_prefix):
 
 
 def file_projections(con, storage, files, to_check, *, schema_names=(), referenced_names=(),
-                     presigned=False, log_prefix="") -> dict[int, str]:
+                     presigned=False, log_prefix="", excluded_names=(), hidden_aliases=None) -> dict[int, str]:
     """SQL select lists by file position, independent of how each path is signed."""
     if not to_check:
         return {}
@@ -130,6 +130,7 @@ def file_projections(con, storage, files, to_check, *, schema_names=(), referenc
         taken.update(map(fold_column_name, layout.names))
         ambiguous_reserved.update(layout.ambiguous & SYSTEM_COLUMNS)
     referenced = None if referenced_names is None else set(map(fold_column_name, referenced_names))
+    excluded = set(map(fold_column_name, excluded_names))
     assigned = {}
     output = {}
     for index, path in enumerate(files):
@@ -168,6 +169,8 @@ def file_projections(con, storage, files, to_check, *, schema_names=(), referenc
                 if key not in assigned:
                     assigned[key] = unused_spelling(name, taken)
                 shown = assigned[key]
+                if hidden_aliases is not None and folded in excluded:
+                    hidden_aliases.add(shown)
                 if reserved and folded in ambiguous_reserved and (
                     referenced is None or fold_column_name(shown) in referenced
                 ):

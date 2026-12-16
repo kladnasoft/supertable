@@ -564,7 +564,8 @@ def test_a_paused_drop_keeps_exclusive_cleanup_until_storage_returns(lake, monke
         original = pool.submit(drop, ROLE)
         try:
             assert entered.wait(30)
-            assert client.pttl(workers) == -1
+            # The claim lasts while its worker lives, and no longer.
+            assert 0 < client.pttl(workers) <= 30_000
             if scope != "lake":
                 # The network/storage operation can outlast the Redis lease.
                 assert client.pexpire(lock, 0)
@@ -579,14 +580,13 @@ def test_a_paused_drop_keeps_exclusive_cleanup_until_storage_returns(lake, monke
                 lake.write([9])
         finally:
             finish.set()
-        if scope == "lake":
-            original.result(timeout=30)
-        else:
-            with pytest.raises(LockLostError):
-                original.result(timeout=30)
-            SimpleTable.resume_delete(lake.table, TABLE, ROLE)
+        # The drop whose lock ran out while its claim stood is the only
+        # worker the name has had since: it finishes, and leaves no table
+        # half removed for a retry to find.
+        original.result(timeout=30)
 
-    assert not client.exists(workers)
+    assert not client.exists(workers, lock, RK.meta_table_deletion_intent(ORG, lake.name, TABLE))
+    assert lake.leaf() is None
     lake.table = SuperTable(lake.name, ORG)
     lake.writer = lake.new_writer()
     lake.enable()

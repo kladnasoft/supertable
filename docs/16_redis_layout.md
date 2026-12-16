@@ -39,7 +39,7 @@ The sentinel pattern `^_[a-z0-9][a-z0-9_-]*_$` is reserved. `is_reserved_org_nam
 | `meta_mirrors` | `L:meta:mirrors` | JSON string: `formats`, `ts` |
 | `meta_namespace_deletion_intent` | `L:meta:deletion-intent` | JSON string: `intent_id`, `started_at_ms`; set by `SuperTable.delete()` before storage is removed, deleted with the root as its last step, no TTL |
 | `meta_table_deletion_intent` | `L:meta:deletion-intent:table:<simple>` | Owner token for managed table teardown |
-| `meta_storage_workers` | `L:meta:deletion-intent:workers` | Hash of active storage owner tokens by table name, with `*` for the whole lake. No TTL. |
+| `meta_storage_workers` | `L:meta:deletion-intent:workers` | Hash of active storage claims by table name, with `*` for the whole lake: `<owner token>:<end of the claim, Redis time in ms>`. A claim past its end does not count. The key expires with its last claim, at most 30 seconds after the last renewal. |
 | `meta_parquet_manifest` | `L:meta:mirrors:parquet:<simple>` | Current verified manifest pointer |
 | `meta_parquet_generation` | `L:meta:mirrors:parquet:<simple>:generation:<generation>` | Publication acknowledgement retained for 24 hours |
 | `meta_parquet_generation_index` | `L:meta:mirrors:parquet:<simple>:generation_index` | Sorted set of acknowledgement keys scored by expiry. Table drop removes indexed acknowledgements in batches. |

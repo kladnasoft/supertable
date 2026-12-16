@@ -47,6 +47,7 @@ import polars
 
 from supertable.config.defaults import logger
 from supertable.mirroring.mirror_common import put_whole, sha256_object
+from supertable.storage.storage_interface import ask_before_change
 
 #: The folder, beside a table's ``data``, of the files made for its mirrors.
 LIVE_DIR = "mirror_live"
@@ -317,6 +318,11 @@ def is_live_file(name: str) -> bool:
     return _LIVE_NAME.match(name) is not None
 
 
+def has_live_files(super_table, table_name: str) -> bool:
+    """Whether anything made for the table's mirrors is there to forget."""
+    return bool(_listed(super_table.storage, live_dir(super_table, table_name)))
+
+
 def forget_live_files(super_table, table_name: str) -> int:
     """Delete the files made for the table's mirrors; how many there were.
 
@@ -410,7 +416,10 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
 
 def _remove(storage, made: Dict[str, Tuple[str, int, int]], keep: Set[str]) -> None:
     """Delete the files made for states the table is no longer in."""
-    for path in {entry[0] for entry in made.values()} - keep:
+    gone = {entry[0] for entry in made.values()} - keep
+    if gone:
+        ask_before_change()
+    for path in gone:
         try:
             storage.delete(path)
         except Exception as e:

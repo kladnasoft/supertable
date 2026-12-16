@@ -744,18 +744,16 @@ def restrict_read_access(
 
     # ── Phase 2: Build per-alias RbacViewDef ──────────────────────── #
     #
-    # Each alias gets its own view definition derived from its physical
-    # table's entry in the role.  CTE aliases (which have no physical
-    # table entry and no "*" default) are silently skipped — they have
-    # already been validated transitively via physical_tables.
-
+    # Only aliases of physical tables need a view. Resolving a wildcard
+    # policy for a CTE could both look for a nonexistent snapshot and
+    # overwrite an actual table's policy under a reused alias.
+    read_as_tables = {(pt.super_name or super_name, pt.simple_name) for pt in physical_tables}
     rbac_views: Dict[str, RbacViewDef] = {}
 
     for td in tables:
-        # The table's own SuperTable's role (a CTE's name is carried under
-        # the reader's SuperTable, and has no entry there or is skipped by
-        # the engine, which has no snapshot for it).
         lake = td.super_name or super_name
+        if (lake, td.simple_name) not in read_as_tables:
+            continue
         scope = scopes.get(lake)
         if scope is None:
             continue

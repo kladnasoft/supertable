@@ -84,8 +84,11 @@ def as_it_was(catalog):
 
 @pytest.fixture
 def key(catalog, request):
-    """A key of this test's own, removed afterwards."""
-    name = "supertable:test-suite:commit:" + request.node.name
+    """A key of this test's own, removed afterwards.  Its name is this run's
+    alone: ``MONITOR`` shows every client of the server, and another run of
+    this file, in any database, would otherwise commit to a key of the same
+    name while ``_script_commands`` counts what scripts did to it."""
+    name = "supertable:test-suite:commit:" + request.node.name + ":" + uuid.uuid4().hex
     catalog.r.delete(name)
     yield name
     catalog.r.delete(name)

@@ -174,8 +174,9 @@ class SuperTable:
         token = uuid.uuid4().hex
         try:
             intent_id = self.catalog.begin_namespace_deletion(self.organization, self.super_name, token)
-            removed = self.storage.delete_tree(base_dir)
-            self.catalog.delete_super_table(self.organization, self.super_name, deletion_token=token)
+            with self.catalog.storage_claim(self.organization, self.super_name, None, token):
+                removed = self.storage.delete_tree(base_dir)
+                self.catalog.delete_super_table(self.organization, self.super_name, deletion_token=token)
         finally:
             self.catalog.release_storage_worker(self.organization, self.super_name, None, token)
 

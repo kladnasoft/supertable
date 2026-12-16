@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import threading
 import time
 import uuid
 from types import SimpleNamespace
@@ -235,32 +236,87 @@ def test_what_comes_back_is_what_redis_holds(catalog, lake):
     assert _one_read(catalog, lake, "nobody")[2] == sorted(["", "another", lake.ids["superadmin"]])
 
 
+def _calls(client, do) -> list:
+    """The commands Redis took from its clients while ``do()`` ran, in its
+    order: ``(words, sent by client, what its script ran)`` for each, the last
+    a list of the words of each command a script it ran ran.
+
+    Read from ``MONITOR``, which shows every client of the server, whatever
+    its database: on a Redis others use, their commands are between these.  A
+    marker *client* sends before ``do()`` and one it sends after say over
+    which connection it speaks, and ``do()`` must speak over that one alone:
+    the commands of another connection are not told from another client's,
+    so a second connection the pool hands this thread fails the count.  What
+    a script runs is shown with no connection (``lua``) right after the call
+    that ran it, for Redis runs nothing else while a script runs (Redis 7; an
+    older Redis shows it before the call).
+
+    So what another client or thread of this process sends while ``do()``
+    runs is among the calls, but is not told from a stranger's: the helpers
+    below count it only where it names a key *client* named.  A round trip
+    over another connection is counted by ``_round_trips``, which sees every
+    client of this process and nothing of another.
+    """
+    marker = "watched-" + uuid.uuid4().hex
+    pool = client.connection_pool
+    watcher = redis.Redis(**{**pool.connection_kwargs, "socket_timeout": 30})
+    handed_out, calls, connection, caller = [], [], None, threading.get_ident()
+    hand_out = pool.get_connection
+
+    def get_connection(*args, **options):
+        handed = hand_out(*args, **options)
+        if threading.get_ident() == caller:          # the library's other threads use the pool as well
+            handed_out.append(handed)
+        return handed
+
+    pool.get_connection = get_connection
+    try:
+        with watcher.monitor() as monitor:
+            client.echo(marker)
+            do()
+            client.echo(marker)
+            for seen in monitor.listen():
+                words = seen["command"].split(" ")
+                if seen["client_type"] == "lua":
+                    if calls:
+                        calls[-1][2].append(words)
+                    continue
+                came_over = (seen["client_address"], seen["client_port"])
+                if words == ["ECHO", marker]:
+                    if connection is not None:
+                        assert came_over == connection, "the client changed its connection while it was watched"
+                        break
+                    connection = came_over
+                elif connection is not None:
+                    calls.append((words, came_over == connection, []))
+    finally:
+        del pool.get_connection
+        watcher.close()
+    assert all(handed is handed_out[0] for handed in handed_out), (
+        "do() spoke over a second connection, whose commands are not counted")
+    return calls
+
+
 def _script_commands(client, keys, do) -> dict:
     """The commands a script ran on any of *keys* while ``do()`` ran, counted
     by name; and, under ``"others"``, the names of what it ran on other keys.
 
-    Read from ``MONITOR`` and kept only when they came from a script.  The
-    server's own counters count every client of the server.
+    Read from ``MONITOR`` and kept only when they came from a script
+    (``_calls``).  A command on one of *keys* is counted whichever client's
+    script ran it: no other client touches this test's keys.  What a script
+    ran on other keys is listed when *client* called the script, or the
+    script also touched *keys*: the scripts of the server's other clients
+    run beside this one's.  The server's own counters count every client of
+    the server.
     """
-    token = "access-test-" + uuid.uuid4().hex
-    watcher = redis.Redis(**{**client.connection_pool.connection_kwargs, "socket_timeout": 30})
     made: dict = {"others": []}
-    try:
-        with watcher.monitor() as monitor:
-            do()
-            client.echo(token)
-            for seen in monitor.listen():
-                words = seen["command"].split(" ")
-                if words[-1] == token:
-                    break
-                if seen["client_type"] != "lua":
-                    continue
-                if set(words[1:2]) & set(keys):
-                    made[words[0].lower()] = made.get(words[0].lower(), 0) + 1
-                else:
-                    made["others"].append(words[0].lower())
-    finally:
-        watcher.close()
+    for _words, by_client, ran in _calls(client, do):
+        on_keys = [bool(set(words[1:2]) & set(keys)) for words in ran]
+        for words, on_a_key in zip(ran, on_keys):
+            if on_a_key:
+                made[words[0].lower()] = made.get(words[0].lower(), 0) + 1
+            elif by_client or any(on_keys):
+                made["others"].append(words[0].lower())
     return made
 
 

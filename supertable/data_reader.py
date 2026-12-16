@@ -697,6 +697,18 @@ class DataReader:
             )
             if policy_snapshots:
                 estimator.policy_snapshots = policy_snapshots
+            if predicate_constraints and not fullscan and isinstance(rbac_views, dict) and rbac_views:
+                # What the role shows of each table the query reads: a
+                # condition on a column it does not show is no condition on
+                # that table's rows, and rules none of its files out
+                # (``data_estimator.bounds_on_columns_shown``).
+                reader_views: Dict[Tuple[str, str], List[RbacViewDef]] = {}
+                for td in tables:
+                    view = rbac_views.get(td.alias)
+                    if view is not None:
+                        reader_views.setdefault((td.super_name or self.super_name, td.simple_name), []).append(view)
+                estimator.reader_views = reader_views
+            estimator.has_quantified_comparison = bool(parser.quantified_operands())
             reflection = estimator.estimate()
 
             logger.info(f"{log_prefix}[estimate] storage={reflection.storage_type} | files={reflection.total_reflections} | bytes={reflection.reflection_bytes}")

@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 
 from supertable.config.defaults import logger
-from supertable.errors import LockLostError, TableNotFoundError
+from supertable.errors import DeletionInProgressError, TableNotFoundError
 from supertable.redis_catalog import RedisCatalog, ReplicaBootstrapRefused
 from supertable.super_table import SuperTable
 from supertable.utils.helper import collect_schema, fold_column_name, generate_filename
@@ -588,29 +588,71 @@ class SimpleTable:
         from supertable.mirroring.mirror_formats import MirrorFormats
 
         org, sup = self.super_table.organization, self.super_table.super_name
+        if pending_only and not self.catalog.table_deletion_pending(org, sup, self.simple_name):
+            return
+        # The lock first, and the table's storage claimed under it
+        # (``remove_table``): a drop that meets a mirror step, a compaction
+        # or another drop waits for the lock as any writer does.  What it can
+        # then still meet is the claim of a worker that lost the lock and is
+        # at work yet, and that one refuses it.  The claim goes with the
+        # table's catalog entry, or else with the lock.
         token = uuid.uuid4().hex
+        released = False
+        lease = token
         try:
-            if not self.catalog.claim_table_deletion(org, sup, self.simple_name, token, pending_only=pending_only):
+            lease = self.catalog.acquire_simple_lock(
+                org, sup, self.simple_name, ttl_s=30, timeout_s=60, token=token,
+            )
+            if not lease:
+                # Work that claims the table's storage (a mirror step, a
+                # compaction's, another drop) outlasted the wait: refused as
+                # a drop that met it was before it waited.  Any other holder
+                # of the lock times the drop out, as it always did.
+                if self.catalog.storage_claim_stands(org, sup, self.simple_name):
+                    raise DeletionInProgressError(org, sup, self.simple_name, storage_active=True)
+                raise TimeoutError(f"Could not acquire lock for simple '{self.simple_name}'")
+            if pending_only and not self.catalog.table_deletion_pending(org, sup, self.simple_name):
                 return
-            lease = token
-            try:
-                lease = self.catalog.acquire_simple_lock(
-                    org, sup, self.simple_name, ttl_s=30, timeout_s=60, token=token,
-                )
-                if not lease:
-                    raise TimeoutError(f"Could not acquire lock for simple '{self.simple_name}'")
+            with self.catalog.storage_claim(org, sup, self.simple_name, lease):
                 mirrored = MirrorFormats.remove_table(self.super_table, self.simple_name,
                                                        publication=(self.catalog, lease))
                 if mirrored:
                     logger.info(f"Deleted Table (mirrors): {self.simple_name} ({mirrored} object(s) removed)")
-                if not self.catalog.verify_simple_lock(org, sup, self.simple_name, lease):
-                    raise LockLostError(org, sup, self.simple_name)
+                # The claim, not the lock, fences what follows: a drop whose
+                # lock ran out while its claim did not is the only worker the
+                # name can have (a writer is refused by the intent, another
+                # drop by the claim), and it finishes rather than leave the
+                # table half removed.  One whose claim ran out removes
+                # nothing more (``storage_claim``).
                 removed = self.storage.delete_tree(simple_table_folder)
                 self.catalog.delete_simple_table(org, sup, self.simple_name, lock_token=lease)
-            finally:
-                self.catalog.release_simple_lock(org, sup, self.simple_name, lease or token)
         finally:
-            self.catalog.release_storage_worker(org, sup, self.simple_name, token)
+            # An interruption (Ctrl-C) that stops the release before it has
+            # run to its end leaves the lock renewed for as long as the
+            # process lives.  So the release is sent again, three times at
+            # most, until one sending has returned or raised an Exception.
+            # Every ``finally`` here begins with ``try``: CPython 3.10 raises
+            # a pending interruption at the first instruction of a clause
+            # that an exception enters, unless that instruction opens a ``try``.
+            try:
+                self.catalog.release_simple_lock(org, sup, self.simple_name, lease or token)
+                released = True
+            except Exception:
+                released = True
+                raise
+            finally:
+                try:
+                    if not released:
+                        self.catalog.release_simple_lock(org, sup, self.simple_name, lease or token)
+                    released = True
+                except Exception:
+                    released = True
+                finally:
+                    try:
+                        if not released:
+                            self.catalog.release_simple_lock(org, sup, self.simple_name, lease or token)
+                    except Exception:
+                        pass
 
         logger.info(
             f"Deleted Table (storage): {simple_table_folder} ({removed} object(s) removed)"

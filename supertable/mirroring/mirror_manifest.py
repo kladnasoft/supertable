@@ -3,9 +3,10 @@
 import hashlib
 import json
 import posixpath
+import re
 import uuid
 
-from supertable.mirroring.mirror_common import put_whole, sha256_object
+from supertable.mirroring.mirror_common import names_in, put_whole, sha256_object
 from supertable.mirroring.mirror_parquet import _binary_copy_if_possible
 
 FORMAT = "PARQUET_MANIFEST"
@@ -35,6 +36,13 @@ def _read_manifest(storage, base, pointer):
     for file in manifest["files"]:
         _path(base, file["file"], "objects")
     return manifest
+
+
+def published_generations(super_table, table):
+    """The generations the table's manifests folder names: every one that
+    was published, by this release or an earlier one, and is still there."""
+    names = names_in(super_table.storage, posixpath.join(_base(super_table, table), "manifests"))
+    return sorted(name[:-5] for name in names if re.fullmatch(r"[0-9a-f]{32}\.json", name))
 
 
 def resolve_manifest(super_table, table, catalog):

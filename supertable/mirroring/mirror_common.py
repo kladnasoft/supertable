@@ -38,6 +38,7 @@ from typing import Any, Dict, Iterable, List, NamedTuple, Optional
 from supertable.config.defaults import logger
 from supertable.mirroring import mirror_schema
 from supertable.storage.local_storage import LocalStorage
+from supertable.storage.storage_interface import ask_before_change
 
 #: The key under which ``MirrorFormats.mirror_if_enabled`` hands the writers
 #: what the write already knows, in the snapshot it hands them (a copy of the
@@ -144,6 +145,7 @@ def read_state(storage, base: str, fmt: str) -> Optional[Dict[str, Any]]:
 
 
 def write_state(storage, base: str, state: Dict[str, Any]) -> None:
+    ask_before_change()
     storage.write_json(os.path.join(base, STATE_FILE), state)
 
 
@@ -312,7 +314,11 @@ def put_whole(storage, path: str, data: bytes) -> None:
     place by ``write_bytes``, and a reader that opens it meanwhile finds the
     beginning of a commit: it is written beside its place and moved there
     (``write_bytes_atomic``) by a backend that has to.
+
+    A mirror's commit is put by this: a writer whose claim on the mirror's
+    folder is no longer surely its own puts none (``ask_before_change``).
     """
+    ask_before_change()
     atomic = getattr(storage, "write_bytes_atomic", None)
     if callable(atomic):
         atomic(path, data)
@@ -324,6 +330,7 @@ def remove(storage, path: str, what: str) -> bool:
     """Delete *path*; a file that is already gone is gone.  Whatever else
     goes wrong is logged and leaves the file: it is named by no version, and
     the next tidying finds it."""
+    ask_before_change()
     try:
         storage.delete(path)
         return True
@@ -358,6 +365,7 @@ def tidy_copies(storage, directory: str, holds: Dict[str, Any], files: Dict[str,
         file = files.get(name)
         put_back = False
         if file is not None:
+            ask_before_change()
             try:
                 put_back = bool(copy(storage, file.source, os.path.join(directory, name)))
             except Exception as e:

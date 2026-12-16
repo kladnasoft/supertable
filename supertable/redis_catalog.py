@@ -8,8 +8,9 @@ import re
 import time
 import hashlib
 import secrets
+import threading
 import weakref
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import redis
 from supertable.config.defaults import logger
@@ -23,6 +24,7 @@ from supertable.errors import DeletionInProgressError, LockLostError, OperationR
 from supertable.locking.redis_lock import RedisLocking
 from supertable.rbac.permissions import RoleType as _RoleType
 from supertable import redis_keys as RK
+from supertable.storage.storage_interface import before_change
 
 
 def _now_ms() -> int:
@@ -45,8 +47,54 @@ class ReplicaBootstrapRefused(PermissionError):
     """The catalog confirmed that a replica's bootstrap leaf was not written."""
 
 
+class _StorageClaim:
+    """What a worker knows of a storage claim Redis gave it.
+
+    *sure_until*: until when, by this process's own clock, the claim is
+    surely its own: the moment the claim (or its last renewal) was sent, plus
+    the time Redis said it lasts, less a margin (a tenth of it, two seconds
+    at most) for a change under way when it ends.  Nobody else can hold the
+    claim before then, whatever became of this process meanwhile.  *over*:
+    the claim is known to be gone (given up, removed with what it guarded,
+    or lost).  *stop* is set while work goes on under the claim, and
+    *keeper* is the thread that renews it for that long.
+    """
+
+    __slots__ = ("sure_until", "renew_every", "over", "stop", "keeper")
+
+    def __init__(self):
+        self.sure_until = 0.0
+        self.renew_every = 5.0
+        self.over = False
+        self.stop: Optional[threading.Event] = None
+        self.keeper: Optional[threading.Thread] = None
+
+    def given(self, sent_at: float, life_ms: int) -> None:
+        life_s = life_ms / 1000.0
+        self.sure_until = sent_at + life_s - min(2.0, life_s / 10.0)
+        self.renew_every = max(0.2, min(5.0, life_s / 3.0))
+        self.over = False
+
+
 #: The clock ``_runs_read_only_scripts`` reads, so that a test can move it.
 _monotonic = time.monotonic
+
+#: The lakes whose mirror formats, as this process last read them, named
+#: none.  Only a hint for which of two schema scripts a write sends: a lake
+#: this process knows nothing of gets the one that claims the table's storage
+#: where a mirror is on, so that its first mirrored write needs no round trip
+#: of its own for the claim; a lake known to have no mirror gets the script a
+#: write sent before.  Each script is right with the hint wrong.
+_UNMIRRORED_LAKES: Set[Tuple[str, str]] = set()
+
+#: The clock a worker measures its storage claim by.  It counts the time the
+#: host was suspended, which ``time.monotonic`` does not on Linux: a host
+#: that slept for longer than a claim lasts must not wake up sure of it.
+_CLAIM_CLOCK = getattr(time, "CLOCK_BOOTTIME", None)
+
+
+def _claim_now() -> float:
+    return time.clock_gettime(_CLAIM_CLOCK) if _CLAIM_CLOCK is not None else time.monotonic()
 
 
 #: Whether the Redis behind a client runs a script sent as a read
@@ -302,11 +350,190 @@ if redis.call('EXISTS', KEYS[2]) == 1 then return {-1} end
 if redis.call('EXISTS', KEYS[3]) == 1 then return {-2} end
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {0} end
 """
+    # A storage claim is a field of the lake's hash of them (KEYS of its own in
+    # every script): the table's name, or '*' for the whole lake, holding
+    # ``<token>:<the Redis time in ms at which it ends>``.  A claim that has
+    # ended, or that says no end (one left by a release that gave it none), is
+    # no claim: whoever comes next takes its place.  While its worker holds the
+    # table's lock the claim ends when that lock would, so the claim of a
+    # worker that died is over no later than its lock; a worker without the
+    # lock, or of the whole lake, is given *life* ms at a time.  The hash
+    # itself expires when its last claim has: nothing is left behind.
+    _LUA_STORAGE_CLAIMS = """
+local function now_ms()
+  local now = redis.call('TIME')
+  return tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+end
+local function claimant(claims, field)
+  local held = redis.call('HGET', claims, field)
+  if not held then return false end
+  local cut = string.find(held, ':', 1, true)
+  local ends = cut and tonumber(string.sub(held, cut + 1))
+  if not ends or ends <= now_ms() then return false end
+  return string.sub(held, 1, cut - 1)
+end
+local function claim(claims, field, token, lock, life)
+  if lock and redis.call('GET', lock) == token then
+    local left = redis.call('PTTL', lock)
+    if left > 0 and left < life then life = left end
+  end
+  redis.call('HSET', claims, field, token .. ':' .. string.format('%.0f', now_ms() + life))
+  if redis.call('PTTL', claims) < life then redis.call('PEXPIRE', claims, life) end
+  return life
+end
+local function claim_where_mirrored(mirrors, claims, field, token, lock, life)
+  local ok, doc = pcall(cjson.decode, mirrors or '')
+  if not ok or type(doc) ~= 'table' or type(doc['formats']) ~= 'table' or #doc['formats'] == 0 then
+    return 0
+  end
+  local other = claimant(claims, field)
+  if other and other ~= token then return -3 end
+  return claim(claims, field, token, lock, life)
+end
+"""
     _LUA_STORE_OWNED_SCHEMA = _LUA_REQUIRE_OUTPUT_FENCE + """
 redis.call('SET', KEYS[4], ARGV[2])
 redis.call('SADD', KEYS[5], ARGV[3])
 return {1, redis.call('GET', KEYS[6])}
 """
+    # The same for a lake not known to this process to be without a mirror
+    # (``_UNMIRRORED_LAKES``): it claims the table's storage for the mirror
+    # step too, where a mirror is on.  KEYS: the six, then the claims.  ARGV: the three, then a claim's
+    # life in ms.  Returns {1, mirrors, claimed}; *claimed*: 0 where no mirror
+    # is on, -3 for another worker's claim, else the ms the claim lasts.
+    _LUA_STORE_OWNED_SCHEMA_AND_CLAIM = _LUA_REQUIRE_OUTPUT_FENCE + _LUA_STORAGE_CLAIMS + """
+redis.call('SET', KEYS[4], ARGV[2])
+redis.call('SADD', KEYS[5], ARGV[3])
+local mirrors = redis.call('GET', KEYS[6])
+local claimed = claim_where_mirrored(mirrors, KEYS[7], ARGV[3], ARGV[1], KEYS[1], tonumber(ARGV[4]))
+return {1, mirrors, claimed}
+"""
+    # The same without the schema.  KEYS: output fence, mirrors, claims.
+    # ARGV: lock token, table, life.
+    _LUA_READ_OWNED_MIRRORS = _LUA_REQUIRE_OUTPUT_FENCE + _LUA_STORAGE_CLAIMS + """
+local mirrors = redis.call('GET', KEYS[4])
+return {1, claim_where_mirrored(mirrors, KEYS[5], ARGV[2], ARGV[1], KEYS[1], tonumber(ARGV[3])), mirrors}
+"""
+    # KEYS: output fence, claims.  ARGV: lock token, table, life.
+    _LUA_CLAIM_OUTPUT_STORAGE = _LUA_REQUIRE_OUTPUT_FENCE + _LUA_STORAGE_CLAIMS + """
+local other = claimant(KEYS[4], ARGV[2])
+if other and other ~= ARGV[1] then return {-3} end
+return {1, claim(KEYS[4], ARGV[2], ARGV[1], KEYS[1], tonumber(ARGV[3]))}
+"""
+    # KEYS: claims, and the table's lock for a table's claim.  ARGV: field, token, life.
+    # Returns the ms the claim now lasts, 0 when it is not the token's any more.
+    _LUA_RENEW_STORAGE_CLAIM = _LUA_STORAGE_CLAIMS + """
+if claimant(KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+return claim(KEYS[1], ARGV[1], ARGV[2], KEYS[2], tonumber(ARGV[3]))
+"""
+    # KEYS: claims.  ARGV: field.  1 while a claim on the field stands.
+    _LUA_STORAGE_CLAIM_STANDS = _LUA_STORAGE_CLAIMS + """
+if claimant(KEYS[1], ARGV[1]) then return 1 end
+return 0
+"""
+    # KEYS: claims.  ARGV: field, token (or the whole value of the field).
+    _LUA_RELEASE_STORAGE_CLAIM = """
+local held = redis.call('HGET', KEYS[1], ARGV[1])
+if not held or (held ~= ARGV[2] and string.sub(held, 1, #ARGV[2] + 1) ~= ARGV[2] .. ':') then return 0 end
+return redis.call('HDEL', KEYS[1], ARGV[1])
+"""
+    # The table lock's release, giving up the token's claim with it.
+    # KEYS: lock, claims.  ARGV: token, table.
+    _LUA_RELEASE_LOCK_AND_CLAIM = """
+local held = redis.call('HGET', KEYS[2], ARGV[2])
+if held and string.sub(held, 1, #ARGV[1] + 1) == ARGV[1] .. ':' then redis.call('HDEL', KEYS[2], ARGV[2]) end
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  return 1
+end
+return 0
+"""
+    # KEYS: lock, table intent, manifest pointer, operation generation, claims, lake intent.
+    # ARGV: token, table, life.  Returns {1, ms the claim lasts, listed}, 0, -1
+    # or -2.  *listed*: 1 where the table had a versioned mirror published, or
+    # a drop of it was pending already, so that its generations may need
+    # naming from its folder (``retire_parquet_generations``); else 0.
+    _LUA_BEGIN_TABLE_DELETION = _LUA_STORAGE_CLAIMS + """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
+local other = claimant(KEYS[5], ARGV[2])
+if other and other ~= ARGV[1] then return -2 end
+local life = claim(KEYS[5], ARGV[2], ARGV[1], KEYS[1], tonumber(ARGV[3]))
+local listed = redis.call('EXISTS', KEYS[2], KEYS[3])
+redis.call('SET', KEYS[2], ARGV[1])
+redis.call('DEL', KEYS[3], KEYS[4])
+return {1, life, listed > 0 and 1 or 0}
+"""
+    # A drop that has begun is fenced by its intent and its claim, not by its
+    # lock: while the claim stands no other drop begins (it is refused), and
+    # no writer takes the lock (the intent refuses it), so a drop whose lock
+    # ran out while its claim did not finishes what it began.
+    # KEYS: lock, table intent, claims, generation index, then the generation keys.
+    # ARGV: token, table.
+    _LUA_RETIRE_PARQUET_GENERATIONS = _LUA_STORAGE_CLAIMS + """
+if redis.call('GET', KEYS[2]) ~= ARGV[1] or claimant(KEYS[3], ARGV[2]) ~= ARGV[1] then
+  return 0
+end
+redis.call('DEL', unpack(KEYS, 5))
+redis.call('ZREM', KEYS[4], unpack(KEYS, 5))
+return 1
+"""
+    _LUA_DELETE_OWNED_TABLE = _LUA_STORAGE_CLAIMS + """
+if redis.call('GET', KEYS[2]) ~= ARGV[1] or claimant(KEYS[7], ARGV[2]) ~= ARGV[1] then
+  return 0
+end
+if #KEYS > 7 then
+  redis.call('DEL', unpack(KEYS, 8))
+  redis.call('ZREM', KEYS[6], unpack(KEYS, 8))
+end
+if redis.call('ZCARD', KEYS[6]) > 0 then return 2 end
+if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
+redis.call('DEL', unpack(KEYS, 2, 6))
+redis.call('HDEL', KEYS[7], ARGV[2])
+return 1
+"""
+    _LUA_DELETE_UNOWNED_TABLE = _LUA_STORAGE_CLAIMS + """
+if claimant(KEYS[1], ARGV[1]) or redis.call('EXISTS', KEYS[2], KEYS[4]) ~= 0 then
+  return 0
+end
+redis.call('DEL', unpack(KEYS, 3))
+return 1
+"""
+    # KEYS: claims, lake intent.  ARGV: token, a new intent, life.
+    # Returns {1, ms the claim lasts, the intent}, or {0, field, holder, ...}:
+    # the claims that stand in the way.
+    _LUA_BEGIN_NAMESPACE_DELETION = _LUA_STORAGE_CLAIMS + """
+if claimant(KEYS[1], '*') ~= ARGV[1] then
+  local busy = {0}
+  for _, field in ipairs(redis.call('HKEYS', KEYS[1])) do
+    local holder = claimant(KEYS[1], field)
+    if holder then
+      busy[#busy + 1] = field
+      busy[#busy + 1] = holder
+    else
+      redis.call('HDEL', KEYS[1], field)
+    end
+  end
+  if #busy > 1 then return busy end
+end
+local life = claim(KEYS[1], '*', ARGV[1], false, tonumber(ARGV[3]))
+redis.call('SET', KEYS[2], ARGV[2], 'NX')
+return {1, life, redis.call('GET', KEYS[2])}
+"""
+    _LUA_DELETE_NAMESPACE_KEYS = _LUA_STORAGE_CLAIMS + """
+if claimant(KEYS[1], '*') ~= ARGV[1] then return -1 end
+local removed = redis.call('DEL', unpack(KEYS, 2))
+if ARGV[2] == '1' then redis.call('HDEL', KEYS[1], '*') end
+return removed
+"""
+
+    #: How long a storage claim lasts once its worker no longer renews it,
+    #: where no table lock says: the whole lake's, and a table's whose worker
+    #: lost its lock.  The time a table lock lasts.
+    _STORAGE_CLAIM_MS = 30_000
+    #: How long a lake drop waits for the table work it met, as a table drop
+    #: waits for the table's lock.
+    _DROP_WAIT_S = 60
 
     _LUA_LEAF_PATH_DOCUMENT = """
 local key = KEYS[1]
@@ -1159,8 +1386,23 @@ return generation
         return self._locker.is_held(RK.lock_leaf(org, sup, simple), token)
 
     def release_simple_lock(self, org: str, sup: str, simple: str, token: str) -> bool:
-        """Compare-and-delete via Lua."""
-        return self._locker.release(RK.lock_leaf(org, sup, simple), token)
+        """Compare-and-delete via Lua.
+
+        A storage claim this catalog took for *token* (a mirror step's, a
+        drop's) is given up by the same script, in the same round trip: the
+        claim never stands once its worker's lock is free.
+        """
+        key = RK.lock_leaf(org, sup, simple)
+        claims = self.__dict__.get("_storage_claims")
+        held = claims.pop((org, sup, simple, token), None) if claims else None
+        if held is None or held.over:
+            return self._locker.release(key, token)
+        held.over = True
+        return self._locker.release(
+            key, token,
+            try_release=lambda: self._claim_script(self._LUA_RELEASE_LOCK_AND_CLAIM)(
+                keys=[key, RK.meta_storage_workers(org, sup)], args=[token, simple]),
+        )
 
 
     def acquire_stage_lock(
@@ -1832,14 +2074,26 @@ return 0
 
         Writers pass their lease to keep delayed bookkeeping out of a lake
         or table that has been dropped and recreated. Direct catalog callers
-        can still use the unfenced pipeline.
+        can still use the unfenced pipeline.  Where a mirror is on, the
+        writer's script also claims the table's storage for the mirror step
+        that follows (see :meth:`mirror_storage_write`).
         """
         if lock_token is not None:
             keys = [*self._output_fence_keys(org, sup, simple), RK.schema(org, sup, simple),
                     RK.meta_table_names(org, sup), RK.meta_mirrors(org, sup)]
-            _, raw = self._checked_output_reply(
-                org, sup, simple, self._store_owned_schema(keys=keys, args=[lock_token, schema_json, simple]),
-            )
+            if (org, sup) not in _UNMIRRORED_LAKES:
+                sent = _claim_now()
+                _, raw, claimed = self._checked_output_reply(
+                    org, sup, simple, self._claim_script(self._LUA_STORE_OWNED_SCHEMA_AND_CLAIM)(
+                        keys=[*keys, RK.meta_storage_workers(org, sup)],
+                        args=[lock_token, schema_json, simple, self._STORAGE_CLAIM_MS]),
+                )
+                if int(claimed or 0) > 0:
+                    self._storage_claim_given(org, sup, simple, lock_token, int(claimed), sent)
+            else:
+                _, raw = self._checked_output_reply(
+                    org, sup, simple, self._store_owned_schema(keys=keys, args=[lock_token, schema_json, simple]),
+                )
         else:
             with self.r.pipeline(transaction=False) as pipe:
                 pipe.set(RK.schema(org, sup, simple), schema_json)
@@ -1851,9 +2105,11 @@ return 0
                     raise outcome
         try:
             # Anything else that is no readable value ends here too.
-            return self._mirrors_from_raw(raw)
+            formats = self._mirrors_from_raw(raw)
         except (ValueError, TypeError, AttributeError):
-            return []
+            formats = []
+        (_UNMIRRORED_LAKES.discard if formats else _UNMIRRORED_LAKES.add)((org, sup))
+        return formats
 
     def set_mirrors(self, org: str, sup: str, formats: List[str], now_ms: Optional[int] = None) -> List[str]:
         """Atomically set enabled mirror formats."""
@@ -3092,21 +3348,170 @@ return 0
             raise LockLostError(org, sup, simple)
         return reply
 
-    @contextmanager
-    def mirror_storage_write(self, org: str, sup: str, simple: str, token: str):
-        """Keep a synchronous mirror update and a drop from sharing a prefix."""
-        keys = [*self._output_fence_keys(org, sup, simple), RK.meta_storage_workers(org, sup)]
+    # ------------- Storage claims -------------
+    #
+    # Work that changes what a table's or a lake's folders hold, and that no
+    # script of Redis can fence (a mirror step, a drop), runs under a claim:
+    # see ``_LUA_STORAGE_CLAIMS`` for what Redis keeps of one.  A claim lasts
+    # while its worker lives and no longer.  The worker renews it, knows by
+    # its own clock until when it is surely its own, and changes nothing in
+    # the storage once it is not.
+
+    def _claim_script(self, text: str):
+        """*text* as a registered script (sent by its SHA), made when first asked for."""
+        scripts = self.__dict__.setdefault("_claim_scripts", {})
+        script = scripts.get(text)
+        if script is None:
+            script = scripts[text] = self.r.register_script(text)
+        return script
+
+    def _storage_claim_given(self, org: str, sup: str, simple: Optional[str], token: str,
+                             life_ms: int, sent_at: float) -> _StorageClaim:
+        """Redis gave *token* the claim, for *life_ms*, in answer to what was sent at *sent_at*."""
+        key = (org, sup, simple, token)
+        held = self.__dict__.setdefault("_storage_claims", {}).setdefault(key, _StorageClaim())
+        held.given(sent_at, life_ms)
+        if held.stop is not None and held.keeper is None:
+            self._keep_storage_claim(key, held)
+        return held
+
+    def _keep_storage_claim(self, key, held: _StorageClaim) -> None:
+        """Renew the claim, from a thread of its own, until the work under it has ended."""
+        stop = held.stop
+
+        def keep():
+            while not stop.wait(held.renew_every):
+                if held.over:
+                    return
+                try:
+                    self._renew_storage_claim(key, held)
+                except Exception as e:   # noqa: BLE001 - tried again; the worker asks for itself
+                    logger.debug(f"[redis-catalog] storage claim of {key[:3]} not renewed: {e}")
+
+        held.keeper = threading.Thread(target=keep, daemon=True, name="supertable-storage-claim")
+        held.keeper.start()
+
+    def _renew_storage_claim(self, key, held: _StorageClaim) -> bool:
+        org, sup, simple, token = key
+        keys = [RK.meta_storage_workers(org, sup)]
+        if simple is not None:
+            keys.append(RK.lock_leaf(org, sup, simple))
+        sent = _claim_now()
+        life = int(self._claim_script(self._LUA_RENEW_STORAGE_CLAIM)(
+            keys=keys, args=[simple if simple is not None else "*", token, self._STORAGE_CLAIM_MS]) or 0)
+        if life <= 0:
+            held.over = True
+            return False
+        if not held.over:
+            held.given(sent, life)
+        return True
+
+    def _storage_claim_is_sure(self, key) -> bool:
+        """Whether the claim is surely still its worker's: by the clock, or by Redis when the clock does not say so."""
+        held = self.__dict__.get("_storage_claims", {}).get(key)
+        if held is None or held.over:
+            return False
+        if _claim_now() < held.sure_until:
+            return True
         try:
-            reply = self.r.eval(self._LUA_REQUIRE_OUTPUT_FENCE + """
-local worker = redis.call('HGET', KEYS[4], ARGV[2])
-if worker and worker ~= ARGV[1] then return {-3} end
-redis.call('HSET', KEYS[4], ARGV[2], ARGV[1])
-return {1}
-""", len(keys), *keys, token, simple)
-            self._checked_output_reply(org, sup, simple, reply)
+            return self._renew_storage_claim(key, held) and _claim_now() < held.sure_until
+        except redis.RedisError as e:
+            logger.warning(f"[redis-catalog] storage claim of {key[:3]} could not be checked: {e}")
+            return False
+
+    @contextmanager
+    def _storage_work(self, key, lost: Callable[[], Exception]):
+        """Do the work of the block under the claim *key*: it is renewed for
+        that long, and every change to the storage the work asks about
+        (``storage_interface.before_change``) raises what *lost* returns once
+        the claim is not surely the worker's any more."""
+        held = self.__dict__.setdefault("_storage_claims", {}).setdefault(key, _StorageClaim())
+        held.stop = threading.Event()
+        held.keeper = None
+        if held.sure_until and not held.over:
+            self._keep_storage_claim(key, held)
+
+        def ask():
+            if not self._storage_claim_is_sure(key):
+                raise lost()
+
+        asked = before_change.set(ask)
+        try:
             yield
         finally:
-            self.release_storage_worker(org, sup, simple, token)
+            before_change.reset(asked)
+            held.stop.set()
+            held.stop = held.keeper = None
+
+    def storage_claim(self, org: str, sup: str, simple: Optional[str], token: str):
+        """The block in which a drop removes what it claimed: *simple*'s
+        folders, or with ``None`` the lake's.
+
+        The claim itself is taken by :meth:`begin_table_deletion` or
+        :meth:`begin_namespace_deletion`.  It is renewed while the block
+        runs.  A worker that was stopped for longer than its claim lasts (the
+        process frozen, Redis out of reach) finds that out before the next
+        object it would remove, and removes nothing more.  It raises
+        ``DeletionInProgressError`` when the drop is still pending, for a
+        retry to finish, and ``LockLostError`` when another worker finished
+        it meanwhile: what is under the name now is then not this drop's.
+        """
+        def lost():
+            intents = [RK.meta_namespace_deletion_intent(org, sup)]
+            if simple is not None:
+                intents.append(RK.meta_table_deletion_intent(org, sup, simple))
+            try:
+                pending = bool(self.r.exists(*intents))
+            except redis.RedisError:
+                pending = True
+            return DeletionInProgressError(org, sup, simple) if pending else LockLostError(org, sup, simple or "*")
+
+        return self._storage_work((org, sup, simple, token), lost)
+
+    @contextmanager
+    def mirror_storage_write(self, org: str, sup: str, simple: str, token: str):
+        """Keep a synchronous mirror update and a drop from sharing a prefix.
+
+        *token* is the writer's table lock.  The claim is the one its schema
+        script, or its read of the mirrors, took with the lock's own round
+        trip; it is asked for here when neither did.  It is renewed while the
+        block runs and given up with the lock (:meth:`release_simple_lock`).
+        A writer stopped for longer than its claim lasts writes no mirror
+        commit and starts no format once it goes on: ``LockLostError``.
+        """
+        key = (org, sup, simple, token)
+        held = self.__dict__.get("_storage_claims", {}).get(key)
+        if held is None or held.over:
+            keys = [*self._output_fence_keys(org, sup, simple), RK.meta_storage_workers(org, sup)]
+            sent = _claim_now()
+            reply = self._checked_output_reply(org, sup, simple, self._claim_script(self._LUA_CLAIM_OUTPUT_STORAGE)(
+                keys=keys, args=[token, simple, self._STORAGE_CLAIM_MS]))
+            self._storage_claim_given(org, sup, simple, token, int(reply[1]), sent)
+        with self._storage_work(key, lambda: LockLostError(org, sup, simple)):
+            yield
+
+    def mirrors_for_output(self, org: str, sup: str, simple: str, token: str) -> List[str]:
+        """The lake's mirror formats, read under the writer's lock *token*.
+
+        Where one is on, the same script claims the table's storage for the
+        mirror step that follows, as :meth:`store_schema_and_read_mirrors`
+        does for a write.  Raises what a claim raises: a pending drop, a lost
+        lock.
+        """
+        keys = [*self._output_fence_keys(org, sup, simple), RK.meta_mirrors(org, sup),
+                RK.meta_storage_workers(org, sup)]
+        sent = _claim_now()
+        _, claimed, raw = self._checked_output_reply(
+            org, sup, simple, self._claim_script(self._LUA_READ_OWNED_MIRRORS)(
+                keys=keys, args=[token, simple, self._STORAGE_CLAIM_MS]))
+        if int(claimed or 0) > 0:
+            self._storage_claim_given(org, sup, simple, token, int(claimed), sent)
+        try:
+            formats = self._mirrors_from_raw(raw)
+        except (ValueError, TypeError, AttributeError):
+            formats = []
+        (_UNMIRRORED_LAKES.discard if formats else _UNMIRRORED_LAKES.add)((org, sup))
+        return formats
 
     def check_deletion_pending(self, org: str, sup: str, simple: str) -> None:
         """Identify a pending drop when a write encounters missing files."""
@@ -3117,56 +3522,89 @@ return {1}
         if lake or table:
             raise DeletionInProgressError(org, sup, None if lake else simple)
 
-    def begin_table_deletion(self, org: str, sup: str, simple: str, token: str) -> None:
-        """Fence publication before the cleanup owner touches storage."""
-        reply = self.r.eval("""
-if redis.call('GET', KEYS[1]) ~= ARGV[1]
-   or redis.call('HGET', KEYS[5], ARGV[2]) ~= ARGV[1] then
-  return 0
-end
-if redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
-redis.call('SET', KEYS[2], ARGV[1])
-redis.call('DEL', KEYS[3], KEYS[4])
-return 1
-""", 6, RK.lock_leaf(org, sup, simple), RK.meta_table_deletion_intent(org, sup, simple),
-                            RK.meta_parquet_manifest(org, sup, simple),
-                            RK.meta_operation_generation(org, sup, simple),
-                            RK.meta_storage_workers(org, sup), RK.meta_namespace_deletion_intent(org, sup),
-                            token, simple)
-        if reply == -1:
-            raise DeletionInProgressError(org, sup)
-        if reply != 1:
-            raise LockLostError(org, sup, simple)
+    def begin_table_deletion(self, org: str, sup: str, simple: str, token: str) -> bool:
+        """Claim the table's storage for its drop and fence publication,
+        before the drop touches storage.
 
-    def claim_table_deletion(self, org: str, sup: str, simple: str, token: str, *, pending_only: bool) -> bool:
-        """Claim the table's cleanup before waiting for the writer lease.
+        *token* holds the table's lock.  The claim outlives the lock should
+        the lock be lost while a removal is under way, so that no retry can
+        clear the intent and recreate the name while this worker can still
+        delete under it.  Another worker's claim that still stands (its
+        worker lost the lock and is at work yet) refuses this one:
+        ``DeletionInProgressError`` with ``storage_active``.
 
-        A recursive storage operation can outlive the renewable table lease.
-        Its cleanup claim survives lease loss, so no retry can clear the
-        intent and recreate the name while that operation can still delete it.
+        Returns whether the table had a versioned mirror published, or its
+        drop was pending already: the drop then names the generations its
+        manifests folder holds (``retire_parquet_generations``).
         """
-        reply = self.r.eval("""
-if ARGV[3] == '1' and redis.call('EXISTS', KEYS[3]) == 0 then return 0 end
-if redis.call('EXISTS', KEYS[2]) == 1 then return -1 end
-local worker = redis.call('HGET', KEYS[1], ARGV[2])
-if worker == ARGV[1] then return 1 end
-if worker then return -2 end
-redis.call('HSET', KEYS[1], ARGV[2], ARGV[1])
-return 1
-""", 3, RK.meta_storage_workers(org, sup), RK.meta_namespace_deletion_intent(org, sup),
-                          RK.meta_table_deletion_intent(org, sup, simple), token, simple, "1" if pending_only else "0")
+        sent = _claim_now()
+        reply = self._claim_script(self._LUA_BEGIN_TABLE_DELETION)(
+            keys=[RK.lock_leaf(org, sup, simple), RK.meta_table_deletion_intent(org, sup, simple),
+                  RK.meta_parquet_manifest(org, sup, simple), RK.meta_operation_generation(org, sup, simple),
+                  RK.meta_storage_workers(org, sup), RK.meta_namespace_deletion_intent(org, sup)],
+            args=[token, simple, self._STORAGE_CLAIM_MS])
         if reply == -2:
             raise DeletionInProgressError(org, sup, simple, storage_active=True)
         if reply == -1:
             raise DeletionInProgressError(org, sup)
-        return reply == 1
+        if not isinstance(reply, (list, tuple)) or reply[0] != 1:
+            raise LockLostError(org, sup, simple)
+        self._storage_claim_given(org, sup, simple, token, int(reply[1]), sent)
+        # Whether the table's generations may need naming from its folder:
+        # it had a versioned mirror published, or its drop was pending.
+        return len(reply) < 3 or int(reply[2]) != 0
+
+    def retire_parquet_generations(self, org: str, sup: str, simple: str, token: str,
+                                   generations: Iterable[str]) -> None:
+        """Remove the publication acknowledgements of *generations*, for the
+        drop that holds the table (*token*: its lock, intent and claim).
+
+        The drop names them from the table's manifests folder before it
+        removes that: an acknowledgement an earlier release stored has no
+        expiry and is in no index, and nothing else finds it.  Nothing is
+        sent for no generation.
+        """
+        keys = [RK.meta_parquet_generation(org, sup, simple, generation) for generation in generations]
+        for start in range(0, len(keys), 1000):
+            reply = self._claim_script(self._LUA_RETIRE_PARQUET_GENERATIONS)(
+                keys=[RK.lock_leaf(org, sup, simple), RK.meta_table_deletion_intent(org, sup, simple),
+                      RK.meta_storage_workers(org, sup), RK.meta_parquet_generation_index(org, sup, simple),
+                      *keys[start:start + 1000]],
+                args=[token, simple])
+            if reply != 1:
+                raise LockLostError(org, sup, simple)
 
     def release_storage_worker(self, org: str, sup: str, simple: Optional[str], token: str) -> bool:
-        """Release an idle cleanup owner. Recovery requires its storage calls to have stopped."""
-        return self.r.eval("""
-if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
-return redis.call('HDEL', KEYS[1], ARGV[1])
-""", 1, RK.meta_storage_workers(org, sup), simple if simple is not None else "*", token) == 1
+        """Give up a storage claim: the table's, or with ``None`` the lake's.
+
+        For the worker that took it: a claim ends by itself once its worker
+        has stopped (see :meth:`storage_claim`).  Nothing is sent for a claim
+        this catalog knows to be gone already.  *token* is the worker's own,
+        or the whole value of the claim's field.
+        """
+        claims = self.__dict__.get("_storage_claims")
+        held = claims.pop((org, sup, simple, token), None) if claims else None
+        if held is not None:
+            if held.over:
+                return False
+            held.over = True
+        return self._claim_script(self._LUA_RELEASE_STORAGE_CLAIM)(
+            keys=[RK.meta_storage_workers(org, sup)], args=[simple if simple is not None else "*", token]) == 1
+
+    def storage_claim_stands(self, org: str, sup: str, simple: Optional[str]) -> bool:
+        """Whether a claim on *simple*'s storage (with ``None``, the lake's) stands now.
+
+        Asked by a table drop that waited for the table's lock in vain, to
+        tell work that claims the storage from any other holder of the lock.
+        """
+        return int(self._claim_script(self._LUA_STORAGE_CLAIM_STANDS)(
+            keys=[RK.meta_storage_workers(org, sup)], args=[simple if simple is not None else "*"]) or 0) == 1
+
+    def _storage_claim_is_gone(self, org: str, sup: str, simple: Optional[str], token: str) -> None:
+        """The claim went with what it guarded: nothing is left to give up."""
+        held = self.__dict__.get("_storage_claims", {}).get((org, sup, simple, token))
+        if held is not None:
+            held.over = True
 
     def delete_simple_table(self, org: str, sup: str, simple: str, *, lock_token: Optional[str] = None) -> bool:
         """Remove the table's catalog metadata after its storage is removed."""
@@ -3184,7 +3622,18 @@ return redis.call('HDEL', KEYS[1], ARGV[1])
         ]
         workers = RK.meta_storage_workers(org, sup)
         if lock_token is not None:
+            # The index of generation keys is read only when the script finds
+            # one in it: a table that never had a versioned mirror, or whose
+            # drop has retired them already, is removed in one round trip.
+            generations: List[Any] = []
             while True:
+                reply = self._claim_script(self._LUA_DELETE_OWNED_TABLE)(
+                    keys=[*keys, workers, *generations], args=[lock_token, simple])
+                if reply == 1:
+                    self._storage_claim_is_gone(org, sup, simple, lock_token)
+                    return True
+                if reply != 2:
+                    raise LockLostError(org, sup, simple)
                 # Pass generation keys explicitly so the fenced script only
                 # accesses the keys the client has declared to Redis.
                 generations = self.r.zrange(keys[5], 0, 255)
@@ -3192,32 +3641,9 @@ return redis.call('HDEL', KEYS[1], ARGV[1])
                 if any(not (key.decode() if isinstance(key, bytes) else key).startswith(prefix)
                        for key in generations):
                     raise redis.ResponseError("Parquet generation index contains another table's key")
-                reply = self.r.eval("""
-if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[1]
-   or redis.call('HGET', KEYS[7], ARGV[2]) ~= ARGV[1] then
-  return 0
-end
-if #KEYS > 7 then
-  redis.call('DEL', unpack(KEYS, 8))
-  redis.call('ZREM', KEYS[6], unpack(KEYS, 8))
-end
-if redis.call('ZCARD', KEYS[6]) > 0 then return 2 end
-redis.call('DEL', unpack(KEYS, 1, 6))
-redis.call('HDEL', KEYS[7], ARGV[2])
-return 1
-""", len(keys) + 1 + len(generations), *keys, workers, *generations, lock_token, simple)
-                if reply == 1:
-                    return True
-                if reply != 2:
-                    raise LockLostError(org, sup, simple)
         try:
-            reply = self.r.eval("""
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 or redis.call('EXISTS', KEYS[2], KEYS[4]) ~= 0 then
-  return 0
-end
-redis.call('DEL', unpack(KEYS, 3))
-return 1
-""", len(keys) + 2, workers, RK.meta_namespace_deletion_intent(org, sup), *keys, simple)
+            reply = self._claim_script(self._LUA_DELETE_UNOWNED_TABLE)(
+                keys=[workers, RK.meta_namespace_deletion_intent(org, sup), *keys], args=[simple])
             if reply != 1:
                 raise DeletionInProgressError(org, sup, simple)
             return True
@@ -3249,19 +3675,39 @@ return ARGV[1]
         return json.loads(raw)["intent_id"]
 
     def begin_namespace_deletion(self, org: str, sup: str, token: str) -> str:
-        """Claim lake cleanup and establish or resume its publication fence."""
+        """Claim lake cleanup and establish or resume its publication fence.
+
+        Table work that holds a claim in the lake (a mirror step, a
+        compaction's tidying, a table drop) is waited for, as a table drop
+        waits for the table's lock: the lock of each such table is taken and
+        given back, for up to ``_DROP_WAIT_S`` in all.  A claim that still
+        stands once its table's lock was free is a worker's that lost the
+        lock and is at work yet, and so is another lake drop's claim: those
+        refuse this drop at once (``DeletionInProgressError`` with
+        ``storage_active``).
+        """
         intent = {"intent_id": token, "started_at_ms": _now_ms()}
-        raw = self.r.eval("""
-if redis.call('HGET', KEYS[1], '*') == ARGV[1] then return redis.call('GET', KEYS[2]) end
-if redis.call('HLEN', KEYS[1]) ~= 0 then return false end
-redis.call('HSET', KEYS[1], '*', ARGV[1])
-redis.call('SET', KEYS[2], ARGV[2], 'NX')
-return redis.call('GET', KEYS[2])
-""", 2, RK.meta_storage_workers(org, sup), RK.meta_namespace_deletion_intent(org, sup),
-                          token, json.dumps(intent))
-        if raw is None:
-            raise DeletionInProgressError(org, sup, storage_active=True)
-        return json.loads(raw)["intent_id"]
+        keys = [RK.meta_storage_workers(org, sup), RK.meta_namespace_deletion_intent(org, sup)]
+        deadline = time.monotonic() + self._DROP_WAIT_S
+        unlocked: Set[Tuple[str, str]] = set()
+        while True:
+            sent = _claim_now()
+            reply = self.r.eval(self._LUA_BEGIN_NAMESPACE_DELETION, len(keys), *keys,
+                                token, json.dumps(intent), self._STORAGE_CLAIM_MS)
+            if int(reply[0]) == 1:
+                self._storage_claim_given(org, sup, None, token, int(reply[1]), sent)
+                return json.loads(reply[2])["intent_id"]
+            busy = [value.decode() if isinstance(value, bytes) else str(value) for value in reply[1:]]
+            at_work = set(zip(busy[0::2], busy[1::2]))
+            if any(table == "*" or (table, holder) in unlocked for table, holder in at_work):
+                raise DeletionInProgressError(org, sup, storage_active=True)
+            for table, holder in sorted(at_work):
+                left = deadline - time.monotonic()
+                lease = self.acquire_simple_lock(org, sup, table, timeout_s=int(left)) if left >= 1 else None
+                if not lease:
+                    raise DeletionInProgressError(org, sup, storage_active=True)
+                self.release_simple_lock(org, sup, table, lease)
+                unlocked.add((table, holder))
 
     def delete_super_table(self, org: str, sup: str, count: int = 1000, *, deletion_token: Optional[str] = None) -> int:
         """Delete the lake's Redis namespace under its exclusive cleanup claim.
@@ -3275,7 +3721,8 @@ return redis.call('GET', KEYS[2])
             token = secrets.token_hex(16)
             try:
                 self.begin_namespace_deletion(org, sup, token)
-                return self.delete_super_table(org, sup, count, deletion_token=token)
+                with self.storage_claim(org, sup, None, token):
+                    return self.delete_super_table(org, sup, count, deletion_token=token)
             finally:
                 self.release_storage_worker(org, sup, None, token)
 
@@ -3285,14 +3732,12 @@ return redis.call('GET', KEYS[2])
         kept = {root, intent, workers}
 
         def delete_batch(keys, *, final=False):
-            reply = self.r.eval("""
-if redis.call('HGET', KEYS[1], '*') ~= ARGV[1] then return -1 end
-local removed = redis.call('DEL', unpack(KEYS, 2))
-if ARGV[2] == '1' then redis.call('HDEL', KEYS[1], '*') end
-return removed
-""", len(keys) + 1, workers, *keys, deletion_token, "1" if final else "0")
+            reply = self.r.eval(self._LUA_DELETE_NAMESPACE_KEYS, len(keys) + 1, workers, *keys,
+                                deletion_token, "1" if final else "0")
             if reply < 0:
                 raise DeletionInProgressError(org, sup)
+            if final:
+                self._storage_claim_is_gone(org, sup, None, deletion_token)
             return reply
 
         deleted = 0

@@ -21,11 +21,12 @@ from supertable.utils.sql_parser import SQLParser
 from supertable.utils.engine_reading import (
     condition_may_hold_a_zone, name_as_compared, temporal_types_of_condition,
 )
+from supertable.utils.engine_reading import condition_holds_distinct_beside_or
 from supertable.data_classes import Reflection
 from supertable.processing import ROWID_COL as ROWID_SYSTEM_COL, TIMESTAMP_COL as TIMESTAMP_SYSTEM_COL
 from supertable.processing import session_timezone_is_utc
 from supertable.engine.float_scan import tables_needing_float_materialization
-from supertable.legacy_columns import is_suffixed_system_column
+from supertable.legacy_columns import SYSTEM_COLUMNS, is_suffixed_system_column
 from supertable.rbac.access_control import _check_column_policy
 
 from supertable.engine.engine_common import (
@@ -48,6 +49,7 @@ from supertable.engine.engine_common import (
     source_has_no_rowid,
     vector_parts,
     widen_projection_for_row_filter,
+    row_filter_names,
     TombstoneCache,
     KeptViews,
     kept_view_table_id,
@@ -57,6 +59,7 @@ from supertable.engine.engine_common import (
     FILE_ACCESS_OPEN,
     EVERY_COLUMN,
 )
+from supertable.engine.engine_common import shown_as_read
 
 
 # Shared engine state: a pool of DuckDB databases.
@@ -657,9 +660,12 @@ def _current_database() -> _Database:
 def _shows_zoned_columns(snapshot, names, zoned) -> bool:
     if names.intersection(zoned):
         return True
-    return bool(getattr(snapshot, "files_to_check_names", None)) and any(
-        is_suffixed_system_column(name) and name.rsplit("_", 1)[0] in zoned for name in names
-    )
+    if not getattr(snapshot, "files_to_check_names", None):
+        return False
+    # Statistics from before the exact type name a zoned field, element or
+    # map value by its leaf alone ("__rowid__.t"), at any depth.
+    legacy = {name.rsplit("_", 1)[0] for name in names if is_suffixed_system_column(name)}
+    return bool(legacy) and any(column.partition(".")[0] in legacy for column in zoned)
 
 
 def _local_quantifiers(reflection, parser) -> tuple:
@@ -749,6 +755,94 @@ def _check_quantified_temporal_casts(cursor, query: str) -> None:
             pending.extend(node)
 
 
+def _quantified_casts_to_check(reflection, parser, local_quantifiers, alias_to_columns, alias_to_possible) -> bool:
+    """Whether ``_check_quantified_temporal_casts`` has anything to find in
+    this read.
+
+    It binds the query once more, and a bind opens every file of every table
+    again, so it is asked for only where a quantified comparison could have
+    DuckDB turn a DATE or a timestamp without a zone into one with a zone:
+    the session is not in UTC, the read can hold a value with a zone, and
+    some comparison that no cast was written into has neither
+
+      * a left side without a zone: a constant or a cast that has none, or
+        a name that is certainly a column of a stored table, where no table
+        it could be a column of has a zoned column of that name; nor
+      * a subquery whose one column is a constant or a cast that holds no
+        DATE and no timestamp without a zone.
+
+    ``id IN (SELECT id FROM other)`` has the first, whatever else the tables
+    hold.  Every other comparison is checked as it was.
+    """
+    operands = parser.quantified_operands()
+    if session_timezone_is_utc() or len(local_quantifiers) >= len(operands):
+        return False
+    if not (parser.may_hold_a_zone() or any(s.columns_with_a_zone != () for s in reflection.supers)):
+        return False
+    sides = parser.quantified_sides()
+    if len(sides) != len(operands):
+        return True
+    readings = planned_readings_of(parser) or {}
+    tables = {table.alias: table for table in parser.get_table_tuples()}
+    snapshots = {(s.super_name, s.simple_name): s for s in reflection.supers}
+    policies = getattr(reflection, "rbac_views", None) or {}
+
+    def column_of(written, name) -> Optional[Tuple[bool, bool]]:
+        """Whether the view of the table the query writes as *written* shows
+        a column *name* for certain, and whether a column of that name
+        could hold a zone; ``None`` where the table is not known.
+
+        The files a read scans are described by their statistics, so a
+        column one of them holds is in the view of them, unless the view is
+        narrowed to other columns or the role may not see it."""
+        table = tables.get((readings.get(written) or (None,))[0])
+        snapshot = snapshots.get((table.super_name, table.simple_name)) if table is not None else None
+        if snapshot is None or not snapshot.files or snapshot.columns_with_a_zone is None:
+            return None
+        # A zoned field of a struct, or an element of a list, is named with
+        # the column it is in where the statistics cannot place it.
+        zoned = any(held == name or held.startswith(name + ".")
+                    for held in (name_as_compared(str(column)) for column in snapshot.columns_with_a_zone))
+        listed = alias_to_columns.get(table.alias) or ()
+        narrowed_to = {name_as_compared(str(column))
+                       for column in (*listed, *(alias_to_possible.get(table.alias) or ()))}
+        policy = policies.get(table.alias)
+        allowed = [str(column) for column in (getattr(policy, "allowed_columns", None) or ["*"])]
+        excluded = {name_as_compared(str(column)) for column in (getattr(policy, "excluded_columns", None) or ())}
+        shown = (name in (snapshot.columns_held or ())
+                 # The files' names of these are not the view's.
+                 and name not in SYSTEM_COLUMNS and not is_suffixed_system_column(name)
+                 and (not listed or name in narrowed_to)
+                 and name not in excluded
+                 and (allowed == ["*"] or name in {name_as_compared(column) for column in allowed}))
+        return shown, zoned
+
+    def has_no_zone(left) -> bool:
+        if left is True:
+            return True
+        if not isinstance(left, tuple):
+            return False
+        columns = [column_of(written, left[1]) for written in left[0]]
+        return (None not in columns and any(shown for shown, _ in columns)
+                and not any(zoned for _, zoned in columns))
+
+    def has_no_local_time(right) -> bool:
+        if not isinstance(right, tuple):
+            return right is True
+        written, names = right
+        table = tables.get((readings.get(written) or (None,))[0])
+        if table is None:
+            return False
+        snapshot = snapshots.get((table.super_name, table.simple_name))
+        return snapshot is not None and all(
+            name in snapshot.plain_columns and (column_of(written, name) or (False,))[0]
+            for name in names)
+
+    rewritten = set(local_quantifiers)
+    return any(index not in rewritten and not has_no_zone(left) and not has_no_local_time(right)
+               for index, (left, right) in enumerate(sides))
+
+
 def _explain_prefix(options: str) -> str:
     return "EXPLAIN " + ((options.strip() + " ") if options and options.strip() else "")
 
@@ -777,6 +871,40 @@ def _must_guard_date_expressions(reflection: Reflection, parser: SQLParser) -> b
         if _shows_zoned_columns(snapshot, names, snapshot.columns_with_a_zone):
             return True
     return False
+
+
+def _query_decides_distinct_as_read(parser: SQLParser) -> bool:
+    """Whether the query holds a comparison DuckDB can decide wrongly from a
+    column's bounds: an IS [NOT] DISTINCT FROM and an OR, a NOT or a WITH
+    query, as DuckDB reads it (``engine_reading``: "A comparison decided
+    wrongly from a column's bounds").
+
+    DuckDB (1.5.5) hands an OR that holds ``c IS DISTINCT FROM 5`` beside
+    another test of ``c`` down to the scan, and leaves out the files, the
+    row groups and the table segments whose bounds pass neither: with them
+    the NULLs, which pass the first."""
+    asks = getattr(parser, "distinct_beside_or", None)
+    return callable(asks) and asks() is True
+
+
+def _aliases_decided_as_read(reflection: Reflection, parser: SQLParser, aliases) -> set:
+    """The aliases among *aliases* whose every column the reflection shows
+    through an expression of its own value, so that DuckDB decides no
+    comparison of it from a column's bounds.
+
+    Every alias when the query holds such a comparison
+    (``_query_decides_distinct_as_read``).  Otherwise each alias whose row
+    filter, of a role or of a share, holds one: the filter is applied in a
+    statement of its own that reads the alias's view
+    (``_materialize_row_policy``), and the query reads the filtered rows,
+    not that view.  Every other read is shown its columns as it always was.
+    """
+    if _query_decides_distinct_as_read(parser):
+        return set(aliases)
+    policies = getattr(reflection, "rbac_views", None) or {}
+    return {alias for alias in aliases
+            if condition_holds_distinct_beside_or(
+                getattr(policies.get(alias), "where_clause", None))}
 
 
 def _shared_state():
@@ -831,6 +959,38 @@ def _let_go_if_invalidated(database: Optional[_Database], con, error: BaseExcept
                 f"the next read on it makes a new connection")
 
 
+#: What DuckDB raises for the statement, for the memory it was given, for a
+#: read that was interrupted, or for a database it can no longer use, and not
+#: for the files it reads.  They are told as they are, as before.
+_NOT_OF_THE_FILES = (
+    duckdb.BinderException, duckdb.CatalogException, duckdb.ParserException,
+    duckdb.SyntaxException, duckdb.OutOfMemoryException, duckdb.InterruptException,
+    duckdb.FatalException, duckdb.InternalException,
+)
+
+
+def _told_of_files(error: BaseException, alias: Optional[str], reflection) -> BaseException:
+    """What the caller is told of *error*, which ended the set-up of a read
+    while the files of table *alias* were being made ready (``None``: while
+    none were).
+
+    Where a row filter, a role's or a share's, holds the caller to some rows
+    of the table, DuckDB's own text is not the caller's to see: it names the
+    data file by its path, and can hold a value of a row the filter hides.
+    What DuckDB raised there, other than those of ``_NOT_OF_THE_FILES``, is
+    said in the library's words, as for the copy of the permitted rows
+    (``_materialize_row_policy``): the files could not be read.  Known by
+    the type alone.  What the library raises itself (a ``ValueError``, a
+    builtin ``PermissionError``) is no DuckDB error and stays as it is, and
+    so does every error of a table no row filter holds."""
+    policy = (getattr(reflection, "rbac_views", None) or {}).get(alias) if alias is not None else None
+    if (not getattr(policy, "where_clause", None) or not isinstance(error, duckdb.Error)
+            or isinstance(error, _NOT_OF_THE_FILES)):
+        return error
+    kind = type(error) if isinstance(error, (duckdb.IOException, duckdb.HTTPException)) else duckdb.IOException
+    return kind(f"Could not read the data files for table alias {alias!r}.")
+
+
 def _materialize_row_policy(cursor, database, connection, table, source, alias, base_view=None) -> None:
     # Bind the caller's SQL only after this independent statement has applied
     # the policy. DuckDB's errors here can contain values that it filtered out.
@@ -845,19 +1005,42 @@ def _materialize_row_policy(cursor, database, connection, table, source, alias, 
         ):
             # A damaged column chunk can raise the same class as a policy
             # exception. Drain the unfiltered source only on this error path.
+            # What DuckDB raises once the reader is being drained reaches
+            # Python as a builtin OSError, whatever its class in DuckDB (the
+            # Arrow stream has one error code), with DuckDB's text: the path
+            # of the file, or "INTERRUPT Error: Interrupted!" when another
+            # thread's failure stopped the read first.
             try:
                 result = cursor.execute(f"SELECT * FROM {quote_identifier(base_view)}")
                 with result.to_arrow_reader(65_536) as batches:
                     for _ in batches:
                         pass
-            except duckdb.Error as source_error:
+            except (duckdb.Error, OSError) as source_error:
+                # Which file, and what is wrong with it, is for the operator's log.
+                logger.warning(f"[duckdb.files] the data files of table alias {alias!r} could not be read: {source_error}")
                 _let_go_if_invalidated(database, connection, source_error)
                 raise duckdb.IOException(f"Could not read the data files for table alias {alias!r}.") from None
         raise PermissionError(f"Could not apply the row filter for table alias {alias!r}.") from None
 
 
-def _bind_original_relations(cursor, relations) -> None:
-    """Expose the authorized tables under the names used in the original SQL."""
+def _names_a_table_with_its_lake(parser) -> bool:
+    """Whether the query writes a table with a name before it (``lake.t``),
+    or does not say.  Such a table is bound under a schema of that name, and
+    a schema is the whole database's; a table written by its name alone is
+    bound as a temporary view, which is the connection's own."""
+    readings = planned_readings_of(parser)
+    return readings is None or any(schema for schema, _name, _alias in readings)
+
+
+def _bind_original_relations(cursor, relations, own_database: bool = True) -> None:
+    """Expose the authorized tables under the names used in the original SQL.
+
+    A table written by its name alone is a temporary view of *cursor*: no
+    other read of the database sees it, and it goes with the cursor.  One
+    written with its lake needs a schema, so the read has to be on a
+    database of its own (*own_database*)."""
+    if not own_database and any(schema for schema, _table in relations):
+        raise RuntimeError("Cannot bind a table written with its lake on a shared database.")
     for (schema, table), view in relations.items():
         name = quote_identifier(table)
         body = f"SELECT * FROM memory.main.{quote_identifier(view)}"
@@ -1060,6 +1243,7 @@ class DuckDBEngine:
             expose_rowid: bool = False,
             alias_to_filter_only: Optional[dict] = None,
             created_tables: Optional[List[str]] = None,
+            making: Optional[Dict[str, str]] = None,
             kept_views: Optional[List[str]] = None,
             alias_to_version: Optional[dict] = None,
             alias_to_possible: Optional[dict] = None,
@@ -1069,6 +1253,7 @@ class DuckDBEngine:
             row_policies: Optional[List[Tuple[str, str, str, str]]] = None,
             original_relations: Optional[dict] = None,
             local_quantifiers: tuple = (),
+            policy_views: Optional[List[str]] = None,
     ):
         """Build reflection -> tombstone -> RBAC views and rewrite the query.
 
@@ -1104,6 +1289,12 @@ class DuckDBEngine:
         ``created_tables`` tracks materialised reflections and isolated row
         policy relations so the caller can drop them when the read closes.
 
+        ``policy_views`` takes the statements that make a view over each of
+        those row policy relations, for a query that reads them through an
+        expression (``_query_decides_distinct_as_read``): the caller
+        runs them once the relations are there.  Where the relations are
+        made here (no ``row_policies``) the views are made here too.
+
         ``kept_views`` takes the views this query reads through that are kept
         on the connection for the next query (``KeptViews``): the one view of
         a table's files and vector, and a role's view over it, when the files
@@ -1128,6 +1319,10 @@ class DuckDBEngine:
         them for an alias in ``dated`` (``_dates_compared_as_read``); the
         table of a materialised reflection is then read with every column
         shown that way, in the view over it.
+
+        ``making`` holds, under ``"alias"``, the table whose files are being
+        made ready, while one's are: an error that ends the set-up there is
+        that table's (``_told_of_files``).
 
         Returns ``(executing_query, tried_presign)``.
         """
@@ -1185,6 +1380,7 @@ class DuckDBEngine:
             if (table.super_name, table.simple_name) in guarded_floats
         } if guarded_floats else set()
         scan_options = {}
+        hidden_legacy_aliases = {}
 
         def shown_where_held(alias) -> dict:
             """The names of *alias* for the functions that write a SELECT:
@@ -1215,6 +1411,8 @@ class DuckDBEngine:
 
         tried_presign = False
         for alias, table_name in alias_to_table_name.items():
+            if making is not None:
+                making["alias"] = alias
             files = alias_to_files[alias]
             cols = alias_to_columns[alias]
             possible = tuple(possible_of.get(alias) or ())
@@ -1227,13 +1425,35 @@ class DuckDBEngine:
                 policy = (getattr(reflection, "rbac_views", None) or {}).get(alias)
                 required = (*cols, *possible)
                 if not cols and getattr(policy, "where_clause", None):
-                    required = None
+                    # The names the role's view binds over every column, or
+                    # None where its filter does not say them all, or where
+                    # the policy names a system column in any spelling or
+                    # under a suffix: a legacy column so spelled is shown
+                    # under a name the files decide, which the policy's
+                    # names are not compared with.
+                    from supertable.legacy_columns import SYSTEM_COLUMNS
+                    from supertable.utils.helper import fold_column_name
+
+                    named = row_filter_names(policy.where_clause)
+                    listed = () if named is None else (
+                        *named, *(getattr(policy, "excluded_columns", None) or ()),
+                        *(name for name in (getattr(policy, "allowed_columns", None) or ()) if name != "*"))
+                    required = None if named is None or any(
+                        fold_column_name(name) in SYSTEM_COLUMNS or is_suffixed_system_column(name)
+                        for name in listed) else (*possible, *listed)
+                # Enforce physical exclusions also under the names assigned
+                # by the scan, including a coalesced legacy spelling.
+                excluded = getattr(policy, "excluded_columns", None) or ()
+                hidden = set()
                 projections = file_projections(
                     con, self.storage, files, source.files_to_check_names,
+                    **({"excluded_names": excluded, "hidden_aliases": hidden} if excluded else {}),
                     schema_names=(*source.columns, *getattr(source, "legacy_physical_names", ())),
                     referenced_names=required,
                     presigned=tried_presign, log_prefix=log_prefix,
                 )
+                if hidden:
+                    hidden_legacy_aliases[alias] = sorted(hidden)
                 if projections:
                     scan_options[alias] = {"file_projections": projections}
             policy = (getattr(reflection, "rbac_views", None) or {}).get(alias)
@@ -1390,6 +1610,8 @@ class DuckDBEngine:
         # where the loop above made one, a view of its own otherwise.
         tomb_of: set = set()
         for alias in list(query_alias_to_name.keys()):
+            if making is not None:
+                making["alias"] = alias
             if alias in folded:
                 # Its one view already does both.
                 query_alias_to_name[alias] = folded[alias]
@@ -1433,10 +1655,16 @@ class DuckDBEngine:
                 tried_presign = True
             created_views.append(view)
             query_alias_to_name[alias] = view
+        if making is not None:
+            making.clear()
 
         # RBAC projections on top of stripped data.
         rbac_views = getattr(reflection, "rbac_views", None) or {}
         filter_only = alias_to_filter_only or {}
+        if hidden_legacy_aliases:
+            filter_only = dict(filter_only)
+            for alias, hidden in hidden_legacy_aliases.items():
+                filter_only[alias] = [*filter_only.get(alias, ()), *hidden]
 
         def seen_where_held(alias) -> dict:
             """``shown_where_held`` for the role's view, which calls the
@@ -1448,6 +1676,13 @@ class DuckDBEngine:
             counts_rows_only = parser.counts_rows_only() is True
             policy_limit = parser.row_policy_limit()
             policy_tables: dict[str, str] = {}
+            # A role's filtered rows are a table, and a table has each
+            # column's least and greatest value as a file has: a query that
+            # holds a comparison DuckDB can decide wrongly from them reads
+            # the table through a view that shows every column through an
+            # expression of its own value, as the reflection is shown to it.
+            as_read = _query_decides_distinct_as_read(parser)
+            shown_policies: dict[str, str] = {}
             for alias in list(query_alias_to_name.keys()):
                 view_def = rbac_views.get(alias)
                 if view_def:
@@ -1480,6 +1715,28 @@ class DuckDBEngine:
                                 row_policies.append((held, body, alias, source))
                             policy_tables[body] = held
                         query_alias_to_name[alias] = held
+                        if as_read:
+                            shown = shown_policies.get(held)
+                            if shown is None:
+                                # Named as the table is named, so that what
+                                # an error quotes of the query names what it
+                                # named before.
+                                shown = shown_policies[held] = free_name(
+                                    f"rbac_{source}_{_uuid.uuid4().hex}",
+                                    lambda suffix: f"rbac_{source}_{suffix}")
+                                # This read's own: dropped when it closes,
+                                # before the table (views go first).
+                                created_views.append(shown)
+                                create = (f"CREATE VIEW {shown} AS SELECT * FROM "
+                                          f"{shown_as_read(held, (EVERY_COLUMN,))}")
+                                if row_policies is None:
+                                    con.execute(create)
+                                elif policy_views is not None:
+                                    policy_views.append(create)
+                                else:
+                                    raise RuntimeError(
+                                        "Cannot establish a view over a query-owned row filter table.")
+                            query_alias_to_name[alias] = shown
                         continue
 
                     # Over a kept view the role's view is kept too, found by
@@ -1588,7 +1845,12 @@ class DuckDBEngine:
             guard_dates = _must_guard_date_expressions(reflection, parser)
             guarded_floats = tables_needing_float_materialization(reflection, parser)
             preserve_names = parser.uses_original_relations() is True
-            if guarded_floats or preserve_names:
+            # The caller's own names for the tables are temporary views of
+            # the read's cursor, so such a read is on a database of the pool
+            # like any other; only a table written with its lake needs a
+            # database of the read's own (``_bind_original_relations``).
+            own_database = bool(guarded_floats) or (preserve_names and _names_a_table_with_its_lake(parser))
+            if own_database:
                 lease = _Lease(_Database(guard_dates=guard_dates), discard_on_release=True)
             else:
                 lease = _checkout(guard_dates=guard_dates)
@@ -1597,6 +1859,7 @@ class DuckDBEngine:
                 lease, reflection, parser, query_manager, timer_capture,
                 log_prefix, engine_config, batch_rows, explain,
                 explain_options, expose_rowid, guarded_floats, preserve_names,
+                own_database,
             )
         except BaseException:
             # Whatever failed, and wherever: the database is handed back.
@@ -1622,12 +1885,14 @@ class DuckDBEngine:
             expose_rowid: bool,
             guarded_floats=(),
             preserve_names: bool = False,
+            own_database: bool = True,
     ) -> "StreamHandle":
         """``stream`` on the database of *lease*."""
         database = lease.database
         con = None
         cursor = None
         st_file_access = None
+        making: Dict[str, str] = {}
         # The registries of the connection this query is set up on.  Taken
         # once, under the lock: the database has others once its connection
         # is replaced, and this query's tables and views are in these.
@@ -1635,6 +1900,7 @@ class DuckDBEngine:
         created_views: List[str] = []
         created_tables: List[str] = []
         row_policies: List[Tuple[str, str, str, str]] = []
+        policy_views: List[str] = []
         original_relations = {} if preserve_names else None
         acquired_dv_keys: List[str] = []
         # Views this query reads through that stay on the connection for the
@@ -1670,6 +1936,7 @@ class DuckDBEngine:
                     timer_capture, log_prefix, explain, explain_options,
                     expose_rowid, alias_to_filter_only,
                     created_tables=created_tables,
+                    making=making,
                     kept_views=kept_views, alias_to_version=alias_to_version,
                     alias_to_possible=alias_to_possible,
                     alias_to_several=alias_to_several,
@@ -1678,6 +1945,7 @@ class DuckDBEngine:
                     row_policies=row_policies,
                     original_relations=original_relations,
                     local_quantifiers=local_quantifiers,
+                    policy_views=policy_views,
                 )
                 apply_runtime_pragmas(con, engine_config)
 
@@ -1687,10 +1955,12 @@ class DuckDBEngine:
                 database.clear_leftovers()
             for table, source, alias, base_view in row_policies:
                 _materialize_row_policy(cursor, database, con, table, source, alias, base_view)
+            for create in policy_views:
+                cursor.execute(create)
             if original_relations:
-                _bind_original_relations(cursor, original_relations)
-            if (not session_timezone_is_utc() and len(local_quantifiers) < len(parser.quantified_operands())
-                    and (parser.may_hold_a_zone() or any(s.columns_with_a_zone != () for s in reflection.supers))):
+                _bind_original_relations(cursor, original_relations, own_database)
+            if _quantified_casts_to_check(
+                    reflection, parser, local_quantifiers, alias_to_columns, alias_to_possible):
                 query_to_bind = executing_query.removeprefix(_explain_prefix(explain_options)) if explain else executing_query
                 _check_quantified_temporal_casts(cursor, query_to_bind)
             rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
@@ -1736,6 +2006,10 @@ class DuckDBEngine:
                 kept_broken=True, lease=lease,
             ).close()
             _let_go_if_invalidated(database, con, e)
+            told = _told_of_files(e, making.get("alias"), reflection)
+            if told is not e:
+                logger.warning(f"{log_prefix}[duckdb.files] the data files of table alias {making['alias']!r} could not be read: {e}")
+                raise told from None
             raise
         except BaseException:
             # An interrupt (Ctrl-C in a notebook) is no ``Exception``.  What
@@ -1757,10 +2031,11 @@ class DuckDBEngine:
         name, the files, the columns, the column types, the columns read for
         a row filter only, the snapshot version, the names shown where the
         files hold them and the columns shown through an expression of their
-        own value (those the files do not all hold as one type, and the DATE
-        columns of a read that needs it); every path the query hands DuckDB;
-        and the aliases whose DATE columns are among those columns.  Nothing
-        here touches a connection."""
+        own value (those the files do not all hold as one type, the DATE
+        columns of a read that needs it, and every column of an alias of
+        ``_aliases_decided_as_read``); every path the query hands DuckDB;
+        and the aliases whose DATE columns are among those columns, or whose
+        every column is.  Nothing here touches a connection."""
         snapshots_by_key = {
             (sup.super_name, sup.simple_name): sup for sup in reflection.supers
         }
@@ -1772,19 +2047,36 @@ class DuckDBEngine:
         alias_to_possible: dict = {}
         alias_to_several: dict = {}
         alias_to_snapshot: dict = {}
+        # With the caller's own names bound, all aliases of a stored table
+        # bind one view by its original name, including aliases in a
+        # correlated subquery.  That view shows what any of them names: per
+        # table, the columns, the conditional references and the names shown
+        # where held of all its aliases together, and every column where one
+        # of them is read in full.
+        together: dict = {}
+        if parser.uses_original_relations() is True:
+            for td in parser.get_table_tuples():
+                named = together.setdefault((td.super_name, td.simple_name), [True, {}, {}, {}])
+                named[0] = named[0] and bool(td.columns) and not td.optional_columns
+                for held, names in zip(named[1:], (
+                        td.columns, td.optional_columns, getattr(td, "possible_columns", None))):
+                    for name in names or ():
+                        held.setdefault(name_as_compared(str(name)), name)
         for td in parser.get_table_tuples():
             sup = snapshots_by_key.get((td.super_name, td.simple_name))
             if not sup:
                 continue
             alias_to_snapshot[td.alias] = sup
             cols = list(td.columns or [])
+            optional_columns = list(td.optional_columns or [])
+            possible_columns = list(getattr(td, "possible_columns", None) or [])
             grant = rbac_views.get(td.alias)
             if grant is not None and grant.where_clause:
                 _check_column_policy(grant.allowed_columns, grant.excluded_columns, cols, td.simple_name)
-            if parser.uses_original_relations() is True:
-                # All aliases of a stored table bind the same view by its
-                # original name, including aliases in a correlated subquery.
-                cols = []
+            if (td.super_name, td.simple_name) in together:
+                narrowed, columns, optional, possibly = together[(td.super_name, td.simple_name)]
+                cols = list(columns.values()) if narrowed else []
+                optional_columns, possible_columns = list(optional.values()), list(possibly.values())
             # Names shown in this table's view where its files hold a column
             # of that name; see below.
             possible: List[str] = []
@@ -1804,7 +2096,7 @@ class DuckDBEngine:
                 _allowed_lower = None if _allowed == ["*"] else {name_as_compared(c) for c in _allowed}
                 excluded = {name_as_compared(c) for c in (getattr(_rbac, "excluded_columns", None) or [])}
                 _system = (ROWID_SYSTEM_COL, TIMESTAMP_SYSTEM_COL)
-                for candidate in (td.optional_columns or []):
+                for candidate in optional_columns:
                     low = name_as_compared(candidate)
                     if low not in have and low in known:
                         # The name IS a column of this table, so DuckDB would
@@ -1852,7 +2144,7 @@ class DuckDBEngine:
                 # (``engine_common.rbac_view_select``), not this one's: what
                 # is read of the files is the same under every role, and so
                 # is the one view kept of them.
-                possible.extend(getattr(td, "possible_columns", None) or [])
+                possible.extend(possible_columns)
                 shown = {name_as_compared(c) for c in cols}
                 possible = sorted({
                     name for name in (name_as_compared(c) for c in possible)
@@ -1930,6 +2222,12 @@ class DuckDBEngine:
             alias_to_several[alias] = already + tuple(
                 c for c in columns if name_as_compared(c) not in shown)
 
+        # And every column of a table read by a statement that holds a
+        # comparison DuckDB can decide wrongly from a column's bounds.
+        as_read = _aliases_decided_as_read(reflection, parser, alias_to_snapshot)
+        for alias in as_read:
+            alias_to_several[alias] = (EVERY_COLUMN,)
+
         # Every path this query hands DuckDB: the data files, and the parts of
         # each deletion vector, which are resolved as the data files are.
         paths = [f for files in alias_to_files.values() for f in files]
@@ -1940,7 +2238,7 @@ class DuckDBEngine:
         return (alias_to_table_name, alias_to_files, alias_to_columns,
                 alias_to_column_types, alias_to_filter_only,
                 alias_to_version, paths, alias_to_possible, alias_to_several,
-                set(dates))
+                set(dates) | as_read)
 
     @staticmethod
     def _dates_compared_as_read(parser, alias_to_snapshot: dict, alias_to_columns: dict,
