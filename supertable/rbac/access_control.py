@@ -11,7 +11,7 @@ from supertable.data_classes import TableDefinition
 # every write, and both of these were function-local — a needless sys.modules
 # lookup and frame setup on the hot path. No cycle: ``redis_catalog`` imports
 # ``rbac.permissions`` (a leaf) and never imports this module.
-from supertable.redis_catalog import RedisCatalog
+from supertable.redis_catalog import RedisCatalog, _role_error
 from supertable.rbac import role_manager as _role_manager
 from supertable.rbac.role_manager import RoleManager
 from supertable.rbac.permissions import has_permission, Permission, RoleType
@@ -213,8 +213,11 @@ def _check_scope_access(
     Returns the role document so a table-scoped caller can go on to check
     grants against it.
     """
-    role_manager = RoleManager(super_name=super_name, organization=organization)
-    role_info = _resolve_role(role_manager, role_name)
+    try:
+        role_manager = RoleManager(super_name=super_name, organization=organization)
+        role_info = _resolve_role(role_manager, role_name)
+    except _redis.RedisError as error:
+        raise _role_error(error) from None
     _require_permission(role_info, role_name, permission, label)
     return role_info
 
@@ -600,6 +603,8 @@ def _read_scope(
 
         if not has_permission(role_type, Permission.READ):
             raise PermissionError("You don't have permission to read the table.")
+    except _redis.RedisError as error:
+        raise _role_error(error) from None
     except PermissionError as refused:
         if named_from and named_from != super_name:
             raise PermissionError(

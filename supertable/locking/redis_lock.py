@@ -140,6 +140,11 @@ def _release_held_locks() -> None:
 atexit.register(_release_held_locks)
 
 
+class _RetriedToken(str):
+    """The original caller can still stop renewal if interrupted before return."""
+    requested: str
+
+
 class RedisLocking:
     """
     Generic Redis distributed lock with automatic heartbeat renewal.
@@ -201,6 +206,7 @@ class RedisLocking:
         while it is held.  The ``ttl_s`` controls crash recovery time only.
         """
         token = uuid.uuid4().hex if token is None else token
+        requested = token
         ttl = max(1, int(ttl_s))
         ttl_ms = ttl * 1000
         deadline = time.time() + max(1, int(timeout_s))
@@ -223,6 +229,11 @@ class RedisLocking:
                         return token
                 except redis.RedisError as e:
                     logger.debug(f"[redis-lock] acquire error on {key}: {e}")
+                    if try_acquire is not None:
+                        # A delayed acquisition must not restore a later
+                        # writer lease after it was given up or dropped.
+                        token = _RetriedToken(uuid.uuid4().hex)
+                        token.requested = requested
                 time.sleep(retry_interval)
         except BaseException:
             # Redis may have accepted the SET before the caller got its token.
@@ -320,7 +331,11 @@ class RedisLocking:
         heartbeat = None
         with self._held_lock:
             held_entry = self._held.get(key)
-            if held_entry is not None and held_entry[0] == token:
+            # An interruption between the retry and assignment leaves
+            # the caller with its original token. Stop renewing this
+            # attempt too. Only the exact Redis owner can delete a lock.
+            if held_entry is not None and (held_entry[0] == token or (
+                    isinstance(held_entry[0], _RetriedToken) and held_entry[0].requested is token)):
                 del self._held[key]
             if not self._held:
                 _forget_holder(self)

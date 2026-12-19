@@ -43,6 +43,8 @@ FILE_ERROR = "Could not read the data files for table alias 'text_data'."
 @pytest.fixture
 def damaged(monkeypatch):
     """(lake, the damaged file's path as the snapshot names it)."""
+    # The per-query engine configuration reads the environment again.
+    monkeypatch.setenv("SUPERTABLE_DUCKDB_THREADS", "1")
     one_thread = dataclasses.replace(real_settings, SUPERTABLE_DUCKDB_THREADS="1")
     monkeypatch.setattr(engine_common, "settings", one_thread)
     monkeypatch.setattr(engine_duckdb, "settings", one_thread)
@@ -106,7 +108,7 @@ def test_the_role_is_told_the_files_could_not_be_read_and_nothing_of_the_engines
         message = failure_of(lake, sql, route)
         assert message.endswith(FILE_ERROR), (route, message)
         assert message.removesuffix(FILE_ERROR) in ("", "stream failed: ", "Query execution failed: "), (route, message)
-        for told in (home, path, os.path.basename(path), ".parquet", "Interrupt"):
+        for told in (home, path, os.path.basename(path), ".parquet", "Interrupt", "SUPERTABLE_HOME", "IO Error", "/"):
             assert told not in message, (route, message)
 
 
@@ -116,3 +118,30 @@ def test_a_read_that_needs_no_damaged_value_is_answered(damaged):
         "north", engine=engine.DUCKDB)
     assert status is Status.OK, message
     assert frame.rows() == [(sum(range(0, ROWS, 2)),)]
+
+
+@pytest.mark.parametrize("route", ["execute", "stream", "schema", "query_sql"])
+def test_damage_on_an_unfiltered_read_is_reported_without_the_path(damaged, route):
+    lake, path = damaged
+    sql = "SELECT txt, CAST(id AS DECIMAL(20,0)) AS wide FROM text_data"
+    reader = DataReader(lake, ORG, sql)
+    if route == "execute":
+        frame, status, message = reader.execute(ADMIN, engine=engine.DUCKDB)
+        assert status is Status.ERROR and frame.is_empty()
+    else:
+        with pytest.raises(Exception) as failed:
+            if route == "query_sql":
+                query_sql(ORG, lake, sql, ROWS + 1, engine.DUCKDB, ADMIN)
+            else:
+                size = ROWS + 1 if route == "schema" else 8192
+                with reader.stream(ADMIN, engine=engine.DUCKDB, batch_rows=size) as handle:
+                    if route == "schema":
+                        _ = handle.schema
+                    list(handle.batches())
+        message = str(failed.value)
+    for text in (path, lake, "SUPERTABLE_HOME", "/", ".parquet", "IO Error"):
+        assert text not in message
+    assert "data files" in message
+    frame, status, message = DataReader(lake, ORG, "SELECT sum(id) FROM text_data").execute(
+        ADMIN, engine=engine.DUCKDB)
+    assert status is Status.OK and frame.rows() == [(sum(range(ROWS)),)], message

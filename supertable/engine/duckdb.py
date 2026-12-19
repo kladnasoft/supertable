@@ -6,6 +6,7 @@ import collections
 import contextlib
 import json
 import os
+import re
 import threading
 import time
 import uuid as _uuid
@@ -19,7 +20,7 @@ from supertable.config.settings import settings
 from supertable.query_plan_manager import QueryPlanManager
 from supertable.utils.sql_parser import SQLParser
 from supertable.utils.engine_reading import (
-    condition_may_hold_a_zone, name_as_compared, temporal_types_of_condition,
+    condition_may_hold_a_zone, name_as_compared, temporal_types_of_condition, unsafe_optimizers,
 )
 from supertable.utils.engine_reading import condition_holds_distinct_beside_or
 from supertable.data_classes import Reflection
@@ -873,6 +874,33 @@ def _must_guard_date_expressions(reflection: Reflection, parser: SQLParser) -> b
     return False
 
 
+def _unsafe_optimizers(reflection, parser):
+    """Include the independent statements which apply role and share filters."""
+    reading = getattr(parser, "_reading", None)
+    if reading is None:
+        disabled = set(unsafe_optimizers(getattr(parser, "original_query", None)))
+    else:
+        disabled = set(getattr(reading, "unsafe_optimizers", ()))
+    for view in (getattr(reflection, "rbac_views", None) or {}).values():
+        disabled.update(unsafe_optimizers(getattr(view, "where_clause", None), condition=True))
+    return disabled
+
+
+@contextlib.contextmanager
+def _statement_optimizers(connection, disabled):
+    """Settings are database-wide. Only a private database may change them."""
+    if not disabled:
+        yield
+        return
+    previous = connection.execute("SELECT current_setting('disabled_optimizers')").fetchone()[0]
+    combined = sorted(disabled.union(filter(None, previous.split(","))))
+    try:
+        connection.execute("SET GLOBAL disabled_optimizers = ?", [",".join(combined)])
+        yield
+    finally:
+        connection.execute("SET GLOBAL disabled_optimizers = ?", [previous])
+
+
 def _query_decides_distinct_as_read(parser: SQLParser) -> bool:
     """Whether the query holds a comparison DuckDB can decide wrongly from a
     column's bounds: an IS [NOT] DISTINCT FROM and an OR, a NOT or a WITH
@@ -970,22 +998,47 @@ _NOT_OF_THE_FILES = (
 
 
 def _told_of_files(error: BaseException, alias: Optional[str], reflection) -> BaseException:
-    """What the caller is told of *error*, which ended the set-up of a read
-    while the files of table *alias* were being made ready (``None``: while
-    none were).
+    """Keep paths and hidden values out of errors while preparing the source.
 
-    Where a row filter, a role's or a share's, holds the caller to some rows
-    of the table, DuckDB's own text is not the caller's to see: it names the
-    data file by its path, and can hold a value of a row the filter hides.
-    What DuckDB raised there, other than those of ``_NOT_OF_THE_FILES``, is
-    said in the library's words, as for the copy of the permitted rows
-    (``_materialize_row_policy``): the files could not be read.  Known by
-    the type alone.  What the library raises itself (a ``ValueError``, a
-    builtin ``PermissionError``) is no DuckDB error and stays as it is, and
-    so does every error of a table no row filter holds."""
-    policy = (getattr(reflection, "rbac_views", None) or {}).get(alias) if alias is not None else None
-    if (not getattr(policy, "where_clause", None) or not isinstance(error, duckdb.Error)
-            or isinstance(error, _NOT_OF_THE_FILES)):
+    A cast in the caller's own query is outside this phase. During setup
+    a conversion can involve either the source or a row policy.
+    """
+    if alias is None:
+        # A late file failure reaches the Arrow consumer as OSError. Keep
+        # conversion errors in the caller's own SQL distinct from that.
+        if isinstance(error, (duckdb.Error, OSError)):
+            message = str(error)
+            if message.startswith("Could not read the data files for table alias "):
+                return error
+            if (isinstance(error, duckdb.ConversionException) or message.startswith("Conversion Error:")) and any(
+                    part in message for part in ("/", "\\", "SUPERTABLE_HOME", "IO Error")):
+                return type(error)("Conversion Error: Could not convert a value. Check the requested column type.")
+            if (isinstance(error, (duckdb.IOException, duckdb.HTTPException))
+                    or getattr(error, "filename", None)
+                    or message.startswith(("IO Error:", "HTTP Error:"))
+                    or (message.startswith("[Errno ") and re.search(r"(?<!\w)[/\\]", message))
+                    or message.removeprefix("Invalid Input Error: ").startswith((
+                        "Failed to read file ", "No magic bytes found at end of file ", "No files found that match "))):
+                if isinstance(error, TimeoutError):
+                    return TimeoutError("Reading the data files timed out. Check the storage connection.")
+                if isinstance(error, ConnectionError):
+                    return ConnectionError("Lost the storage connection while reading data files. Retry the request.")
+                kind = OSError if isinstance(error, OSError) else type(error)
+                return kind("Could not read the data files. Check that the table is still available.")
+        return error
+    if isinstance(error, OSError) and (error.filename or not isinstance(error, (PermissionError, TimeoutError))):
+        return OSError(f"Could not read the data files for table alias {alias!r}.")
+    if not isinstance(error, duckdb.Error) or isinstance(error, _NOT_OF_THE_FILES):
+        return error
+    policy = (getattr(reflection, "rbac_views", None) or {}).get(alias)
+    filtered = getattr(policy, "where_clause", None)
+    if isinstance(error, (duckdb.ConversionException, duckdb.OutOfRangeException)):
+        cause = "convert a value" if isinstance(error, duckdb.ConversionException) else "represent a value in range"
+        check = "the column types and row filter" if filtered else "the column types"
+        return type(error)(f"Could not {cause} for table alias {alias!r}. Check {check}.")
+    if not filtered and not isinstance(error, (
+            duckdb.IOException, duckdb.HTTPException, duckdb.InvalidInputException,
+            duckdb.SerializationException, duckdb.PermissionException)):
         return error
     kind = type(error) if isinstance(error, (duckdb.IOException, duckdb.HTTPException)) else duckdb.IOException
     return kind(f"Could not read the data files for table alias {alias!r}.")
@@ -1847,9 +1900,11 @@ class DuckDBEngine:
             preserve_names = parser.uses_original_relations() is True
             # The caller's own names for the tables are temporary views of
             # the read's cursor, so such a read is on a database of the pool
-            # like any other; only a table written with its lake needs a
-            # database of the read's own (``_bind_original_relations``).
-            own_database = bool(guarded_floats) or (preserve_names and _names_a_table_with_its_lake(parser))
+            # like any other. A qualified relation, materialized floats or
+            # a change to database-wide optimizers needs a private database.
+            disabled = _unsafe_optimizers(reflection, parser)
+            own_database = bool(disabled or guarded_floats) or (
+                preserve_names and _names_a_table_with_its_lake(parser))
             if own_database:
                 lease = _Lease(_Database(guard_dates=guard_dates), discard_on_release=True)
             else:
@@ -1859,7 +1914,7 @@ class DuckDBEngine:
                 lease, reflection, parser, query_manager, timer_capture,
                 log_prefix, engine_config, batch_rows, explain,
                 explain_options, expose_rowid, guarded_floats, preserve_names,
-                own_database,
+                own_database, disabled,
             )
         except BaseException:
             # Whatever failed, and wherever: the database is handed back.
@@ -1886,6 +1941,7 @@ class DuckDBEngine:
             guarded_floats=(),
             preserve_names: bool = False,
             own_database: bool = True,
+            disabled=(),
     ) -> "StreamHandle":
         """``stream`` on the database of *lease*."""
         database = lease.database
@@ -1953,28 +2009,29 @@ class DuckDBEngine:
                 # And what streams that closed during this set-up left: they
                 # did not wait for the connection.
                 database.clear_leftovers()
-            for table, source, alias, base_view in row_policies:
-                _materialize_row_policy(cursor, database, con, table, source, alias, base_view)
-            for create in policy_views:
-                cursor.execute(create)
-            if original_relations:
-                _bind_original_relations(cursor, original_relations, own_database)
-            if _quantified_casts_to_check(
-                    reflection, parser, local_quantifiers, alias_to_columns, alias_to_possible):
-                query_to_bind = executing_query.removeprefix(_explain_prefix(explain_options)) if explain else executing_query
-                _check_quantified_temporal_casts(cursor, query_to_bind)
-            rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
-            logger.debug(f"{log_prefix}[duckdb.stream] {executing_query}")
-            cap = row_cap_of(parser) if preserve_names and not explain else None
-            result = (cursor.sql(executing_query).limit(cap) if cap is not None
-                      else cursor.execute(executing_query))
-            description = getattr(result, "description", None) or ()
-            _refuse_time_with_zone(description)
-            unsigned = _columns_typed_uhugeint(result, description)
-            unsigned_inside = _columns_with_uhugeint_inside(result, description)
-            reader = (result.to_arrow_reader(rows)
-                      if hasattr(result, "to_arrow_reader")
-                      else result.fetch_record_batch(rows))
+            with _statement_optimizers(con, disabled):
+                for table, source, alias, base_view in row_policies:
+                    _materialize_row_policy(cursor, database, con, table, source, alias, base_view)
+                for create in policy_views:
+                    cursor.execute(create)
+                if original_relations:
+                    _bind_original_relations(cursor, original_relations, own_database)
+                if _quantified_casts_to_check(
+                        reflection, parser, local_quantifiers, alias_to_columns, alias_to_possible):
+                    query_to_bind = executing_query.removeprefix(_explain_prefix(explain_options)) if explain else executing_query
+                    _check_quantified_temporal_casts(cursor, query_to_bind)
+                rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
+                logger.debug(f"{log_prefix}[duckdb.stream] {executing_query}")
+                cap = row_cap_of(parser) if preserve_names and not explain else None
+                result = (cursor.sql(executing_query).limit(cap) if cap is not None
+                          else cursor.execute(executing_query))
+                description = getattr(result, "description", None) or ()
+                _refuse_time_with_zone(description)
+                unsigned = _columns_typed_uhugeint(result, description)
+                unsigned_inside = _columns_with_uhugeint_inside(result, description)
+                reader = (result.to_arrow_reader(rows)
+                          if hasattr(result, "to_arrow_reader")
+                          else result.fetch_record_batch(rows))
             return StreamHandle(
                 reader=reader, cursor=cursor, connection=con,
                 views=created_views, dv_keys=acquired_dv_keys,
@@ -2008,7 +2065,7 @@ class DuckDBEngine:
             _let_go_if_invalidated(database, con, e)
             told = _told_of_files(e, making.get("alias"), reflection)
             if told is not e:
-                logger.warning(f"{log_prefix}[duckdb.files] the data files of table alias {making['alias']!r} could not be read: {e}")
+                logger.warning(f"{log_prefix}[duckdb.files] failed preparing table alias {making.get('alias')!r}: {e}")
                 raise told from None
             raise
         except BaseException:
@@ -2544,6 +2601,16 @@ class StreamHandle:
             # empty result still needs its columns to have the right types.
             self._schema_cache = (normalized, True)
             return self._schema_cache
+        except (OSError, duckdb.Error) as error:
+            self._kept_broken = True
+            con = self._con
+            self.close()
+            if self._lease is not None:
+                _let_go_if_invalidated(self._lease.database, con, error)
+            told = _told_of_files(error, None, None)
+            if told is not error:
+                raise told from None
+            raise
 
         # Before anything is cast: 2**128 - 1 reaches here as -1, and that
         # fits every type.
@@ -2642,6 +2709,9 @@ class StreamHandle:
             # before its first batch.
             self._kept_broken = True
             failed = e
+            told = _told_of_files(e, None, None)
+            if told is not e:
+                raise told from None
             raise
         finally:
             con = self._con

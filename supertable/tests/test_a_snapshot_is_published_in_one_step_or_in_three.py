@@ -465,8 +465,10 @@ def test_what_cannot_be_read_is_not_known(entry, files):
 
 
 def test_a_table_that_is_gone_or_was_made_anew_did_not_publish_it():
-    assert _was_published(None)[0] is False
-    assert _was_published({"path": "new.json", "payload": {"previous_snapshot": None}})[0] is False
+    # The current table did not publish it. The lost reply concerned
+    # the previous table, whose history is unavailable.
+    assert _was_published(None)[0] is None
+    assert _was_published({"path": "new.json", "payload": {"previous_snapshot": None}})[0] is None
 
 
 def test_a_history_longer_than_is_followed_is_not_known():

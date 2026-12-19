@@ -669,6 +669,7 @@ def test_writers_whose_lock_is_taken_away_lose_no_update(catalog):
     client = catalog.r
     tally = {"committed": 0, "refused": 0}
     tally_lock, stop = threading.Lock(), threading.Event()
+    take_lock, taken = threading.Event(), threading.Event()
     errors = []
 
     def writer():
@@ -680,6 +681,11 @@ def test_writers_whose_lock_is_taken_away_lose_no_update(catalog):
                 try:
                     entry = own.get_leaf(ORG, lake, "t")
                     count = entry["payload"]["count"] if entry else 0
+                    # Let one commit finish, then take the next holder's
+                    # lock before it can commit. Keep racing after that.
+                    if count and not taken.is_set():
+                        take_lock.set()
+                        assert taken.wait(timeout=10), "the expiry thread did not take the lock"
                     time.sleep(0.001)               # the write itself
                     try:
                         own.commit_leaf_and_bump_root(
@@ -698,9 +704,16 @@ def test_writers_whose_lock_is_taken_away_lose_no_update(catalog):
 
     def expiry():
         pause = random.Random(20261125)
-        while not stop.is_set():
-            client.delete(lock_key)
-            time.sleep(pause.uniform(0.001, 0.008))     # some writes finish in time, some do not
+        try:
+            while not stop.is_set():
+                if not take_lock.wait(timeout=0.1):
+                    continue
+                client.delete(lock_key)
+                taken.set()
+                time.sleep(pause.uniform(0.001, 0.008))     # some writes finish in time, some do not
+        except Exception as error:   # noqa: BLE001 - reported by the test below
+            errors.append(repr(error))
+            taken.set()
 
     threads = [threading.Thread(target=writer) for _ in range(6)]
     thief = threading.Thread(target=expiry)
@@ -714,6 +727,7 @@ def test_writers_whose_lock_is_taken_away_lose_no_update(catalog):
         stop.set()
         thief.join(timeout=10)
     try:
+        assert not thief.is_alive()
         assert not errors, errors
         assert not any(thread.is_alive() for thread in threads)
         assert tally["committed"] + tally["refused"] == 240
@@ -819,7 +833,8 @@ def test_the_real_writer_publishes_nothing_once_its_lock_is_another_writer_s(cat
     real = redis.Redis.execute_command
 
     def with_a_theft(self, *args, **options):
-        if not taken and str(args[0]).upper() == "EVALSHA" and int(args[2]) == 5:
+        if (not taken and str(args[0]).upper() == "EVALSHA" and int(args[2]) == 5
+                and str(args[3]) == RK.meta_leaf(ORG, SUPER, name) and str(args[5]) == lock_key):
             taken.append(lock_key)
             other.set(lock_key, "another-writer")
         return real(self, *args, **options)

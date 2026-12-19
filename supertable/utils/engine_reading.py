@@ -294,6 +294,7 @@ class EngineReading:
     #: name; ``None`` where nothing is known.  Of the right: whether it is a
     #: constant or cast with no local time, or (table, names) for plain columns.
     quantified_sides: tuple = ()
+    unsafe_optimizers: FrozenSet[str] = frozenset()
 
     def names_for(self, alias_or_name: str) -> FrozenSet[str]:
         """Every name that could be a column of the table the query knows
@@ -909,6 +910,186 @@ def temporal_types_of_condition(text: Any) -> Tuple[bool, bool]:
 
 _DISTINCT_COMPARISONS = frozenset({"COMPARE_DISTINCT_FROM", "COMPARE_NOT_DISTINCT_FROM"})
 _ALTERNATIVES = frozenset({"CONJUNCTION_OR", "OPERATOR_NOT"})
+
+
+def _unrelated_null_tests(sql: str) -> bool:
+    """Prove disjoint operands only for plain comparisons and NULL tests.
+
+    This also works for the text of a policy before a parse is requested.
+    Only strip quotes from simple names and decimal digits. Any other
+    expression or uncertain spelling leaves the decision to DuckDB.
+    """
+    sql = re.sub(r'"([a-z_][a-z0-9_]*)"', r'\1', sql)
+    sql = re.sub(r"'([0-9]+)'", r'\1', sql)
+    # A list of decimal literals cannot supply another column operand.
+    sql = re.sub(r"\b(?:not\s+)?in\s*\(\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\)", "=1", sql)
+    if not sql.isascii() or not re.fullmatch(r"[a-z0-9_ \t\r\n()=]+", sql):
+        return False
+    # Admit only whole terms. No functions, expressions or qualifications.
+    name = r"[a-z_][a-z0-9_]*"
+    atom = rf"\b({name})(?:\s*=\s*({name}|[0-9]+)\b|\s+(?:isnull|notnull|is\s+(?:not\s+)?(?:null|unknown))\b)"
+    comparisons, tested = [], set()
+
+    def term(match):
+        left, right = match.groups()
+        if right is None:
+            tested.add(left)
+        elif right == "null":
+            return "?"
+        else:
+            comparisons.append((left, right))
+        return " "
+
+    rest = re.sub(atom, term, sql)
+    return (bool(comparisons) and re.fullmatch(r"(?:\s|[()]|\b(?:and|or|not)\b)*", rest) is not None
+            and all(a not in tested or b not in tested for a, b in comparisons))
+
+
+def unsafe_optimizers(text, statement=None, *, condition=False) -> FrozenSet[str]:
+    """DuckDB 1.5 rewrites which can change the value of an expression.
+
+    Inspect the query's existing parse. A separately executed row filter
+    only needs its own parse if it could contain one of these expressions.
+    """
+    if not isinstance(text, str):
+        return frozenset()
+    sql = text.lower()
+    alias = "alias" in sql and "(" in sql
+    # IS UNKNOWN is another spelling of a NULL test. The tests and
+    # their comparison can come from different SELECT-list aliases.
+    # One IS NULL on COLUMNS can expand into both tests.
+    tests_in_sql = sql.count("null") + sql.count("unknown")
+    equality = ((tests_in_sql >= 2 or (tests_in_sql and "columns" in sql))
+                and ("or" in sql or "not" in sql)
+                and re.search(r"(?<![<>])=|<>|\bin\b", sql) is not None)
+    if equality and condition and _unrelated_null_tests(sql):
+        equality = False
+    if not (alias or equality):
+        return frozenset()
+    if statement is None:
+        try:
+            query = f"SELECT ({text})" if condition else text
+            statement = _statement_of(_ask(_READ, query)[0], "a condition" if condition else "a query")
+        except Exception:
+            # Leave any refusal to the original binder, with its own reason.
+            return frozenset({"expression_rewriter", "filter_pushdown"})
+    disabled = set()
+    # Compare only within an alternative. An equality elsewhere in the
+    # statement does not turn (a IS NULL OR b IS NULL) into this idiom.
+    literal = object()
+
+    def operand(node):
+        if isinstance(node, dict) and node.get("class") == "CONSTANT":
+            return literal
+        names = node.get("column_names") if isinstance(node, dict) else None
+        return name_as_compared(names[-1]) if names else None
+
+    branches = []
+    possible_pair = False
+    projected_pairs, references = set(), set()
+    pending = [(statement, None, {}, False)]
+    while pending:
+        item, branch, aliases, projected = pending.pop()
+        if isinstance(item, list):
+            pending.extend((child, branch, aliases, projected) for child in item)
+        elif isinstance(item, dict):
+            kind = item.get("type")
+            if equality and isinstance(kind, str):
+                # A name projected by another SELECT is a column of that
+                # relation. Only aliases of this SELECT can expand here.
+                if kind in _QUERY_NODES:
+                    branch, aliases = None, {}
+                    projected = False
+                # A comparison referenced only as a sort key cannot be
+                # substituted into a separate predicate. Follow inputs of
+                # projected expressions as well as direct branch references.
+                if kind == "COLUMN_REF" and (branch is not None or projected or item.get("alias")):
+                    references.add(operand(item))
+                if item.get("class") and item.get("alias"):
+                    name = name_as_compared(item["alias"])
+                    # COLUMNS can generate aliases from a regular expression.
+                    if "\\" in name:
+                        aliases.setdefault(None, set()).add(name.partition("\\")[0])
+                    aliases.setdefault(name, set()).add(operand(item))
+                if kind == "STAR":
+                    for rename in item.get("rename_list") or ():
+                        key, name = rename.get("key"), rename.get("value")
+                        source = key.get("column") if isinstance(key, dict) else key
+                        if isinstance(name, str) and isinstance(source, str):
+                            aliases.setdefault(name_as_compared(name), set()).add(name_as_compared(source))
+                        else:
+                            aliases.setdefault(None, set()).add("")
+                if branch is None and kind in _ALTERNATIVES:
+                    branch = {"comparisons": [], "tests": [], "paired": False,
+                              "names": set(), "aliases": aliases}
+                    branches.append(branch)
+                if kind in ("COMPARE_EQUAL", "COMPARE_NOTEQUAL", "COMPARE_IN", "COMPARE_NOT_IN"):
+                    first, *others = item.get("children") or (item.get("left"), item.get("right"))
+                    left = operand(first)
+                    for other in others:
+                        right = operand(other)
+                        # A literal cannot stand for a second nullable column.
+                        # Check projections too, since an alias can hide the pair.
+                        if left is not literal and right is not literal:
+                            name = projected or item.get("alias")
+                            if branch is None and name and "\\" not in name:
+                                projected_pairs.add(name_as_compared(name))
+                            else:
+                                possible_pair = True
+                        if branch is not None:
+                            branch["comparisons"].append((left, right))
+                elif branch is not None:
+                    if kind == "COLUMN_REF":
+                        branch["names"].add(operand(item))
+                    elif kind in ("OPERATOR_IS_NULL", "OPERATOR_IS_NOT_NULL"):
+                        branch["tests"].append(operand((item.get("children") or [None])[0]))
+                    elif kind in ("CONJUNCTION_AND", "OPERATOR_NOT"):
+                        branch["paired"] = True
+            # Moving a predicate through a projection may change the name
+            # that alias() observes, hence the value the predicate compares.
+            if str(item.get("function_name", "")).lower() == "alias":
+                disabled.add("filter_pushdown")
+            # A named function argument is not the SELECT item's name.
+            inside = projected or (item.get("alias") if item.get("class") else None)
+            pending.extend((child, branch, aliases, inside) for child in item.values())
+
+    def expanded(names, aliases):
+        # The source column may also exist under the alias. Keep both
+        # possibilities, including chains and ambiguous duplicate names.
+        seen = set(names)
+        todo = list(seen)
+        while todo:
+            for source in aliases.get(todo.pop(), ()):
+                if source not in seen:
+                    seen.add(source)
+                    todo.append(source)
+        return seen
+
+    # A separately projected comparison can be expanded into an OR
+    # only via a branch reference or a chain of projected expressions.
+    possible_pair |= not projected_pairs.isdisjoint(references)
+    for branch in branches:
+        aliases = branch["aliases"]
+        # Computed aliases can stand for a whole comparison or NULL test.
+        if aliases and possible_pair:
+            names = expanded(branch["names"], aliases)
+            prefixes = tuple(aliases.get(None, ()))
+            if None in names or (prefixes and any(n.startswith(prefixes) for n in names if isinstance(n, str))):
+                disabled.add("expression_rewriter")
+                break
+        tests = branch["tests"]
+        if not branch["paired"] or len(tests) < 2:
+            continue
+        tested = expanded(tests, aliases)
+        for left, right in branch["comparisons"]:
+            # Binding can make casts equivalent to a tested column.
+            if None in tested or all(
+                side is None or not tested.isdisjoint(expanded((side,), aliases))
+                for side in (left, right)
+            ):
+                disabled.add("expression_rewriter")
+                break
+    return frozenset(disabled)
 
 
 def _distinct_beside_or(node: Any) -> bool:
@@ -1989,6 +2170,7 @@ def _read(sql: str, row_cap: Optional[int], local_quantifiers: tuple = ()) -> En
         may_hold_a_zone = True
     makes_date = _makes_a_date(statement)
     distinct_beside_or = _distinct_beside_or(statement)
+    unsafe = unsafe_optimizers(sql, statement)
     counts_rows_only = _counts_rows_only(node)
     row_policy_limit = _limit_for_row_policy(node)
 
@@ -2134,6 +2316,7 @@ def _read(sql: str, row_cap: Optional[int], local_quantifiers: tuple = ()) -> En
         original_relations=walk.unnamed_subquery_output,
         quantified_operands=tuple(walk.quantified_operands),
         quantified_sides=tuple(sides),
+        unsafe_optimizers=unsafe,
     )
 
 

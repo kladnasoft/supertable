@@ -499,7 +499,8 @@ def test_a_user_that_may_not_read_a_role_s_document_is_refused_once_and_asked_th
         catalog.r.execute_command("ACL", "DELUSER", user)
 
     assert seen["first"] == seen["again"] == seen["five"]
-    assert seen["five"][:2] == ("raised", "PermissionError"), "a document it may not read is no role"
+    assert seen["five"] == ("raised", "PermissionError",
+                            "Redis denied access to the role. Check the catalog permissions.")
     assert seen["query"] == seen["four"]
     assert first == ["EVAL_RO over 0", "EVAL_RO over 4", "GET", "EXISTS", "SMEMBERS", "HGET", "HGETALL"]
     assert again == ["GET", "EXISTS", "SMEMBERS", "HGET", "HGETALL"]
@@ -604,10 +605,12 @@ def test_a_read_redis_refuses_sends_the_check_back_to_the_five(catalog, lake, wh
     assert now == was
     assert now[:2] == {
         "the root": ("returned", None),                         # the guard lets a root it cannot fetch pass
-        "the superadmin index": ("raised", "ResponseError"),
-        "the name index": ("raised", "ResponseError"),
-        "the document": ("raised", "PermissionError"),          # no role by that name
+        "the superadmin index": ("raised", "ValueError"),
+        "the name index": ("raised", "ValueError"),
+        "the document": ("raised", "ValueError"),
     }[what]
+    if what != "the root":
+        assert now[2] == "The role record in Redis has an invalid type. Check the catalog role definition."
     assert _held(catalog, lake) == before
 
 
@@ -682,7 +685,7 @@ def test_a_write_of_the_real_writer_asks_for_access_once(catalog, monkeypatch):
             patched.delattr(RoleManager, "read_for_access_check")
             was = _round_trips(lambda: writer.write("superadmin", "t", data=rows(9), overwrite_columns=[]))
 
-        rest = ["EVALSHA over 3", "INCRBY", "GET", "GET", "EVALSHA over 5", "EVALSHA over 6", "EVALSHA over 1"]
+        rest = ["EVALSHA over 5", "INCRBY", "GET", "GET", "EVALSHA over 5", "EVALSHA over 6", "EVALSHA over 1"]
         assert now == ["EVAL_RO over 4"] + rest
         assert was == ["GET", "EXISTS", "SMEMBERS", "HGET", "HGETALL"] + rest
 

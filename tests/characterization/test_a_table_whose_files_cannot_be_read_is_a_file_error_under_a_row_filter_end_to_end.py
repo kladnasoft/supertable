@@ -10,7 +10,7 @@ with ``SUPERTABLE_DUCKDB_MATERIALIZE=table``, a damaged column chunk (that
 set-up reads the files whole) gave the caller DuckDB's own text, with the
 absolute path of the lake.
 
-A caller that no row filter holds is told DuckDB's text, as on every release.
+The same protection applies to callers with no row filter.
 """
 
 import dataclasses
@@ -86,6 +86,7 @@ def failure_of(lake, sql, role, route):
 
 
 def _told_in_the_librarys_words(message, table):
+    assert all(word not in message for word in ("SUPERTABLE_HOME", "IO Error", "/", "://", ".parquet"))
     told = f"Could not read the data files for table alias '{table}'."
     return message.endswith(told) and message.removesuffix(told) in PREFIXES
 
@@ -117,12 +118,12 @@ def test_a_caller_held_to_some_rows_is_told_the_files_could_not_be_read(broken, 
 
 
 def test_a_caller_no_row_filter_holds_is_told_what_duckdb_says(broken):
-    """What the test above stands on, and what it leaves alone: the same
-    failure, read without a row filter, is DuckDB's, with the file's path
-    (in which the lake's name stands)."""
+    """Keep the cause visible to the admin without disclosing storage details."""
     for sql in STATEMENTS:
-        message = failure_of(broken, sql.format(t="unfiltered"), ADMIN, "execute")
-        assert broken in message and "Could not read the data files" not in message, (sql, message)
+        for route in ("execute", "stream", "query_sql"):
+            message = failure_of(broken, sql.format(t="unfiltered"), ADMIN, route)
+            assert _told_in_the_librarys_words(message, "unfiltered"), (route, sql, message)
+            assert broken not in message and ".parquet" not in message, (route, sql, message)
 
 
 def test_a_damaged_chunk_read_whole_in_the_set_up_is_a_file_error(monkeypatch):
@@ -157,4 +158,4 @@ def test_a_damaged_chunk_read_whole_in_the_set_up_is_a_file_error(monkeypatch):
             assert _told_in_the_librarys_words(message, table), (principal, route, message)
             assert lake not in message, (principal, route, message)
     message = failure_of(lake, sql.format(t="unfiltered"), ADMIN, "execute")
-    assert lake in message and "Could not read the data files" not in message, message
+    assert _told_in_the_librarys_words(message, "unfiltered") and lake not in message, message

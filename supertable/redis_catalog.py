@@ -27,6 +27,17 @@ from supertable import redis_keys as RK
 from supertable.storage.storage_interface import before_change
 
 
+def _role_error(error):
+    """Describe the failure of a Redis role lookup without exposing its endpoint."""
+    if isinstance(error, redis.exceptions.NoPermissionError):
+        return PermissionError("Redis denied access to the role. Check the catalog permissions.")
+    if isinstance(error, redis.ResponseError) and str(error).startswith("WRONGTYPE"):
+        return ValueError("The role record in Redis has an invalid type. Check the catalog role definition.")
+    kind = (redis.TimeoutError if isinstance(error, redis.TimeoutError) else
+            redis.ConnectionError if isinstance(error, redis.ConnectionError) else redis.RedisError)
+    return kind("Could not read the role from Redis. Retry the request.")
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -337,12 +348,21 @@ class RedisCatalog:
       * lock:stat -> token (SET NX EX)  # for monitoring stats updates
     """
 
+    # The leaf and root are published by a single MSET.
+    _atomic_leaf_and_root = True
+
     # ------------- Lua sources -------------
     _LUA_ACQUIRE_TABLE_LOCK = """
-if redis.call('EXISTS', KEYS[2]) == 1 then return -1 end
-if redis.call('EXISTS', KEYS[3]) == 1 then return -2 end
-if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return 1 end
-return 0
+local absent = redis.call('EXISTS', KEYS[2], KEYS[3], KEYS[4]) == 0
+if not absent and redis.call('EXISTS', KEYS[2], KEYS[3]) ~= 0 then
+  if redis.call('EXISTS', KEYS[2]) == 1 then return -1 end
+  return -2
+end
+if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return 0 end
+-- A first writer has no base path to look for after a lost reply.
+-- Only presence of this token-specific record proves non-publication.
+if absent then redis.pcall('SET', KEYS[5], '1', 'EX', 300) end
+return 1
 """
 
     _LUA_REQUIRE_OUTPUT_FENCE = """
@@ -478,25 +498,47 @@ redis.call('DEL', unpack(KEYS, 5))
 redis.call('ZREM', KEYS[4], unpack(KEYS, 5))
 return 1
 """
-    _LUA_DELETE_OWNED_TABLE = _LUA_STORAGE_CLAIMS + """
+    # Preserve evidence only on drop. A writer recovering a lost reply can
+    # rule out publication if the drop removed the very base it read. Never
+    # infer failure from a missing marker. Bound the work even for huge leaves.
+    _LUA_RETIRED_LEAF = """
+local function retiring(leaf)
+  local head = redis.pcall('GETRANGE', leaf, 0, 4095)
+  if type(head) ~= 'string' or head == '' then return end
+  local cut = string.find(head, ',"payload":', 1, true)
+  if cut then head = string.sub(head, 1, cut - 1) .. '}' end
+  local ok, doc = pcall(cjson.decode, head)
+  if ok and type(doc) == 'table' and type(doc.path) == 'string' then
+    return doc.path
+  end
+end
+local function remember(key, path)
+  if path then redis.pcall('SET', key, path, 'EX', 300) end
+end
+"""
+    _LUA_DELETE_OWNED_TABLE = _LUA_STORAGE_CLAIMS + _LUA_RETIRED_LEAF + """
 if redis.call('GET', KEYS[2]) ~= ARGV[1] or claimant(KEYS[7], ARGV[2]) ~= ARGV[1] then
   return 0
 end
-if #KEYS > 7 then
-  redis.call('DEL', unpack(KEYS, 8))
-  redis.call('ZREM', KEYS[6], unpack(KEYS, 8))
+if #KEYS > 8 then
+  redis.call('DEL', unpack(KEYS, 9))
+  redis.call('ZREM', KEYS[6], unpack(KEYS, 9))
 end
 if redis.call('ZCARD', KEYS[6]) > 0 then return 2 end
 if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
+local retired = retiring(KEYS[3])
 redis.call('DEL', unpack(KEYS, 2, 6))
+remember(KEYS[8], retired)
 redis.call('HDEL', KEYS[7], ARGV[2])
 return 1
 """
-    _LUA_DELETE_UNOWNED_TABLE = _LUA_STORAGE_CLAIMS + """
+    _LUA_DELETE_UNOWNED_TABLE = _LUA_STORAGE_CLAIMS + _LUA_RETIRED_LEAF + """
 if claimant(KEYS[1], ARGV[1]) or redis.call('EXISTS', KEYS[2], KEYS[4]) ~= 0 then
   return 0
 end
-redis.call('DEL', unpack(KEYS, 3))
+local retired = retiring(KEYS[5])
+redis.call('DEL', unpack(KEYS, 3, 8))
+remember(KEYS[9], retired)
 return 1
 """
     # KEYS: claims, lake intent.  ARGV: token, a new intent, life.
@@ -520,9 +562,13 @@ local life = claim(KEYS[1], '*', ARGV[1], false, tonumber(ARGV[3]))
 redis.call('SET', KEYS[2], ARGV[2], 'NX')
 return {1, life, redis.call('GET', KEYS[2])}
 """
-    _LUA_DELETE_NAMESPACE_KEYS = _LUA_STORAGE_CLAIMS + """
+    _LUA_DELETE_NAMESPACE_KEYS = _LUA_STORAGE_CLAIMS + _LUA_RETIRED_LEAF + """
 if claimant(KEYS[1], '*') ~= ARGV[1] then return -1 end
-local removed = redis.call('DEL', unpack(KEYS, 2))
+local last = #KEYS - (#ARGV - 2)
+local proofs = {}
+for i = 3, #ARGV do proofs[i] = retiring(KEYS[tonumber(ARGV[i])]) end
+local removed = redis.call('DEL', unpack(KEYS, 2, last))
+for i = 3, #ARGV do remember(KEYS[last + i - 2], proofs[i]) end
 if ARGV[2] == '1' then redis.call('HDEL', KEYS[1], '*') end
 return removed
 """
@@ -732,9 +778,6 @@ end
 if record.kind ~= ARGV[2] or (record.fingerprint and record.fingerprint ~= ARGV[4]) then
   return {0, 'Operation ID is bound to a different request'}
 end
-if terminal(record) then
-  return {2, record.result_json}
-end
 if redis.call('EXISTS', KEYS[5]) == 1 then
   return {-2}
 end
@@ -743,6 +786,9 @@ if redis.call('EXISTS', KEYS[4]) == 1 then
 end
 if redis.call('GET', KEYS[1]) ~= record.generation then
   return {0, 'Receipt belongs to a retired table incarnation'}
+end
+if terminal(record) then
+  return {2, record.result_json}
 end
 if redis.call('GET', KEYS[3]) ~= ARGV[3] then
   return {0, 'The operation attempt lost its table lock'}
@@ -764,9 +810,14 @@ end
 if record.role ~= ARGV[1] then
   return {2}
 end
-if not terminal(record) then
-  if redis.call('GET', KEYS[1]) ~= record.generation
-     or redis.call('EXISTS', KEYS[4], KEYS[5]) ~= 0 then
+if redis.call('GET', KEYS[1]) ~= record.generation then
+  -- Keep the historical result, but never offer it as a new write.
+  record.retired = true
+  if not terminal(record) then
+    record.state = record.state == 'pending' and 'fenced' or 'unknown'
+  end
+elseif not terminal(record) then
+  if redis.call('EXISTS', KEYS[4], KEYS[5]) ~= 0 then
     record.state = 'unknown'
   elseif record.state == 'pending' and redis.call('GET', KEYS[3]) ~= record.token then
     record.state = 'fenced'
@@ -778,7 +829,8 @@ return {1, cjson.encode(record)}
 
     _LUA_NO_OP_RECEIPT = _LUA_RECEIPT_HELPERS + """
 local record = read_receipt(KEYS[2])
-if record and record.state == 'no_op' and record.fingerprint == ARGV[2] then
+if record and record.state == 'no_op' and record.fingerprint == ARGV[2]
+   and redis.call('GET', KEYS[1]) == record.generation then
   return record.result_json
 end
 if redis.call('GET', KEYS[3]) ~= ARGV[1]
@@ -805,7 +857,7 @@ return nil
     # The standalone and combined scripts share the same document builders.
     #
     #   KEYS  leaf, root, lock, table deletion intent, lake deletion intent,
-    #         optional receipt and operation generation
+    #         optional receipt and operation generation, then first-write evidence if applicable
     #   ARGV  payload JSON, snapshot path, now in ms, lock token ('' = no
     #         check), the version of the leaf the snapshot was built from
     #         ('' = no check), '1' to store the leaf without its payload,
@@ -886,9 +938,10 @@ if KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1 then
   return {4}
 end
 local receipt
-if KEYS[6] then
+if KEYS[7] then
   receipt = read_receipt(KEYS[6])
   if receipt and receipt.state == 'published'
+     and redis.call('GET', KEYS[7]) == receipt.generation
      and receipt.fingerprint == ARGV[9] and receipt.snapshot_path == ARGV[2] then
     if redis.call('GET', KEYS[3]) == token then
       return {1, receipt.leaf_version, receipt.root_version}
@@ -934,6 +987,11 @@ end
 local root_version, root_document = bump_root({KEYS[2]}, {ARGV[3], ARGV[8]})
 if not root_version then
   return {6}
+end
+-- Remove before publication. Redis does not roll back earlier commands
+-- on a script error. Missing evidence can only leave an unknown outcome.
+if over_nothing and token ~= '' then
+  redis.call('DEL', KEYS[receipt and 8 or 6])
 end
 if receipt then
   receipt.state = 'published'
@@ -1367,8 +1425,11 @@ return generation
 
         keys = [key, RK.meta_namespace_deletion_intent(org, sup), RK.meta_table_deletion_intent(org, sup, simple)]
 
+        leaf = RK.meta_leaf(org, sup, simple)
+
         def acquire_if_not_deleting(owner, ttl):
-            reply = self._acquire_table_lock(keys=keys, args=[owner, ttl])
+            pending = RK.unpublished_first_write(org, leaf, owner)
+            reply = self._acquire_table_lock(keys=[*keys, leaf, pending], args=[owner, ttl])
             if reply in (-1, -2):
                 raise DeletionInProgressError(org, sup, None if reply == -1 else simple)
             return reply == 1
@@ -1798,6 +1859,8 @@ return generation
             keys.extend((RK.meta_operation_receipt(org, sup, simple, operation_id),
                          RK.meta_operation_generation(org, sup, simple)))
             args.extend((fingerprint, json.dumps(result, allow_nan=False)))
+        if over_nothing and lock_token:
+            keys.append(RK.unpublished_first_write(org, keys[0], lock_token))
         try:
             reply = self._leaf_commit_fenced(keys=keys, args=args)
         except redis.RedisError as e:
@@ -1963,6 +2026,22 @@ return generation
         this.  Raises when Redis cannot answer.
         """
         return self._get_leaf_raw(org, sup, simple)
+
+    def first_write_pending(self, org: str, sup: str, simple: str, token: str) -> bool:
+        """A committed first write clears its own record in the commit script."""
+        leaf = RK.meta_leaf(org, sup, simple)
+        pending, owner, entry, lake_drop, table_drop = self.r.mget(
+            RK.unpublished_first_write(org, leaf, token), RK.lock_leaf(org, sup, simple), leaf,
+            RK.meta_namespace_deletion_intent(org, sup), RK.meta_table_deletion_intent(org, sup, simple))
+        # During namespace deletion the leaf can disappear before its lock.
+        # If the record expired, require a lease that still excludes drops.
+        return pending in ("1", b"1") or (
+            owner in (token, token.encode()) and entry is None and lake_drop is None and table_drop is None)
+
+    def dropped_at(self, org: str, sup: str, simple: str, path: str) -> bool:
+        """Did a recent drop remove this exact entry?"""
+        removed = self.r.get(RK.retired_leaf(org, RK.meta_leaf(org, sup, simple)))
+        return removed in (path, path.encode())
 
     def give_up_simple_lock(self, org: str, sup: str, simple: str, token: str) -> bool:
         """Release the table lock, and say so only when Redis has done it.
@@ -2213,7 +2292,7 @@ return 0
             return self._role_from_hash(raw, role_id)
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] get_role_details error: {e}")
-        return None
+            raise _role_error(e) from None
 
     @staticmethod
     def _role_from_hash(raw: Any, role_id: str) -> Optional[Dict[str, Any]]:
@@ -3628,7 +3707,7 @@ return 0
             generations: List[Any] = []
             while True:
                 reply = self._claim_script(self._LUA_DELETE_OWNED_TABLE)(
-                    keys=[*keys, workers, *generations], args=[lock_token, simple])
+                    keys=[*keys, workers, RK.retired_leaf(org, keys[2]), *generations], args=[lock_token, simple])
                 if reply == 1:
                     self._storage_claim_is_gone(org, sup, simple, lock_token)
                     return True
@@ -3643,7 +3722,8 @@ return 0
                     raise redis.ResponseError("Parquet generation index contains another table's key")
         try:
             reply = self._claim_script(self._LUA_DELETE_UNOWNED_TABLE)(
-                keys=[workers, RK.meta_namespace_deletion_intent(org, sup), *keys], args=[simple])
+                keys=[workers, RK.meta_namespace_deletion_intent(org, sup), *keys, RK.retired_leaf(org, keys[2])],
+                args=[simple])
             if reply != 1:
                 raise DeletionInProgressError(org, sup, simple)
             return True
@@ -3731,9 +3811,13 @@ return ARGV[1]
         workers = RK.meta_storage_workers(org, sup)
         kept = {root, intent, workers}
 
+        leaf_prefix = RK.meta_leaf_pattern(org, sup)[:-1]
+
         def delete_batch(keys, *, final=False):
-            reply = self.r.eval(self._LUA_DELETE_NAMESPACE_KEYS, len(keys) + 1, workers, *keys,
-                                deletion_token, "1" if final else "0")
+            leaves = {i: RK.retired_leaf(org, key) for i, key in enumerate(keys, 2)
+                      if key.startswith(leaf_prefix)}
+            reply = self.r.eval(self._LUA_DELETE_NAMESPACE_KEYS, len(keys) + 1 + len(leaves),
+                                workers, *keys, *leaves.values(), deletion_token, "1" if final else "0", *leaves)
             if reply < 0:
                 raise DeletionInProgressError(org, sup)
             if final:

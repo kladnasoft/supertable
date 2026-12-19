@@ -135,6 +135,7 @@ def configure_environment(workspace: Path, redis_port: int) -> None:
 SELECTIONS = {
     "write": ["test_write_correctness.py", "test_catalog_commit.py", "test_access_check_read.py",
               "test_manifest_and_receipt_publication.py",
+              "test_commit_reply_during_drop.py",
               "test_a_stopped_worker_holds_nothing_for_longer_than_its_lease.py",
               "test_a_drop_whose_lock_ran_out_while_its_claim_stood_finishes.py",
               "test_a_table_drop_removes_every_generation_key_of_its_versioned_mirror.py",

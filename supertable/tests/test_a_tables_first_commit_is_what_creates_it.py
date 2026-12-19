@@ -25,6 +25,7 @@ import json
 
 import pytest
 
+from supertable import redis_keys as RK
 from supertable.errors import LockLostError, SnapshotSupersededError
 from supertable.redis_catalog import RedisCatalog, _as_a_tables_first_commit
 from supertable.tests.test_a_commit_checks_the_lock_and_bumps_the_root_in_one_script import (  # noqa: F401
@@ -36,6 +37,7 @@ EMPTY = {"simple_name": TABLE, "snapshot_version": 0, "schema": [], "resources":
          "tombstone": None, "tombstone_rows": 0, "stats_file": None, "stats_rows": 0}
 CREATED_WITH = "acme/sales/tables/orders/snapshots/first_tables.json"
 FIRST = dict(SNAPSHOT, snapshot_version=1, previous_snapshot=None)
+FIRST_KEYS = COMMIT_KEYS + (RK.unpublished_first_write(ORG, LEAF, TOKEN),)
 ENTRIES = sorted(set(LEAVES) - {"no leaf", "an empty value"})
 
 
@@ -62,7 +64,7 @@ def test_it_leaves_what_creating_the_table_and_committing_to_it_left(twin, root)
     assert now == was
     assert now[0] == "returned" and now[1][0] == 1, "the version a table's first commit has always had"
     assert now_side.state() == was_side.state(), "byte for byte"
-    assert now_side.trips == [("EVALSHA", COMMIT_KEYS)], "one round trip"
+    assert now_side.trips == [("EVALSHA", FIRST_KEYS)], "one round trip"
 
 
 @pytest.mark.parametrize("root", ["no root", "a root", "a root with flags"])
@@ -126,7 +128,7 @@ def test_over_an_entry_that_is_there_it_writes_nothing(side, leaf, path_only):
     assert side.state() == before, "neither the entry nor the root"
     assert refused.value.built_from_no_table is True
     assert "built from no table, found an entry of version" in str(refused.value)
-    assert side.trips == [("EVALSHA", COMMIT_KEYS)]
+    assert side.trips == [("EVALSHA", FIRST_KEYS)]
 
 
 def test_the_empty_table_of_an_earlier_release_is_such_an_entry(side):

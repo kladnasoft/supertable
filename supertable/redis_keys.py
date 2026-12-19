@@ -113,6 +113,7 @@ Design invariants (enforced by ``tests/test_redis_key_prefix.py``)
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import FrozenSet, Optional, Tuple
 
@@ -565,6 +566,17 @@ def meta_leaf_pattern(org: str, sup: str) -> str:
         f"{SUPERTABLE_PREFIX}:{_safe('org', org)}:{LAKES_SCOPE}"
         f":{_safe('sup', sup)}:meta:leaf:doc:*"
     )
+
+
+def unpublished_first_write(org: str, leaf: str, token: str) -> str:
+    """Five-minute evidence of a first writer that has yet to publish."""
+    digest = hashlib.sha256(f"{leaf}\0{token}".encode()).hexdigest()
+    return f"{system_scope(org)}:unpublished_first_write:{digest}"
+
+
+def retired_leaf(org: str, leaf: str) -> str:
+    """Last removed snapshot path, retained for five minutes."""
+    return f"{system_scope(org)}:retired_leaf:{hashlib.sha256(leaf.encode()).hexdigest()}"
 
 
 def meta_rowid_seq(org: str, sup: str, simple: str) -> str:

@@ -462,3 +462,27 @@ def test_releasing_the_last_lock_leaves_a_concurrent_acquisitions_heartbeat_runn
     assert not old_heartbeat.is_alive()
     assert locker._hb_thread.is_alive()
     assert locker.release("second", "successor")
+
+
+def test_a_retried_writer_interrupted_before_return_stops_renewing(fake_redis):
+    import redis
+    locker = RedisLocking(fake_redis)
+    original = "requested-by-the-writer"
+    attempts = []
+
+    def acquire(token, ttl):
+        attempts.append(token)
+        if len(attempts) == 1:
+            raise redis.TimeoutError("first attempt unanswered")
+        return fake_redis.set("k", token, nx=True, ex=ttl)
+
+    try:
+        # Simulate the caller being interrupted before it could assign
+        # the returned token to its local variable.
+        locker.acquire("k", ttl_s=5, timeout_s=2, token=original, try_acquire=acquire)
+    finally:
+        locker.release("k", original)
+    assert "k" not in locker._held and locker._hb_thread is None
+    assert len(attempts) == 2 and attempts[1] != original
+    assert fake_redis.get("k") == attempts[1]
+    assert time.time() < fake_redis._store["k"][1] <= time.time() + 5

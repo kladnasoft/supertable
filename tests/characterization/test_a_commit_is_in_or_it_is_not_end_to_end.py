@@ -74,8 +74,8 @@ def _lake(monkeypatch):
     real_command = redis.Redis.execute_command
 
     def is_commit(args) -> bool:
-        return (str(args[0]).upper() == "EVALSHA" and int(args[2]) in (5, 7)
-                and str(args[3]) == leaf_key and str(args[5]) == lock_key)
+        return (str(args[0]).upper() == "EVALSHA" and int(args[2]) in (5, 6, 7, 8)
+                and str(args[3]) == leaf_key and str(args[4]) == root_key and str(args[5]) == lock_key)
 
     def command(self, *args, **options):
         if state["quiet"]:

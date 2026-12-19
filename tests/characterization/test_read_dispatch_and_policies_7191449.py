@@ -168,6 +168,7 @@ def test_a_damaged_column_chunk_under_a_role_is_reported_as_a_file_error(lake):
     _, status, message = DataReader(lake, ORG, sql).execute("north", engine=engine.DUCKDB)
     assert status is Status.ERROR
     assert message == "Could not read the data files for table alias 'text_data'."
+    assert all(word not in message for word in ("SUPERTABLE_HOME", "IO Error", "/", ".parquet", lake))
 
 
 @pytest.mark.parametrize("command", ["EXPLAIN", "EXPLAIN ANALYZE"])

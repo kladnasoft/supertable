@@ -1283,7 +1283,7 @@ class DataEstimator:
                     read_in_turn = in_read_order if in_read_order is not None else survivors
                     decimal_metadata = {}
                     super_snapshot.columns_of_several_types = columns_of_several_types(
-                        read_in_turn, stats_df, decimal_metadata=decimal_metadata)
+                        read_in_turn, stats_df, decimal_metadata=decimal_metadata, include_floats=True)
                     if decimal_metadata:
                         super_snapshot.decimal_scan_metadata = {
                             path: (key, decimal_metadata[key])

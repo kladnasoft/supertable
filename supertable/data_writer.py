@@ -323,6 +323,14 @@ def _storage_array(array, target):
         return pa.StructArray.from_arrays(
             [_storage_array(array.field(i), field.type) for i, field in enumerate(target)],
             fields=list(target), mask=array.is_null() if array.null_count else None)
+    if pa.types.is_fixed_size_list(target) and target.list_size > 0:
+        # A slice has its own validity mask but still exposes the full
+        # child. Rebase the child and mask to the same set of parent rows.
+        size = target.list_size
+        values = array.values.slice(array.offset * size, len(array) * size)
+        return pa.FixedSizeListArray.from_arrays(
+            _storage_array(values, target.value_type), type=target,
+            mask=array.is_null() if array.null_count else None)
     if pa.types.is_map(target) or _list_of(target) is not None:
         # List and map values are unsliced. Keep offsets and validity.
         child = _storage_array(array.values, target.field(0).type)
@@ -601,7 +609,19 @@ def _as_a_frame(data, uses_value=None, *, delete_only=False):
                         check_values |= _timelike_before_polars(kind)
                     if check_values and (uses_value is None or uses_value(field.name)):
                         _check_arrow_times(data.column(position), field.name)
-            frame = polars.from_arrow(_maps_as_lists(data))
+            try:
+                converted = _maps_as_lists(data)
+            except pa.ArrowNotImplementedError:
+                for field in data.schema:
+                    for kind in iter_arrow_types(field.type):
+                        if (getattr(pa.types, "is_list_view", lambda _: False)(kind)
+                                or getattr(pa.types, "is_large_list_view", lambda _: False)(kind)) and _holds_a_map(kind):
+                            raise ValueError(
+                                f"Arrow column {field.name!r} contains a list view of maps. "
+                                "Convert the view to an ordinary list before writing to preserve NULL maps."
+                            ) from None
+                raise
+            frame = polars.from_arrow(converted)
     except BaseException as e:
         if type(e).__name__ != "PanicException" and not isinstance(e, polars.exceptions.ComputeError):
             raise
@@ -1158,7 +1178,7 @@ class DataWriter:
                     raise
                 # Refused for the entry's version on the first sending: another
                 # writer's commit, or this very commit sent twice by the client.
-                published = self._was_published(simple_name, snapshot_path, base_path, lp)
+                published = self._was_published(simple_name, snapshot_path, base_path, lp, token)
                 if published is True:
                     progress.outcome = CommitOutcome.PUBLISHED
                     logger.info(lp("the commit was in: its answer had been lost"))
@@ -1200,16 +1220,19 @@ class DataWriter:
                         continue
                     return self._settle_unanswered_commit(
                         simple_name, token, snapshot_path, base_path, error, lp, progress, receipt)
-                if unanswered is not None or receipt is not None:
+                # An undecodable response cannot establish that the sending
+                # is over. Fence it before looking for a missing publication.
+                if unanswered is not None or receipt is not None or isinstance(error, redis.InvalidResponse):
                     return self._settle_unanswered_commit(
                         simple_name, token, snapshot_path, base_path, error, lp, progress, receipt)
                 # Redis said no in its own words, or the call failed on this
                 # side, and no sending went unanswered: nothing is on its way.
-                # The script writes the leaf and then the root, so the entry
-                # is read all the same.
-                published = self._was_published(simple_name, snapshot_path, base_path, lp)
+                # The entry can still prove that the commit ran.
+                published = self._was_published(simple_name, snapshot_path, base_path, lp, token)
                 if published is True:
                     progress.outcome = CommitOutcome.PUBLISHED
+                    if getattr(self.catalog, "_atomic_leaf_and_root", False) is True:
+                        return True
                     logger.warning(lp(
                         f"the commit is in although it reported an error ({error!s}); "
                         f"bumping the root"))
@@ -1218,7 +1241,7 @@ class DataWriter:
                     except Exception as bump_error:   # noqa: BLE001 - the snapshot is published
                         logger.error(lp(f"root not bumped after the commit: {bump_error!s}"))
                     return True
-                if (not isinstance(error, redis.RedisError)
+                if ((published is None or not isinstance(error, redis.RedisError))
                         and callable(getattr(self.catalog, "give_up_simple_lock", None))):
                     return self._settle_unanswered_commit(
                         simple_name, token, snapshot_path, base_path, error, lp, progress)
@@ -1260,7 +1283,7 @@ class DataWriter:
                 f"not be given up ({release_error!s}): the outcome is not known"))
             raise CommitOutcomeUnknownError(org, sup, simple_name, snapshot_path) from error
         if receipt is None:
-            published = self._was_published(simple_name, snapshot_path, base_path, lp)
+            published = self._was_published(simple_name, snapshot_path, base_path, lp, token)
         else:
             operation_id, fingerprint, _ = receipt
             try:
@@ -1269,10 +1292,23 @@ class DataWriter:
                 record = {}
             published = None
             if record.get("fingerprint") == fingerprint:
-                if record.get("state") == "published":
+                if record.get("state") == "published" and not record.get("retired"):
                     published = record.get("snapshot_path") == snapshot_path
                 elif record.get("state") in ("fenced", "no_op"):
                     published = False
+            elif base_path is self.BUILT_FROM_NO_TABLE and self._first_write_pending(simple_name, token):
+                # A lake drop removes the receipt even for a request that
+                # never reached the commit script.
+                published = False
+        if published is None and isinstance(base_path, str) and base_path:
+            # If the drop removed our base, the commit did not run. Otherwise
+            # a drop can have erased the only evidence that it ran.
+            dropped_at = getattr(self.catalog, "dropped_at", None)
+            try:
+                if callable(dropped_at) and dropped_at(org, sup, simple_name, base_path) is True:
+                    published = False
+            except redis.RedisError:
+                pass
         if published is True:
             progress.outcome = CommitOutcome.PUBLISHED
             logger.warning(lp(
@@ -1284,7 +1320,15 @@ class DataWriter:
         progress.outcome = CommitOutcome.NOT_PUBLISHED
         raise error
 
-    def _was_published(self, simple_name: str, snapshot_path: str, base_path, lp):
+    def _first_write_pending(self, simple_name, token):
+        pending = getattr(self.catalog, "first_write_pending", None)
+        try:
+            return callable(pending) and pending(
+                self.super_table.organization, self.super_table.super_name, simple_name, token) is True
+        except redis.RedisError:
+            return False
+
+    def _was_published(self, simple_name: str, snapshot_path: str, base_path, lp, token=None):
         """Whether *snapshot_path* was published: it is the table's snapshot,
         or the table's snapshot was built on it.
 
@@ -1306,10 +1350,13 @@ class DataWriter:
         ``BUILT_FROM_NO_TABLE`` as *base_path*: the snapshot is the first of
         a table that did not exist.  No snapshot is the one it was built
         from, so the table's snapshots are followed back to the first of
-        them: this one is among them, or it was not published.
+        them. A missing entry or an unrelated history cannot distinguish
+        a commit that never ran from one followed by a drop.
         """
         org, sup = self.super_table.organization, self.super_table.super_name
         read = getattr(self.catalog, "get_own_leaf", None)
+        if base_path is self.BUILT_FROM_NO_TABLE and token and self._first_write_pending(simple_name, token):
+            return False
         try:
             if not callable(read):
                 return None
@@ -1318,7 +1365,7 @@ class DataWriter:
             logger.warning(lp(f"the table's entry could not be read after the commit: {e!s}"))
             return None
         if entry is None:
-            return False
+            return False if base_path is None else None
         if not isinstance(entry, dict):
             return None
         path = entry.get("path")
@@ -1341,8 +1388,10 @@ class DataWriter:
             previous = held["previous_snapshot"]
             if previous == snapshot_path:
                 return True
-            if not previous or previous == base_path:
+            if previous == base_path:
                 return False
+            if not previous:
+                return None
             path, held = previous, None
         return None
 

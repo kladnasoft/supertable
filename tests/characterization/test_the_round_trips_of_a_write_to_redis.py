@@ -83,7 +83,7 @@ COMMIT = ("EVALSHA meta:leaf:doc:orders meta:root lock:leaf:doc:orders "
 # is not to be had.
 THREE_STEPS = ["GET lock:leaf:doc:orders", "EVALSHA meta:leaf:doc:orders", "EVALSHA meta:root"]
 LOCK_KEYS = "lock:leaf:doc:orders meta:deletion-intent meta:deletion-intent:table:orders"
-ACQUIRE_LOCK = f"EVALSHA {LOCK_KEYS}"
+ACQUIRE_LOCK = f"EVALSHA {LOCK_KEYS} meta:leaf:doc:orders unpublished_first_write:<id>"
 AFTER_THE_COMMIT = f"EVALSHA {LOCK_KEYS} schema:doc:orders meta:table_names meta:mirrors"
 # A mirror step claims the table's storage, with the schema.  A write to a
 # lake this process last saw without a mirror sends the schema as it did, and
@@ -199,7 +199,14 @@ def _lake(monkeypatch, as_it_was: bool = False, redis_7: bool = True):
     def name(args) -> str:
         command = str(args[0]).upper()
         if command in ("EVALSHA", "EVAL", "EVAL_RO"):
-            return command + " " + " ".join(short(key) for key in args[3:3 + int(args[2])])
+            count = int(args[2])
+            keys = list(args[3:3 + count])
+            if (count == 5 and keys[0] == RK.lock_leaf(ORG, sup, TABLE)
+                    or count == 6 and keys[0] == RK.meta_leaf(ORG, sup, TABLE)):
+                token = args[3 + count + (0 if count == 5 else 3)]
+                assert keys[-1] == RK.unpublished_first_write(ORG, RK.meta_leaf(ORG, sup, TABLE), token)
+                keys[-1] = "unpublished_first_write:<id>"
+            return command + " " + " ".join(short(key) for key in keys)
         return command + (" " + short(args[1]) if len(args) > 1 else "")
 
     def note(trip) -> None:
@@ -387,7 +394,7 @@ def test_a_first_write_asks_once_and_then_creates_the_table_with_its_commit(lake
         "INCRBY meta:rowid_seq:doc:orders", "GET meta:table_config:doc:orders",
         "GET meta:root", "GET meta:leaf:doc:orders",        # the open: there is no entry
         "GET meta:root", "EXISTS meta:leaf:doc:orders",     # the creating open confirms it
-        COMMIT,                                             # and the commit creates the table
+        COMMIT + " unpublished_first_write:<id>",            # and the commit creates the table
     ]
     assert "EVALSHA meta:leaf:doc:orders" not in trips, "no entry for an empty table"
     assert lake.read() == _expected(range(3))

@@ -8639,6 +8639,7 @@ def columns_of_several_types(
         stored_stats_df: Optional[polars.DataFrame],
         *,
         decimal_metadata: Optional[dict] = None,
+        include_floats: bool = False,
 ) -> Optional[Tuple[str, ...]]:
     """The columns the files *file_keys* do not all hold as one type, named
     as a reader of the files in that order names them; ``None`` when the
@@ -8682,8 +8683,12 @@ def columns_of_several_types(
     Tables whose files all agree, which is nearly every table, are answered
     after one look-up per file.
     """
-    if len(file_keys) < 2:
-        return ()                        # one file has one type for a column
+    # A single file has one type, but its Parquet min/max may omit NaN.
+    # The last writer's schema may describe a file since deleted.
+    if not file_keys or (len(file_keys) == 1 and not include_floats):
+        return ()
+    if len(file_keys) == 1:
+        decimal_metadata = None
     if stored_stats_df is None or stored_stats_df.height == 0:
         if decimal_metadata is not None:
             decimal_metadata.update(dict.fromkeys(file_keys))
@@ -8712,7 +8717,15 @@ def columns_of_several_types(
                     decimal_metadata[key] = kinds[number] if number is not None else None
         if None in met:
             return None
-        if len(in_turn) == 1 and not any(
+        floats = set()
+        if include_floats:
+            for n in in_turn:
+                for name, physical, logical, _exact in kinds[n]:
+                    if not physical:
+                        return None
+                    if physical in ("FLOAT", "DOUBLE") or logical == "FLOAT16":
+                        floats.add(fold_column_name(name))
+        if not floats and len(in_turn) == 1 and not any(
                 not exact and _is_decimal(logical)
                 for _name, _physical, logical, exact in kinds[in_turn[0]]):
             # Every file has the same columns, of the same types, and the
@@ -8721,7 +8734,7 @@ def columns_of_several_types(
         # Worked out for each read: it is a walk over the columns of one
         # file for each of the numbers, and what is kept with the frame
         # (``stats_derived``) is few, and costs more to make again.
-        return _columns_of_several_types(kinds, in_turn)
+        return _columns_of_several_types(kinds, in_turn, floats)
     except Exception:
         if decimal_metadata is not None:
             decimal_metadata.update(dict.fromkeys(file_keys))
@@ -8748,6 +8761,7 @@ def _is_decimal(logical: str) -> bool:
 def _columns_of_several_types(
         kinds: List[Tuple[Tuple[str, str, str, str], ...]],
         in_turn: List[int],
+        several: Set[str],
 ) -> Optional[Tuple[str, ...]]:
     """``columns_of_several_types`` for files of the numbers *in_turn*, in
     the order the files meet them."""
@@ -8762,7 +8776,6 @@ def _columns_of_several_types(
                 told.setdefault(low, set()).add(exact.partition(_EXACT_TYPE_IN)[0])
             else:
                 not_told.setdefault(low, set()).add((physical, logical))
-    several: Set[str] = set()
     for low, found in names.items():
         if len(told.get(low, ())) > 1:
             several.add(low)

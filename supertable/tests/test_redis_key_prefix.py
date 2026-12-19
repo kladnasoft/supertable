@@ -623,6 +623,7 @@ def test_the_appending_guard_actually_catches_the_shape():
 #: parameter name covers every constructor.
 _ARG_BY_NAME = {
     "org": ORG, "sup": SUP, "simple": SIMPLE, "table": SIMPLE,
+    "leaf": RK.meta_leaf(ORG, SUP, SIMPLE), "token": "ab" * 16,
     "user_id": USER_ID, "role_id": ROLE_ID, "share_id": SHARE,
     "staging_name": STAGING, "stage_name": STAGING, "pipe_name": PIPE,
     "instance_id": INSTANCE, "app_name": APP, "job_id": "job_1",

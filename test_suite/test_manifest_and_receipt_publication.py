@@ -430,10 +430,13 @@ def test_drop_retires_pointer_and_pending_operations_but_retains_a_completed_rec
     assert not lake.storage.exists(pinned["base_path"])
     assert lake.receipt(pending)["state"] == "unknown"
     assert lake.receipt(completed)["result"] == result
+    assert lake.receipt(completed)["retired"] is True
     lake.write([2])
     with pytest.raises(OperationReceiptError, match="retired"):
         lake.write([3], operation_id=pending)
-    assert lake.write([1], operation_id=completed) == result
+    with pytest.raises(OperationReceiptError, match="retired"):
+        lake.write([1], operation_id=completed)
+    assert lake.receipt(completed)["result"] == result
     assert lake.mirror_rows(lake.manifest()) == lake.read() == [2]
 
 

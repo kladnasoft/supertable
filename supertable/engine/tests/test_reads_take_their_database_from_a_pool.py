@@ -1620,3 +1620,30 @@ def test_a_later_close_undoes_what_an_earlier_one_had_to_leave(lake):
     assert len(_views(con)) == 2 and len(database.leftovers) == 1
     assert _rows(second) == [{"n": 10}]       # closes with the connection free
     assert _views(con) == [] and not database.leftovers
+
+@pytest.mark.parametrize("route", ["schema", "batches"])
+def test_a_fatal_error_during_schema_discovery_discards_the_pool_connection(lake, route):
+    handle = _stream(lake, "SELECT CAST(id AS DECIMAL(20,0)) AS wide FROM emp")
+    (database,) = _databases()
+
+    class Broken:
+        schema = handle.reader.schema
+
+        def __iter__(self):
+            raise duckdb.FatalException("the database is gone")
+
+        def close(self):
+            pass
+
+    real = handle.reader
+    handle.reader = Broken()
+    try:
+        with handle, pytest.raises(duckdb.FatalException):
+            if route == "schema":
+                _ = handle.schema
+            else:
+                list(handle.batches())
+    finally:
+        real.close()
+    assert database.state["con"] is None
+    assert _read(lake, IDS) == ALL and lake.duckdb.opened == 2

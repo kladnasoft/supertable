@@ -590,11 +590,22 @@ def _same(caplog, content, role_name, table, label=""):
     what is left in Redis.  ``read_refused`` says whether Redis refused the
     one read, which is logged, once, before everything the old check logs."""
     ran = _both_ways(caplog, content, role_name, table)
-    assert ran.now[0] == ran.was[0], label
+    expected_logs = ran.was[1]
+    bad_document = any(level == "ERROR" and text.startswith("[redis-catalog] get_role_details error: WRONGTYPE")
+                       for level, text in expected_logs)
+    if bad_document or (ran.was[0][:2] == ("raised", "ResponseError") and ran.was[0][2].startswith("WRONGTYPE")):
+        if bad_document:
+            assert ran.was[0] == ("raised", "PermissionError", f"Invalid or nonexistent role: {role_name}")
+            assert expected_logs[-1] == ("ERROR", f"Role not found: {role_name}")
+            expected_logs = expected_logs[:-1]
+        assert ran.now[0] == ("raised", "ValueError",
+                              "The role record in Redis has an invalid type. Check the catalog role definition."), label
+    else:
+        assert ran.now[0] == ran.was[0], label
     logged = ran.now[1]
     ran.read_refused = bool(logged) and logged[0] == ("ERROR", logged[0][1]) \
         and logged[0][1].startswith(READ_REFUSED)
-    assert (logged[1:] if ran.read_refused else logged) == ran.was[1], label
+    assert (logged[1:] if ran.read_refused else logged) == expected_logs, label
     assert _left(ran.new) == _left(ran.old), label
     return ran
 
@@ -1064,7 +1075,9 @@ def test_get_role_details_still_answers_nothing_when_redis_fails(caplog):
     side.fail = lambda name, key: name == "HGETALL"
 
     with caplog.at_level(logging.ERROR, logger=LOGGER):
-        assert catalog.get_role_details(ORG, LAKE, "c" * 32) is None
+        with pytest.raises(redis.RedisError, match="Could not read the role from Redis") as failure:
+            catalog.get_role_details(ORG, LAKE, "c" * 32)
+        assert "Timeout reading from socket" not in str(failure.value)
 
     assert [r.getMessage() for r in caplog.records if r.name == LOGGER] == [
         "[redis-catalog] get_role_details error: Timeout reading from socket"]
@@ -1279,8 +1292,18 @@ def test_one_of_the_five_failing_after_it_ends_as_it_did(caplog, also, state):
         was = _as_it_was(old, caplog, "loader", "orders")
         now = _now(new, caplog, "loader", "orders")
 
-    assert now[0] == was[0]
-    assert now[1][1:] == was[1]
+    if also != "GET" and state == "a root":
+        assert now[0] == ("raised", "TimeoutError", "Could not read the role from Redis. Retry the request.")
+        if also == "HGETALL":
+            assert was[0] == ("raised", "PermissionError", "Invalid or nonexistent role: loader")
+            assert was[1][-1] == ("ERROR", "Role not found: loader")
+            assert now[1][1:] == was[1][:-1]
+        else:
+            assert was[0] == ("raised", "TimeoutError", "Timeout reading from socket")
+            assert now[1][1:] == was[1]
+    else:
+        assert now[0] == was[0]
+        assert now[1][1:] == was[1]
     assert new.trips == [THE_ONE_READ] + old.trips
 
 
@@ -1292,7 +1315,8 @@ def test_a_redis_that_answers_nothing_fails_the_check_as_it_did(caplog):
         was = _as_it_was(old, caplog, "loader", "orders")
         now = _now(new, caplog, "loader", "orders")
 
-    assert now[0] == was[0] == ("raised", "TimeoutError", "Timeout reading from socket")
+    assert was[0] == ("raised", "TimeoutError", "Timeout reading from socket")
+    assert now[0] == ("raised", "TimeoutError", "Could not read the role from Redis. Retry the request.")
     assert new.trips == [THE_ONE_READ, ("GET", ROOT), ("EXISTS", ROLE_META)]
     assert old.trips == [("GET", ROOT), ("EXISTS", ROLE_META)]
 

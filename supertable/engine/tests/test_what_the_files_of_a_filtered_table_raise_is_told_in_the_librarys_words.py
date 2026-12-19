@@ -10,8 +10,8 @@ error alone.
 
 What is no failure of the files stays as it is: DuckDB's errors for the
 statement or the memory, an interrupted read, a database DuckDB can no longer
-use, what the library raises itself, and every error of a table that no row
-filter holds.
+use, and the library's own policy refusals. Storage paths are private
+for every caller. Conversion errors name the type or filter check.
 """
 
 from __future__ import annotations
@@ -42,8 +42,13 @@ def _reflection(where_clause="region = 'EU'"):
 ])
 def test_a_failure_of_the_files_is_told_in_the_librarys_words(error, told_as):
     told = duck._told_of_files(error, "facts", _reflection())
-    assert type(told) is told_as
-    assert str(told) == TOLD
+    if isinstance(error, duckdb.ConversionException):
+        assert type(told) is duckdb.ConversionException
+        assert str(told) == "Could not convert a value for table alias 'facts'. Check the column types and row filter."
+    else:
+        assert type(told) is told_as
+        assert str(told) == TOLD
+    assert PATH not in str(told) and "IO Error" not in str(told)
 
 
 @pytest.mark.parametrize("error", [
@@ -65,8 +70,13 @@ def test_any_other_error_duckdb_raises_there_is_told_as_the_files_and_never_in_i
     the catalog, a closed connection, a spill directory that cannot be
     written) the words say less than DuckDB's would."""
     told = duck._told_of_files(error, "facts", _reflection())
-    assert type(told) is duckdb.IOException
-    assert str(told) == TOLD
+    if isinstance(error, duckdb.OutOfRangeException):
+        assert type(told) is duckdb.OutOfRangeException
+        assert str(told) == "Could not represent a value in range for table alias 'facts'. Check the column types and row filter."
+    else:
+        assert type(told) is duckdb.IOException
+        assert str(told) == TOLD
+    assert PATH not in str(told) and "IO Error" not in str(told)
 
 
 @pytest.mark.parametrize("error", [
@@ -83,7 +93,12 @@ def test_any_other_error_duckdb_raises_there_is_told_as_the_files_and_never_in_i
     TimeoutError("timed out"),
 ])
 def test_what_is_no_failure_of_the_files_stays_as_it_is(error):
-    assert duck._told_of_files(error, "facts", _reflection()) is error
+    told = duck._told_of_files(error, "facts", _reflection())
+    if type(error) is OSError:
+        assert type(told) is OSError and str(told) == TOLD
+    else:
+        assert told is error
+    assert PATH not in str(told) and "IO Error" not in str(told)
 
 
 @pytest.mark.parametrize("alias,reflection", [
@@ -95,4 +110,23 @@ def test_what_is_no_failure_of_the_files_stays_as_it_is(error):
 ])
 def test_an_error_of_a_table_no_row_filter_holds_stays_as_it_is(alias, reflection):
     error = duckdb.IOException(f'IO Error: No files found that match the pattern "{PATH}"')
-    assert duck._told_of_files(error, alias, reflection) is error
+    told = duck._told_of_files(error, alias, reflection)
+    assert type(told) is duckdb.IOException
+    assert str(told) == (f"Could not read the data files for table alias {alias!r}." if alias else
+                         "Could not read the data files. Check that the table is still available.")
+    assert PATH not in str(told) and "IO Error" not in str(told)
+
+
+def test_a_conversion_failure_while_draining_a_stream_is_not_a_file_failure():
+    failure = OSError("Conversion Error: Could not convert string 'bad.parquet' to INT32")
+    assert duck._told_of_files(failure, None, None) is failure
+
+
+@pytest.mark.parametrize("kind", [TimeoutError, ConnectionError])
+def test_an_errno_message_may_contain_a_slash_without_naming_a_file(kind):
+    failure = kind("[Errno 110] socket read/write timed out")
+    assert duck._told_of_files(failure, None, None) is failure
+    failure = kind(110, "storage connection failed", PATH)
+    told = duck._told_of_files(failure, None, None)
+    assert type(told) is kind and "data files" in str(told)
+    assert PATH not in str(told) and "/" not in str(told)

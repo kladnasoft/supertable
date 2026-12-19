@@ -184,11 +184,13 @@ class CommitOutcomeUnknownError(RuntimeError):
 
     def __init__(self, organization: str, super_name: str, simple_name: str,
                  snapshot_path: str):
+        table = f"{organization}/{super_name}/{simple_name}"
+        snapshot = (f" at snapshot {snapshot_path}" if snapshot_path and
+                    snapshot_path.startswith(f"{organization}/{super_name}/tables/{simple_name}/snapshots/")
+                    and "?" not in snapshot_path else "")
         super().__init__(
-            f"Commit outcome unknown, Redis could not be asked: "
-            f"{organization}/{super_name}/{simple_name} "
-            f"may or may not be at snapshot {snapshot_path}; "
-            f"read the table before writing these rows again"
+            f"Commit outcome unknown for {table}{snapshot}. The commit could not be verified. "
+            "Check the operation receipt or the table history before writing these rows again."
         )
         self.organization = organization
         self.super_name = super_name
