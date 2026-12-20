@@ -58,13 +58,22 @@ def test_it_leaves_what_creating_the_table_and_committing_to_it_left(twin, root)
     for one in twin:
         one.put(None, ROOTS[root])
 
+    before = now_side.state()
     was = _run(_created_and_then_committed_to, was_side.catalog, FIRST)
     now = _run(_one_call, now_side.catalog, FIRST, over_nothing=True)
 
     assert now == was
-    assert now[0] == "returned" and now[1][0] == 1, "the version a table's first commit has always had"
-    assert now_side.state() == was_side.state(), "byte for byte"
-    assert now_side.trips == [("EVALSHA", FIRST_KEYS)], "one round trip"
+    valid_root = root in {
+        "no root", "a root", "a root as the script writes it", "a root with flags",
+        "a root at version 0", "an empty value",
+    }
+    if valid_root:
+        assert now[0] == "returned" and now[1][0] == 1, "the version a table's first commit has always had"
+        assert now_side.state() == was_side.state(), "byte for byte"
+        assert now_side.trips == [("EVALSHA", FIRST_KEYS)], "one round trip"
+    else:
+        assert now[:2] == was[:2] == ("raised", "ResponseError")
+        assert now_side.state() == before, "invalid root: no table or root mutation"
 
 
 @pytest.mark.parametrize("root", ["no root", "a root", "a root with flags"])

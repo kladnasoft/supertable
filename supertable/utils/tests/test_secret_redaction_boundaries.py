@@ -9,6 +9,7 @@ import polars as pl
 import pytest
 
 from supertable.config.settings import settings
+from supertable.tests.query_stream_double import set_query_result
 from supertable.utils import diagnostic_redaction as redaction
 
 
@@ -135,8 +136,8 @@ def test_query_sql_error_response_redacts_the_reader_message():
 
     with patch("supertable.data_reader.DataReader") as reader_type:
         reader = reader_type.return_value
-        reader.execute.return_value = (
-            pl.DataFrame(), Status.ERROR,
+        set_query_result(
+            reader, pl.DataFrame(), Status.ERROR,
             f"GET https://lake.test/f?X-Amz-Signature={SIGNATURE}",
         )
         with pytest.raises(RuntimeError) as raised:

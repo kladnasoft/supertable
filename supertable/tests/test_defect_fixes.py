@@ -111,9 +111,14 @@ class TestBumpRootPreservesFlags:
         assert cat.bump_root("org", "sup", now_ms=1) == 0
 
     def test_corrupt_root_is_replaced_not_crashed(self):
+        from redis import ResponseError
+
         cat = self._catalog()
-        cat.r.set(RK.meta_root("org", "sup"), "not json at all")
-        assert cat.bump_root("org", "sup", now_ms=1) == 0
+        key = RK.meta_root("org", "sup")
+        cat.r.set(key, "not json at all")
+        with pytest.raises(ResponseError, match="root document is not valid JSON"):
+            cat.bump_root("org", "sup", now_ms=1)
+        assert cat.r.get(key) == "not json at all", "invalid root must not be mutated"
 
 
 # ===========================================================================

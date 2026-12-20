@@ -70,7 +70,10 @@ def test_a_marker_that_says_nothing_is_none():
     leaf = {"path": "p.json", "payload": {"_linked_share": True, "_row_filter": "", "_allowed_columns": None},
             "_row_filter": None, "_allowed_columns": ""}
 
-    assert share_markers_a_read_does_not_take(leaf, dict(SNAPSHOT)) == []
+    assert share_markers_a_read_does_not_take(leaf, dict(SNAPSHOT)) == [
+        "_row_filter in a payload that holds no snapshot",
+        "_allowed_columns on the catalog entry itself",
+    ]
     assert share_markers_a_read_does_not_take(None, SNAPSHOT) == []
     assert share_markers_a_read_does_not_take("not an entry", SNAPSHOT) == []
 

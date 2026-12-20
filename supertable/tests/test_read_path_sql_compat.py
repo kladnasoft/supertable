@@ -668,6 +668,13 @@ class TestRefusedQueriesKeepTheirDiagnostic:
                 self.query_plan_manager = None
                 self.plan_stats = None
 
+            def stream(self, **_kwargs):
+                try:
+                    classify_query(seen["query"], SUPER)
+                except ValueError as err:
+                    raise RuntimeError(f"stream failed: {err}") from err
+                raise RuntimeError("stream failed: admitted — should not happen here")
+
             def execute(self, **_kwargs):
                 try:
                     classify_query(seen["query"], SUPER)

@@ -634,6 +634,7 @@ _ARG_BY_NAME = {
     "service_type": "api", "host": "host1", "pid": 1234,
     "incarnation": "ab" * 32,
     "generation": "ab" * 16, "operation_id": "cd" * 16,
+    "snapshot_path": "org/sup/tables/table/snapshots/current.json",
 }
 
 
@@ -729,7 +730,10 @@ def test_no_two_constructors_produce_the_same_key():
             continue  # patterns are meant to overlap keys; checked separately
         by_key[key].append(name)
 
-    clashes = {k: v for k, v in by_key.items() if len(v) > 1}
+    # These two names intentionally address the one current repair record.
+    intentional_alias = {"meta_output_repair", "meta_output_repair_current"}
+    clashes = {k: v for k, v in by_key.items()
+               if len(v) > 1 and set(v) != intentional_alias}
     assert not clashes, "constructors producing identical keys:\n" + "\n".join(
         f"  {k}  <-  {sorted(v)}" for k, v in sorted(clashes.items())
     )

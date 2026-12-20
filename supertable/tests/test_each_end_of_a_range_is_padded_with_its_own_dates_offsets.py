@@ -28,8 +28,7 @@ from __future__ import annotations
 
 import random
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
-
+import duckdb
 import pytest
 
 from supertable.processing import (
@@ -46,14 +45,24 @@ def _each_test_names_its_zone():
     reset_session_timezone()
 
 
+_ENGINE = duckdb.connect()
+
+
 def instants_of(wall: datetime, zone: str):
-    """The instants (UTC, written without a zone as the statistics hold
-    them) that the wall-clock time *wall* can be in *zone*: one, or two in
-    the hour a clock is set back."""
+    """The UTC instant(s) DuckDB itself reads for this wall time.
+
+    The engine's timezone database can differ from the host's for future
+    dates (Africa/Casablanca in 2032 is one observed example), so the pruning
+    oracle must be the engine, not Python's zoneinfo.
+    """
     out = []
-    for fold in (0, 1):
-        local = wall.replace(tzinfo=ZoneInfo(zone), fold=fold)
-        out.append(local.astimezone(timezone.utc).replace(tzinfo=None))
+    for _fold in (0, 1):
+        instant = _ENGINE.execute(
+            "SELECT timezone(?::VARCHAR, ?::TIMESTAMP)", [zone, wall],
+        ).fetchone()[0]
+        instant = instant.replace(tzinfo=None)
+        if instant not in out:
+            out.append(instant)
     return out
 
 
