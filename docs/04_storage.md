@@ -48,7 +48,9 @@ Table code constructs relative logical paths:
 
 Object backends prepend `SUPERTABLE_PREFIX`, if set, to the logical path. For example, prefix `warehouse` and path `acme/sales/tables/orders/data/part.parquet` address object key `warehouse/acme/sales/tables/orders/data/part.parquet` in the configured bucket or container. Supply paths without that prefix to ordinary read/write methods: `_with_base()` prepends it and does not detect an already-prefixed key.
 
-LOCAL storage resolves relative paths under the application home regardless of the process working directory. Absolute paths are used as supplied. Every process that uses a LOCAL lake should configure the same `SUPERTABLE_HOME`. Tools that need a separate root can pass `LocalStorage(root=...)`. If a process falls back to the system temporary directory because its configured home is unwritable, it refuses relative LOCAL mutations. Restore files misplaced by an older process to the relative paths named in its snapshot under the intended root.
+Before backend I/O, `_logical_object_key()` rejects NULs, absolute paths, URI/drive-qualified values, and any `..` segment on either separator. The configured base prefix is validated by the same rules, and `_without_base()` refuses a listed object outside that prefix. These are containment checks, not filename normalization performed after access.
+
+LOCAL storage resolves relative paths under the application home regardless of the process working directory. `LocalStorage.absolute_path()` requires the resolved real path to remain under the configured root, a root explicitly supplied through `allowed_roots`, or a directory in `SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES`; this rejects absolute paths outside those locations and symlink escapes. Every process that uses a LOCAL lake should configure the same `SUPERTABLE_HOME`. Tools that need a separate root can pass `LocalStorage(root=...)`. If a process falls back to the system temporary directory because its configured home is unwritable, it refuses relative LOCAL mutations. Restore files misplaced by an older process to the relative paths named in its snapshot under the intended root.
 
 ## Common operations
 
@@ -71,7 +73,7 @@ Projection deliberately intersects requested names with available columns. If th
 
 The remote `read_parquet` implementations download the complete object into memory before applying the PyArrow projection. Their `write_parquet` implementations also construct an in-memory Parquet buffer. These adapter methods do not provide streaming range reads. Query engines can use a separate direct path or signed URL where supported.
 
-Remote listings include the configured base prefix in returned strings, while read/write methods add the prefix themselves. Do not blindly pass a returned listing path back into those methods when a prefix is configured. `delete_tree()` reconstructs logical descendant paths from `get_directory_structure()` to avoid this issue.
+Remote listings remove the configured base prefix before returning paths. Their results are logical paths and can be passed back to `exists()`, read, write, or delete methods, which apply the prefix themselves. `_without_base()` performs this conversion and refuses an object outside the configured prefix. `delete_tree()` reconstructs logical descendant paths from the relative names in `get_directory_structure()`.
 
 Remote `exists("folder")` can be false while objects exist under `folder/`. No object backend creates directory marker objects in `makedirs()`.
 
@@ -128,10 +130,10 @@ Object adapters implement `to_duckdb_path(key, prefer_httpfs=None)` and `presign
 
 The configured prefix is included in these paths. HTTP-style paths are ordinary resource URLs, not automatically signed URLs. `presign()` separately creates a read URL using provider credentials: S3 GET signing, MinIO GET signing, Azure read SAS, or GCS V4 GET signing. Azure can request a user-delegation key when an account key is unavailable. The provider may reject signing if the credential lacks the required capability.
 
-`LocalStorage` inherits the interface's `NotImplementedError` for both optional methods; query code resolves local filesystem paths separately. A method that formats a cloud URI does not itself install a query-engine extension or configure authentication. See [query engines](09_query_engine.md).
+`LocalStorage.to_duckdb_path()` resolves a key to an allowed absolute filesystem path; it inherits the interface's `NotImplementedError` for `presign()`. A method that formats a cloud URI does not itself install a query-engine extension or configure authentication. See [query engines](09_query_engine.md).
 
 ## Deletion and consistency boundaries
 
 `delete_tree()` removes descendants before an exact root object, including the case where both exist. It ignores `FileNotFoundError` for already-removed entries but propagates other errors. The count describes removals reported by this traversal; it is not a remote transaction result.
 
-`SuperTable.delete()` marks the namespace as being deleted, removes storage, and then asks Redis to delete the namespace, its root and that mark last (see [catalog deletion scope](05_redis_catalog.md#deletion-scope)). `SimpleTable.delete()` follows the same storage-first ordering for its table, without a mark. Neither operation is a transaction across storage and Redis. A storage failure can leave some objects removed while metadata remains. The storage interface provides no distributed transaction, compare-and-swap object write, or automatic rollback.
+`SuperTable.delete()` marks the namespace as being deleted, removes storage, and then asks Redis to delete the namespace, its root and that mark last (see [catalog deletion scope](05_redis_catalog.md#deletion-scope)). `SimpleTable.delete()` acquires the table lock and storage claim, establishes table-deletion intent, removes its mirrors first, then deletes native table storage and its catalog metadata. Neither operation is a transaction across storage and Redis. A storage failure can leave some objects removed while metadata remains. The storage interface provides no distributed transaction, compare-and-swap object write, or automatic rollback.
