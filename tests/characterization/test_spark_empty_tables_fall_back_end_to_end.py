@@ -7,6 +7,7 @@ import pytest
 
 from supertable.data_reader import DataReader, engine
 from supertable.data_writer import DataWriter
+from supertable.engine.executor import Executor
 from supertable.super_table import SuperTable
 from tests.characterization.raw_files_oracle import ORG
 
@@ -24,10 +25,7 @@ def _read(sup, sql, requested):
 @pytest.mark.parametrize("requested", [engine.SPARK_SQL, engine.AUTO])
 def test_empty_projections_aggregates_and_joins(requested, monkeypatch):
     # AUTO would otherwise select Spark even for this zero-byte snapshot.
-    monkeypatch.setattr(
-        "supertable.engine.executor.Executor._auto_pick",
-        lambda *_args: engine.SPARK_SQL,
-    )
+    monkeypatch.setattr(Executor, "_auto_pick", lambda *_args: engine.SPARK_SQL)
     sup = f"empty_spark_{uuid.uuid4().hex[:10]}"
     SuperTable(sup, ORG)
     writer = DataWriter(super_name=sup, organization=ORG)
