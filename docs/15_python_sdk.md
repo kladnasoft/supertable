@@ -106,9 +106,9 @@ column_names, result_rows, column_metadata = query_sql(
 )
 ```
 
-`query_sql` returns names, lists of row values, and dictionaries containing `name`, `type`, and `nullable`. It attempts to turn NaN into null and can populate `query_id` and `query_hash` in `out`. This is not a guarantee that every value is directly serializable by the standard JSON encoder; datetime and other typed values can remain.
+`query_sql` returns names, lists of row values, and dictionaries containing `name`, `type`, and `nullable`. It represents NaN and infinities recursively as `{"$number": "nan"}`, `{"$number": "+inf"}`, and `{"$number": "-inf"}` while leaving null as `None`. It can populate `query_id`, `query_hash`, `requested_engine`, `actual_engine`, and `selected_engine` in `out`. This is not a guarantee that every other value is directly serializable by the standard JSON encoder; datetime and other typed values can remain.
 
-For SELECT queries the helper appends a default limit unless its trailing-limit pattern already matches. An explicit existing limit is not capped by `limit`. Prefer SQL without a trailing semicolon when allowing the helper to append a limit. See [reader helper behavior](10_data_reader.md).
+For SELECT queries the helper passes `limit` as the reader's `row_cap` on its Arrow stream. A query without a limit receives one, a larger existing `LIMIT` is reduced, and a smaller one is preserved. It does not append SQL text or rely on a trailing-limit pattern. `EXPLAIN` and `SHOW STATS` receive no cap. See [reader helper behavior](10_data_reader.md).
 
 ## Inspect metadata and snapshots
 
