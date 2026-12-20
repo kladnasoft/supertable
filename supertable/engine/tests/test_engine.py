@@ -1692,12 +1692,14 @@ class TestSparkCreateParquetView:
 
     def test_multiple_files_creates_union(self):
         cursor = MagicMock()
+        cursor.fetchall.return_value = [("id", "bigint")]
         _spark_create_parquet_view(cursor, "tbl", ["/a.parquet", "/b.parquet"])
         all_sql = [c[0][0] for c in cursor.execute.call_args_list]
         assert any("UNION ALL" in s for s in all_sql)
 
     def test_multiple_files_returns_intermediates(self):
         cursor = MagicMock()
+        cursor.fetchall.return_value = [("id", "bigint")]
         intermediates = _spark_create_parquet_view(cursor, "tbl", ["/a.parquet", "/b.parquet"])
         # Intermediate views are returned for caller cleanup, not dropped inline
         assert len(intermediates) >= 2

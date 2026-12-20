@@ -245,11 +245,16 @@ def _spark_create_parquet_view(cursor, table_name: str, files: List[str]) -> Lis
     batch_size = settings.SUPERTABLE_SPARK_BATCH_SIZE
     batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)]
 
-    all_batch_views: List[str] = []
-
+    # Discover every physical schema before writing any union. Each file is
+    # then projected onto the same logical names and order; only that explicit
+    # projection is unioned by position. This works on Spark versions that do
+    # not support UNION ALL BY NAME and fills missing columns with typed NULLs.
+    batch_parts: List[List[str]] = []
+    batch_schemas: List[List[Dict[str, str]]] = []
+    logical_types: Dict[str, str] = {}
     for batch_idx, batch in enumerate(batches):
-        # Create individual file views within this batch
         part_views: List[str] = []
+        schemas: List[Dict[str, str]] = []
         for file_idx, f in enumerate(batch):
             part_name = f"__{table_name}_b{batch_idx}p{file_idx}__"
             cursor.execute(
@@ -260,23 +265,53 @@ def _spark_create_parquet_view(cursor, table_name: str, files: List[str]) -> Lis
             part_views.append(part_name)
             intermediate_views.append(part_name)
 
-        # Union all parts into one batch view
+            cursor.execute(f"DESCRIBE {part_name}")
+            schema: Dict[str, str] = {}
+            for row in cursor.fetchall():
+                if not row:
+                    continue
+                name = str(row[0])
+                if not name or name.startswith("#"):
+                    continue
+                kind = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
+                if not kind:
+                    raise RuntimeError(f"Spark described {name!r} without a type")
+                schema[name] = kind
+                logical_types.setdefault(name, kind)
+            schemas.append(schema)
+        batch_parts.append(part_views)
+        batch_schemas.append(schemas)
+
+    if not logical_types:
+        raise RuntimeError(f"Spark described no columns for {table_name}")
+
+    all_batch_views: List[str] = []
+    for batch_idx, (part_views, schemas) in enumerate(zip(batch_parts, batch_schemas)):
+        projections = []
+        for part_name, schema in zip(part_views, schemas):
+            select_parts = []
+            for name, kind in logical_types.items():
+                quoted = _spark_identifier(name)
+                expression = (
+                    f"{part_name}.{quoted}" if name in schema
+                    else f"CAST(NULL AS {kind})"
+                )
+                select_parts.append(f"{expression} AS {quoted}")
+            projections.append(f"SELECT {', '.join(select_parts)} FROM {part_name}")
+
         batch_view = f"__{table_name}_batch{batch_idx}__"
-        union_sql = " UNION ALL BY NAME ".join(f"SELECT * FROM {p}" for p in part_views)
+        union_sql = " UNION ALL ".join(projections)
         cursor.execute(
             f"CREATE OR REPLACE TEMPORARY VIEW {batch_view} AS {union_sql}"
         )
         all_batch_views.append(batch_view)
         intermediate_views.append(batch_view)
 
-        # Do NOT drop part views — Spark views are lazy references.
-        # Dropping the part view would invalidate the batch view.
-
-    # Final: union all batch views into the target table view
+    # Every batch now has exactly the same logical columns in the same order.
     if len(all_batch_views) == 1:
         union_sql = f"SELECT * FROM {all_batch_views[0]}"
     else:
-        union_sql = " UNION ALL BY NAME ".join(f"SELECT * FROM {v}" for v in all_batch_views)
+        union_sql = " UNION ALL ".join(f"SELECT * FROM {v}" for v in all_batch_views)
 
     cursor.execute(
         f"CREATE OR REPLACE TEMPORARY VIEW {table_name} AS {union_sql}"
