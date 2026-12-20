@@ -33,7 +33,7 @@ BEGIN_DROP = f"EVALSHA {DROP_KEYS} meta:deletion-intent:workers meta:deletion-in
 REMOVE_ENTRY = (f"EVALSHA lock:leaf:doc:orders meta:deletion-intent:table:orders meta:leaf:doc:orders "
                 f"meta:mirrors:parquet:orders meta:root:operations:orders:generation "
                 f"meta:mirrors:parquet:orders:generation_index meta:deletion-intent:workers "
-                f"supertable:kladna-soft:system:retired_leaf:<id> schema:doc:orders meta:table_names")
+                "supertable:kladna-soft:system:retired_leaf:<id> schema:doc:orders meta:table_names")
 
 
 @pytest.fixture
