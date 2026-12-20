@@ -1,14 +1,30 @@
 # route: supertable.config.defaults
+import copy
 import logging
 from dataclasses import dataclass
 
 import colorlog
 
 from supertable.config.settings import settings
+from supertable.utils.diagnostic_redaction import redact_text
+
+
+class _RedactingColoredFormatter(colorlog.ColoredFormatter):
+    def format(self, record):
+        safe = copy.copy(record)
+        safe.msg = redact_text(record.getMessage())
+        safe.args = ()
+        if safe.exc_info:
+            safe.exc_text = None
+        return super().format(safe)
+
+    def formatException(self, exc_info):
+        return redact_text(super().formatException(exc_info))
+
 
 # ---------- colored logging ----------
 handler = colorlog.StreamHandler()
-handler.setFormatter(colorlog.ColoredFormatter(
+handler.setFormatter(_RedactingColoredFormatter(
     '%(log_color)s%(asctime)s - %(levelname)-8s - %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S',
     log_colors={'DEBUG': 'cyan','INFO': 'green','WARNING': 'yellow','ERROR': 'red','CRITICAL': 'red,bg_white'},

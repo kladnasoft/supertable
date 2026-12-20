@@ -39,6 +39,21 @@ def test_text_formatter_redacts_messages_and_structured_errors():
     assert "FAILED" in rendered
 
 
+def test_default_color_formatter_redacts_message_and_structured_errors():
+    from supertable.config import defaults
+
+    record = _record()
+    try:
+        raise RuntimeError(f"Bearer {MARKER}")
+    except RuntimeError:
+        import sys
+        record.exc_info = sys.exc_info()
+    rendered = defaults.handler.format(record)
+    assert MARKER not in rendered
+    assert "request failed" in rendered
+    assert "RuntimeError" in rendered
+
+
 def test_writer_json_redacts_nested_secrets_and_fails_closed():
     encoded = _safe_json({"lineage": {"url": URL, "ordinary": "secret_orders"}})
     assert MARKER not in encoded
