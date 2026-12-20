@@ -8,6 +8,7 @@ from supertable.query_plan_manager import QueryPlanManager
 from supertable.engine.plan_stats import PlanStats
 from supertable.monitoring.partitions import MONITORING_SINK_TABLES
 from supertable.monitoring_writer import MonitoringWriter
+from supertable.utils.diagnostic_redaction import redact_data, redact_text
 
 logger = logging.getLogger(__name__)
 
@@ -118,17 +119,11 @@ def _query_targets_sink_table(original_table: str) -> bool:
 
 
 def _safe_json(obj: Any) -> str:
-    """
-    JSON-dump helper that never raises (keeps monitoring path robust).
-    Falls back to string representation on failure.
-    """
+    """Serialize redacted diagnostics without a raw-string fallback."""
     try:
-        return json.dumps(obj, ensure_ascii=False)
-    except Exception:  # noqa: BLE001
-        try:
-            return json.dumps(str(obj), ensure_ascii=False)
-        except Exception:  # noqa: BLE001
-            return "{}"
+        return json.dumps(redact_data(obj), ensure_ascii=False)
+    except Exception:  # noqa: BLE001 - never fall back to the raw value
+        return "{}"
 
 
 def _read_local_json(path: str) -> Dict[str, Any]:
@@ -175,12 +170,14 @@ def extend_execution_plan(
         elif plan_path:
             logger.debug("Plan JSON does not exist at %s", plan_path)
     except Exception as e:  # noqa: BLE001
-        logger.warning("Could not read plan JSON (%s): %s", plan_path or "?", e)
+        logger.warning("Could not read plan JSON (%s): %s", plan_path or "?", redact_text(e))
         base_plan = {}
 
-    # Normalize inputs
-    timing = timing or {}
-    message = message or ""
+    # Normalize and redact at both persistence and in-memory API boundaries.
+    clean_plan = redact_data(base_plan)
+    base_plan = clean_plan if isinstance(clean_plan, dict) else {"redaction": clean_plan}
+    timing = redact_data(timing or {})
+    message = redact_text(message or "")
     result_shape = result_shape or (0, 0)
 
     # Stash the parsed plan onto the query_plan_manager so upstream callers
@@ -226,8 +223,13 @@ def extend_execution_plan(
             "query_profile": _safe_json(extended_plan["query_profile"]),
         }
     except Exception as e:  # noqa: BLE001
-        logger.error("Failed to build monitoring stats payload: %s", e)
+        logger.error("Failed to build monitoring stats payload: %s", redact_text(e))
         return  # nothing else to do safely
+
+    clean_stats = redact_data(stats)
+    stats = clean_stats if isinstance(clean_stats, dict) else {
+        "status": status, "message": "<redaction failed>",
+    }
 
     # Log the metric (buffered; background writer flushes).
     # Monitoring is org-wide as of SDK 2.2.0 — the touched supertable
@@ -242,7 +244,7 @@ def extend_execution_plan(
         logger.debug("Skipping plans metric for sink-table query")
     else:
         try:
-            stats["supertables"] = [query_plan_manager.super_name]
+            stats["supertables"] = [redact_text(query_plan_manager.super_name)]
             with MonitoringWriter(
                 organization=query_plan_manager.organization,
                 monitor_type="plans",
@@ -250,7 +252,7 @@ def extend_execution_plan(
                 monitor.log_metric(stats)
                 logger.debug("Extended plan metrics queued for logging.")
         except Exception as e:  # noqa: BLE001
-            logger.warning("Monitoring logging failed (non-fatal): %s", e)
+            logger.warning("Monitoring logging failed (non-fatal): %s", redact_text(e))
 
     # Delete the raw plan JSON from local disk (best-effort)
     try:
@@ -258,4 +260,4 @@ def extend_execution_plan(
             os.remove(plan_path)
             logger.debug("Deleted plan JSON: %s", plan_path)
     except Exception as e:  # noqa: BLE001
-        logger.warning("Failed to delete plan JSON (non-fatal): %s", e)
+        logger.warning("Failed to delete plan JSON (non-fatal): %s", redact_text(e))

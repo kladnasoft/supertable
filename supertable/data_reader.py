@@ -31,6 +31,7 @@ from supertable.processing import tombstone_parts
 from supertable.redis_catalog import RedisCatalog
 from supertable.system_query import classify_query, CommandKind, admit_row_predicate
 from supertable.utils.helper import fold_column_name
+from supertable.utils.diagnostic_redaction import redact_text
 
 # The catalog as the library defines it.  The check that a query's tables exist
 # is made on one read of the catalog only where the catalog is this class
@@ -384,8 +385,8 @@ class DataReader:
         try:
             self._assert_targets_exist([td])
         except (SuperTableNotFoundError, TableNotFoundError) as e:
-            logger.warning(f"[show-stats] target missing: {e}")
-            return pl.DataFrame(), Status.ERROR, str(e)
+            logger.warning(f"[show-stats] target missing: {redact_text(e)}")
+            return pl.DataFrame(), Status.ERROR, redact_text(e)
 
         stats_snapshot = None
 
@@ -413,8 +414,8 @@ class DataReader:
             stats_file = snapshot.get("stats_file")
             stats_df = load_stats(stats_file, allow_cache=True) if stats_file else None
         except Exception as e:
-            logger.error(f"[show-stats] failed to load stats: {e}")
-            return pl.DataFrame(), Status.ERROR, str(e)
+            logger.error(f"[show-stats] failed to load stats: {redact_text(e)}")
+            return pl.DataFrame(), Status.ERROR, redact_text(e)
 
         if stats_df is None:
             return pl.DataFrame(schema={k: pl.Utf8 for k in STATS_SCHEMA}), Status.OK, None
@@ -535,7 +536,8 @@ class DataReader:
         statement the engine is sent, not on the query's text (see
         ``query_sql``).  ``EXPLAIN`` and ``SHOW STATS`` take none.
         """
-        return self._run(role_name, engine, fullscan, row_cap)
+        result, status, message = self._run(role_name, engine, fullscan, row_cap)
+        return result, status, redact_text(message) if message is not None else None
 
     def _run(
         self,
@@ -560,8 +562,8 @@ class DataReader:
         try:
             command = classify_query(self.query, self.super_name)
         except ValueError as e:
-            logger.warning(f"rejected query: {e}")
-            return pl.DataFrame(), Status.ERROR, str(e)
+            logger.warning(f"rejected query: {redact_text(e)}")
+            return pl.DataFrame(), Status.ERROR, redact_text(e)
 
         # SHOW STATS applies policy to the stored statistics without an executor.
         if command.kind is CommandKind.SHOW_STATS:
@@ -618,8 +620,8 @@ class DataReader:
         try:
             self._assert_targets_exist(physical_tables)
         except (SuperTableNotFoundError, TableNotFoundError) as e:
-            logger.warning(f"target missing: {e}")
-            return pl.DataFrame(), Status.ERROR, str(e)
+            logger.warning(f"target missing: {redact_text(e)}")
+            return pl.DataFrame(), Status.ERROR, redact_text(e)
 
         # RBAC check — also returns per-alias column/row filter definitions.
         # PermissionError propagates to the caller (legacy behaviour).
@@ -670,7 +672,7 @@ class DataReader:
             try:
                 predicate_constraints = parser.get_predicate_constraints()
             except Exception as pc_err:
-                logger.debug(f"{log_prefix}[prune] predicate extraction failed: {pc_err}")
+                logger.debug(f"{log_prefix}[prune] predicate extraction failed: {redact_text(pc_err)}")
                 predicate_constraints = {}
 
             # The column the query takes its first rows by (ORDER BY column
@@ -680,7 +682,7 @@ class DataReader:
             try:
                 scan_order = parser.get_scan_order()
             except Exception as so_err:
-                logger.debug(f"{log_prefix}[order] scan order not derived: {so_err}")
+                logger.debug(f"{log_prefix}[order] scan order not derived: {redact_text(so_err)}")
                 scan_order = {}
             if not isinstance(scan_order, dict):
                 scan_order = {}
@@ -880,7 +882,7 @@ class DataReader:
                             result_shape=(rows, cols),
                         )
                     except Exception as e:
-                        logger.error(f"{log_prefix}extend_execution_plan (stream): {e}")
+                        logger.error(f"{log_prefix}extend_execution_plan (stream): {redact_text(e)}")
 
                 if handle is not None:
                     handle.on_close = _record
@@ -899,7 +901,7 @@ class DataReader:
             status = Status.OK
         except Exception as e:
             message = str(e)
-            logger.error(f"{log_prefix}Exception: {e}")
+            logger.error(f"{log_prefix}Exception: {redact_text(e)}")
             result_df = pl.DataFrame()
 
         # Extend plan + timings
@@ -915,11 +917,11 @@ class DataReader:
                 result_shape=result_df.shape,
             )
         except Exception as e:
-            logger.error(f"{log_prefix}extend_execution_plan exception: {e}")
+            logger.error(f"{log_prefix}extend_execution_plan exception: {redact_text(e)}")
 
         timer.capture_and_reset_timing(event="EXTENDING_PLAN")
         timer.capture_duration(event="TOTAL_EXECUTE")
-        return result_df, status, message
+        return result_df, status, redact_text(message) if message is not None else None
 
     def stream(
             self,
@@ -967,7 +969,7 @@ class DataReader:
                 try:
                     handle.close()
                 except Exception as error:
-                    logger.warning(f"Could not close the failed read stream: {error}")
+                    logger.warning(f"Could not close the failed read stream: {redact_text(error)}")
             raise
 
 
@@ -1139,7 +1141,7 @@ def query_sql(
                 break
 
     if status == Status.ERROR:
-        raise RuntimeError(f"Query execution failed: {message}")
+        raise RuntimeError(f"Query execution failed: {redact_text(message)}")
 
     # Convert the frame to the expected format.
     columns = list(result_df.columns)

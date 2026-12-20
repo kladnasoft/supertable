@@ -32,7 +32,7 @@ Adding a new env var
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Optional
 
@@ -524,6 +524,20 @@ class Settings:
 
 
     # ── Convenience properties ───────────────────────────────────────
+
+    def __repr__(self) -> str:
+        # Imported lazily so this module remains safe to import before the
+        # package and its logging/catalog machinery.
+        from supertable.utils.diagnostic_redaction import (
+            is_sensitive_name, redact_data, redact_text,
+        )
+
+        values = []
+        for item in fields(self):
+            value = getattr(self, item.name)
+            safe = "<redacted>" if is_sensitive_name(item.name) else redact_data(value)
+            values.append(f"{item.name}={safe!r}")
+        return redact_text(f"Settings({', '.join(values)})")
 
     @property
     def effective_api_host(self) -> str:

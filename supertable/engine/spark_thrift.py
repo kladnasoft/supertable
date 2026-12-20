@@ -21,7 +21,7 @@ from supertable.query_plan_manager import QueryPlanManager
 from supertable.utils.sql_parser import SQLParser
 from supertable.data_classes import Reflection, RbacViewDef, has_row_filter_or_exclusions
 from supertable.redis_catalog import RedisCatalog
-from supertable.utils.diagnostic_redaction import redact_text
+from supertable.utils.diagnostic_redaction import redact_data, redact_text
 
 from supertable.engine.engine_common import (
     quote_if_needed,
@@ -154,7 +154,7 @@ def _resolve_spark_file(storage, file_path: str) -> str:
         if isinstance(url, str) and url:
             return url
     except Exception as e:  # pragma: no cover - defensive
-        logger.debug(f"[spark.thrift] presign failed for {rel_key!r}; using s3a: {e}")
+        logger.debug(f"[spark.thrift] presign failed for {rel_key!r}; using s3a: {redact_text(e)}")
     return s3a
 
 
@@ -676,6 +676,14 @@ def _configure_spark_s3(cursor, cluster: Optional[Dict] = None) -> None:
             logger.debug("[spark.thrift] SET %s failed: %s", key, redact_text(e))
 
 
+def _write_spark_plan(query_manager, spark_plan) -> None:
+    """Persist only the redacted form of a Spark plan for diagnostics."""
+    path = query_manager.query_plan_path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(redact_data(spark_plan), fh, ensure_ascii=False)
+
+
 def _thrift_socket(conn):
     """The thrift ``TSocket`` a PyHive connection talks through, or None.
 
@@ -748,7 +756,7 @@ def _execute_with_stmt_timeout(
     def _on_timeout():
         logger.error(
             f"{log_prefix}[spark.thrift] statement timeout after {stmt_timeout_s}s — "
-            f"closing connection: {sql[:120]}"
+            f"closing connection: {redact_text(sql[:120])}"
         )
         timed_out_event.set()
         _shutdown_socket(_thrift_socket(conn))
@@ -943,7 +951,7 @@ class SparkThriftExecutor:
                 try:
                     cursor.execute(f"SET {_tw_key}={_tw_val}")
                 except Exception as _tw_err:
-                    logger.debug(f"{log_prefix}[spark.thrift] SET {_tw_key} failed (non-fatal): {_tw_err}")
+                    logger.debug(f"{log_prefix}[spark.thrift] SET {_tw_key} failed (non-fatal): {redact_text(_tw_err)}")
 
             # 4. Register reflection tables
             snapshots_by_key = {
@@ -1045,7 +1053,7 @@ class SparkThriftExecutor:
                     # mismatch, but at least we don't break the happy path.
                     logger.debug(
                         f"{log_prefix}[spark.thrift] timestamp wrapper "
-                        f"failed for {table_name} (non-fatal): {cast_err}"
+                        f"failed for {table_name} (non-fatal): {redact_text(cast_err)}"
                     )
 
             logger.info(
@@ -1096,7 +1104,7 @@ class SparkThriftExecutor:
             )
             parser.executing_query = executing_query
 
-            logger.debug(f"{log_prefix}[spark.thrift] SQL: {executing_query}")
+            logger.debug(f"{log_prefix}[spark.thrift] SQL: {redact_text(executing_query)}")
 
             # 6a. Capture Spark query plan via EXPLAIN EXTENDED.
             #     Runs the Catalyst optimizer without executing the query
@@ -1141,9 +1149,7 @@ class SparkThriftExecutor:
                 # Write to the local plan path so plan_extender finds it.
                 if query_manager and query_manager.query_plan_path:
                     try:
-                        os.makedirs(os.path.dirname(query_manager.query_plan_path), exist_ok=True)
-                        with open(query_manager.query_plan_path, "w", encoding="utf-8") as fh:
-                            json.dump(spark_plan, fh, ensure_ascii=False)
+                        _write_spark_plan(query_manager, spark_plan)
                         logger.debug(
                             f"{log_prefix}[spark.thrift] query plan saved to "
                             f"{query_manager.query_plan_path}"
@@ -1151,13 +1157,13 @@ class SparkThriftExecutor:
                     except Exception as plan_write_err:
                         logger.debug(
                             f"{log_prefix}[spark.thrift] failed to write plan JSON: "
-                            f"{plan_write_err}"
+                            f"{redact_text(plan_write_err)}"
                         )
             except Exception as explain_err:
                 # EXPLAIN failure must never block the actual query.
                 logger.debug(
                     f"{log_prefix}[spark.thrift] EXPLAIN EXTENDED failed (non-fatal): "
-                    f"{explain_err}"
+                    f"{redact_text(explain_err)}"
                 )
 
             _execute_with_stmt_timeout(
