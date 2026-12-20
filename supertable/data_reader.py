@@ -1077,6 +1077,23 @@ def _top_level_row_bound(parsed: exp.Expression) -> Optional[int]:
     return None
 
 
+def _json_transport_value(value):
+    """Tag non-finite floats at the MCP response boundary; keep NULL as None."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return {"$number": "nan"}
+        if math.isinf(value):
+            return {"$number": "+inf" if value > 0 else "-inf"}
+        return value
+    if isinstance(value, list):
+        return [_json_transport_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_json_transport_value(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _json_transport_value(item) for key, item in value.items()}
+    return value
+
+
 def query_sql(
         organization: str,
         super_name: str,
@@ -1146,40 +1163,15 @@ def query_sql(
     # Convert the frame to the expected format.
     columns = list(result_df.columns)
 
-    # polars.rows() yields Python tuples with real None for nulls, so the
-    # pandas NA sanitisation that used to live here is gone: pd.NA, pd.NaT and
-    # np.nan only ever appeared because pandas cannot represent a null inside a
-    # numeric column. `.values.tolist()` also forced every row through a shared
-    # numpy dtype, which upcast integers to float for exactly the same reason.
-    # polars keeps NaN and null distinct, where pandas conflated them. Nulls
-    # already come out as None, but a float NaN would survive into the payload
-    # and `NaN` is not valid JSON — so it is folded into null here, which is
-    # what the old pandas sanitisation did for a different reason.
-    try:
-        result_df = result_df.fill_nan(None)
-    except Exception:
-        pass                                # no float columns to fill
-    # map() rather than a comprehension: same rows, ~14% less time on a
-    # 96k-row result, because the per-row list() call is dispatched in C
-    # instead of through a Python loop.
-    #
-    # Two faster-looking options were measured and REJECTED:
-    #
-    #   df.rows() alone is 2.04x faster, but returns tuples and this function
-    #   is documented to return List[List[Any]]. Breaking that for external
-    #   callers is not worth 180ms.
-    #
-    #   df.to_numpy().tolist() is 1.76x faster and CORRUPTS DATA. numpy widens
-    #   an integer column containing nulls to float64, so 9007199254740993
-    #   comes back as 9007199254740992.0 and None comes back as nan — the same
-    #   >2^53 coercion the pruner was just fixed for, and the null/NaN
-    #   distinction this function deliberately preserves. It looks identical on
-    #   a frame with no nulls and no large integers, which is how it passes a
-    #   naive check.
+    # Python readers retain raw NaN/Infinity values. This MCP-facing response
+    # tags them recursively so strict JSON encoders never confuse them with NULL.
     from supertable.engine.arrow_result import NoPythonValue, as_python
 
     try:
-        rows = list(map(list, as_python(result_df)))
+        rows = [
+            [_json_transport_value(value) for value in row]
+            for row in as_python(result_df)
+        ]
     except NoPythonValue as error:
         raise RuntimeError(f"Query execution failed: {error}") from error
 

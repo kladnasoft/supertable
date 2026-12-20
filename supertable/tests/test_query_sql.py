@@ -223,7 +223,7 @@ class TestQuerySqlNullSanitization:
         _, rows, _ = self._run_query_sql(mock_reader, df)
 
         values = [r[0] for r in rows]
-        assert values[1] is None
+        assert values[1] == {"$number": "nan"}
 
     def test_nat_becomes_none(self, mock_reader):
         df = pl.DataFrame({"ts": [datetime(2024, 1, 1), None, datetime(2024, 3, 1)]},
@@ -243,9 +243,9 @@ class TestQuerySqlNullSanitization:
         _, rows, _ = self._run_query_sql(mock_reader, df)
 
         # Second row: all columns should be None
-        assert rows[1][0] is None  # int_col
-        assert rows[1][1] is None  # float_col
-        assert rows[1][2] is None  # str_col
+        assert rows[1][0] is None  # int_col NULL
+        assert rows[1][1] == {"$number": "nan"}  # float_col NaN remains distinct
+        assert rows[1][2] is None  # str_col NULL
 
     def test_no_na_passes_through(self, mock_reader):
         """Clean DataFrame should not be altered."""

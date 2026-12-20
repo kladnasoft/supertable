@@ -1373,7 +1373,7 @@ class TestQuerySqlNullSanitization:
         from supertable.data_reader import query_sql
         columns, rows, meta = query_sql("o", "s", "SELECT * FROM t", 10, MagicMock(), "admin")
 
-        assert rows[1][0] is None
+        assert rows[1][0] == {"$number": "nan"}
 
     @patch(f"{_MOD}.DataReader")
     @patch(f"{_MOD}._ensure_sql_limit")
