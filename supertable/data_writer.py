@@ -952,25 +952,23 @@ class DataWriter:
         This still turns the common case — a lock lost minutes earlier, during
         the parquet writes — from a silent clobber into a loud failure.
 
-        Tolerant of catalogs that predate ``verify_simple_lock`` (and of test
-        doubles): a missing method skips the check rather than failing the
-        write.
+        Missing verification and verification errors fail closed. Only an
+        explicit ``False`` becomes ``LockLostError``; no other value publishes.
         """
         if not token:
-            return
+            raise LockLostError(
+                self.super_table.organization, self.super_table.super_name, simple_name,
+            )
         verify = getattr(self.catalog, "verify_simple_lock", None)
         if not callable(verify):
-            return
-        try:
-            still_held = verify(
-                self.super_table.organization,
-                self.super_table.super_name,
-                simple_name,
-                token,
-            )
-        except Exception as e:
-            logger.debug(lp(f"lock ownership check unavailable: {e}"))
-            return
+            raise RuntimeError("Atomic publication requires lock ownership verification")
+        # Verification errors propagate: an uncertain check must never publish.
+        still_held = verify(
+            self.super_table.organization,
+            self.super_table.super_name,
+            simple_name,
+            token,
+        )
         if still_held is False:
             raise LockLostError(
                 self.super_table.organization,
@@ -1046,10 +1044,9 @@ class DataWriter:
         published by the same script as an entry without payload, which
         readers follow to the snapshot file.
 
-        The three calls remain for a catalog that has no such script: one
-        that predates it, or a test double (anything whose answer is not the
-        two versions the script returns), and for a write without a lock
-        token.
+        There is no implicit three-call fallback. A missing lock token, an
+        unavailable script, or a malformed reply refuses publication before
+        any leaf or root write.
 
         Returns ``None``, or ``PUBLISHED_WITHOUT_THE_LOCK`` when the snapshot
         is published and this writer no longer holds the table's lock.
@@ -1060,58 +1057,42 @@ class DataWriter:
         progress = progress if progress is not None else _CommitProgress()
 
         in_one_script = getattr(self.catalog, "commit_leaf_and_bump_root", None) if token else None
-        if callable(in_one_script):
-            with p.span("redis.set_leaf"):
-                try:
-                    published = self._commit_in_one_script(
-                        in_one_script, simple_name, token, snapshot, snapshot_path,
-                        now_ms, base_version, base_path, lp, progress, receipt=receipt,
-                    )
-                except BaseException as interrupted:
-                    if (not isinstance(interrupted, Exception)
-                            and progress.outcome is CommitOutcome.UNKNOWN):
-                        try:
-                            self._settle_unanswered_commit(simple_name, token, snapshot_path,
-                                                           base_path, interrupted, lp, progress, receipt)
-                        except CommitOutcomeUnknownError:
-                            # The interruption keeps its type. Its caller gets the outcome.
-                            pass
-                        except BaseException as later:
-                            if later is not interrupted:
-                                progress.outcome = CommitOutcome.UNKNOWN
-                                progress.annotate(interrupted)
-                                raise
-                    raise
-            if published:
-                # The root was bumped by the same script; the span is kept so
-                # that a write still reports both timings.
-                with p.span("redis.bump_root"):
-                    pass
-                return (self.PUBLISHED_WITHOUT_THE_LOCK
-                        if published is self.PUBLISHED_WITHOUT_THE_LOCK else None)
-
-        if receipt is not None:
-            raise OperationReceiptError("Operation IDs require atomic receipt publication")
-
-        # --- The three steps -------------------------------------------------
-        self._assert_lock_still_held(simple_name, token, lp)
+        if not callable(in_one_script):
+            if receipt is not None:
+                raise OperationReceiptError("Operation IDs require atomic receipt publication")
+            raise RuntimeError(
+                "Atomic publication requires a lock token and commit_leaf_and_bump_root"
+            )
 
         with p.span("redis.set_leaf"):
-            progress.outcome = CommitOutcome.UNKNOWN
             try:
-                self.catalog.set_leaf_payload_cas(
-                    org, sup, simple_name, snapshot, snapshot_path, now_ms=now_ms,
+                published = self._commit_in_one_script(
+                    in_one_script, simple_name, token, snapshot, snapshot_path,
+                    now_ms, base_version, base_path, lp, progress, receipt=receipt,
                 )
-            except Exception:
-                # Backward compatible fallback.
-                self.catalog.set_leaf_path_cas(
-                    org, sup, simple_name, snapshot_path, now_ms=now_ms,
-                )
-            progress.outcome = CommitOutcome.PUBLISHED
-
-        with p.span("redis.bump_root"):
-            self.catalog.bump_root(org, sup, now_ms=now_ms)
-        return None
+            except BaseException as interrupted:
+                if (not isinstance(interrupted, Exception)
+                        and progress.outcome is CommitOutcome.UNKNOWN):
+                    try:
+                        self._settle_unanswered_commit(simple_name, token, snapshot_path,
+                                                       base_path, interrupted, lp, progress, receipt)
+                    except CommitOutcomeUnknownError:
+                        # The interruption keeps its type. Its caller gets the outcome.
+                        pass
+                    except BaseException as later:
+                        if later is not interrupted:
+                            progress.outcome = CommitOutcome.UNKNOWN
+                            progress.annotate(interrupted)
+                            raise
+                raise
+        if published:
+            # The root was bumped by the same script; the span is kept so
+            # that a write still reports both timings.
+            with p.span("redis.bump_root"):
+                pass
+            return (self.PUBLISHED_WITHOUT_THE_LOCK
+                    if published is self.PUBLISHED_WITHOUT_THE_LOCK else None)
+        raise RuntimeError("Atomic publication returned no valid two-version proof")
 
     def _commit_in_one_script(self, commit, simple_name: str, token, snapshot: dict,
                               snapshot_path: str, now_ms: int, base_version, base_path, lp,
