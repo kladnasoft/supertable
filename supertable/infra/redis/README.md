@@ -11,6 +11,12 @@ Redis master-replica setup with optional Sentinel for automatic failover, used b
 
 ## Quick Start
 
+The Compose file expects the external `supertable-net` network to exist. Create it once if it is not already present:
+
+```bash
+docker network create supertable-net
+```
+
 ```bash
 # Redis only (master + replica)
 docker compose up -d
@@ -46,8 +52,7 @@ docker compose --profile sentinel --profile insights down
 
 ## Network
 
-- `redis-net` — Internal communication between Redis nodes, sentinels, and RedisInsight
-- `supertable-net` — Shared network, `redis-master` and `redis-replica-1` are reachable by other services
+- `supertable-net` — External shared network used by the master, replica, Sentinel nodes, and RedisInsight; other services attached to it can reach those containers by name. There is no separate `redis-net` in this Compose file.
 
 ## Persistence
 
