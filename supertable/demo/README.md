@@ -1,6 +1,6 @@
 # SuperTable demos
 
-Self-contained demonstrations bundled with `pip install supertable`. Both
+Self-contained demonstrations bundled with `pip install supertable`. All three
 demos talk to a live Redis + storage backend, so configure your environment
 first — see [../../docs/02_configuration.md](../../docs/02_configuration.md).
 
@@ -75,3 +75,37 @@ supertable-demo-webshop-topup --sleep-minutes 5
 The `WebshopDataGenerator` engine itself lives in
 `supertable.demo.webshop.core`; shared connection / output settings are in
 `supertable.demo.webshop.defaults`.
+
+
+## medcenter
+
+A seeded finance workflow that generates eight synthetic source systems, loads
+raw tables with idempotent upserts, builds staging and mart tables, runs quality
+checks, prints finance showcase queries, exports accounting CSVs, and repeats the
+load/transform steps to prove that the results remain identical.
+
+Run the complete workflow for the default month:
+
+```bash
+supertable-demo-medcenter-run
+# or
+python -m supertable.demo.medcenter.run
+```
+
+Useful options are `--month YYYY-MM`, `--year YYYY` (all twelve months),
+`--skip-generate`, `--data-dir`, and `--export-dir`. `--teardown` deletes the
+demo's tables and exits; use it only for that dedicated demo lake.
+
+The stages also have separate console entry points:
+
+```bash
+supertable-demo-medcenter-generate
+supertable-demo-medcenter-load
+supertable-demo-medcenter-transform
+supertable-demo-medcenter-quality
+supertable-demo-medcenter-export
+```
+
+Shared connection and fixture defaults are in
+`supertable.demo.medcenter.defaults`. The accompanying query catalogue is
+[`medcenter/demo_queries.md`](medcenter/demo_queries.md).
