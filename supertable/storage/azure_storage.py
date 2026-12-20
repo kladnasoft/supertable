@@ -352,7 +352,7 @@ class AzureBlobStorage(StorageInterface):
         children = self._one_level_children(path)
         filtered = [c for c in children if fnmatch.fnmatch(c, pattern)]
         filtered.sort()
-        return [path + c for c in filtered]
+        return [self._without_base(path + c) for c in filtered]
 
     # -------------------------
     # Delete

@@ -235,7 +235,7 @@ class GCSStorage(StorageInterface):
         children.sort()
 
         filtered = [c for c in children if fnmatch.fnmatch(c, pattern)]
-        return [prefix + c for c in filtered]
+        return [self._without_base(prefix + c) for c in filtered]
 
     # -------------------------
     # Delete (single or recursive on prefix)

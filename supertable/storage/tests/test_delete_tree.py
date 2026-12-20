@@ -93,11 +93,11 @@ class TestFakeObjectStoreSemantics:
         store = _table_bucket(base_prefix="lakehouse")
         listed = store.list_files("org/sup/tables/t/snapshots")
         assert listed == [
-            "lakehouse/org/sup/tables/t/snapshots/v0.json",
-            "lakehouse/org/sup/tables/t/snapshots/v1.json",
+            "org/sup/tables/t/snapshots/v0.json",
+            "org/sup/tables/t/snapshots/v1.json",
         ]
-        # Chained straight back in, it addresses lakehouse/lakehouse/... :
-        assert store.exists(listed[0]) is False
+        # The logical listing result is valid input to every other method.
+        assert store.exists(listed[0]) is True
 
     def test_get_directory_structure_is_recursive_and_relative(self):
         store = _table_bucket(base_prefix="lakehouse")

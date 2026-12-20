@@ -77,6 +77,18 @@ class StorageInterface(abc.ABC):
             return f"{base}/{key}" if key else base
         return key
 
+    def _without_base(self, physical_path: str) -> str:
+        """Turn a listed physical key back into the logical path API contract."""
+        physical = _logical_object_key(physical_path, label="listed path")
+        base = _logical_object_key(self.base_prefix or "", label="base_prefix")
+        if not base:
+            return physical
+        if physical == base:
+            return ""
+        if not physical.startswith(base + "/"):
+            raise ValueError("Listed path is outside the configured base_prefix")
+        return physical[len(base) + 1:]
+
 
     @abc.abstractmethod
     def read_json(self, path: str) -> Dict[str, Any]:

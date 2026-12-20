@@ -535,7 +535,7 @@ class S3Storage(StorageInterface):
         children = self._list_common_prefixes_and_objects_one_level(path)
         filtered = [c for c in children if fnmatch.fnmatch(c, pattern)]
         filtered.sort()
-        return [path + c for c in filtered]
+        return [self._without_base(path + c) for c in filtered]
 
     # -------------------------
     # Delete

@@ -38,6 +38,12 @@ def test_real_minio_containment_and_valid_artifact_round_trips():
                 storage.delete(key)
         assert client.stat_object(bucket, "lake/tables/t/snapshots/1.json").size == 3
 
+        storage.write_bytes("tables/t/list/child.parquet", b"round-trip")
+        listed = storage.list_files("tables/t/list")
+        assert listed == ["tables/t/list/child.parquet"]
+        assert storage.read_bytes(listed[0]) == b"round-trip"
+        storage.delete(listed[0])
+
         assert storage.delete_tree("tables/t") == 2
         assert list(client.list_objects(bucket, prefix="lake/", recursive=True)) == []
     finally:

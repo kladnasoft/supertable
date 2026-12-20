@@ -262,7 +262,7 @@ class MinioStorage(StorageInterface):
         children = self._child_names_one_level(path)
         filtered_children = [c for c in children if fnmatch.fnmatch(c, pattern)]
         filtered_children.sort()
-        return [path + c for c in filtered_children]
+        return [self._without_base(path + c) for c in filtered_children]
 
     # ---------- delete ----------
 

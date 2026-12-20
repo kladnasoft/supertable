@@ -153,7 +153,7 @@ class FakeObjectStore(StorageInterface):
                 seen.add(child)
                 children.append(child)
         children.sort()
-        return [prefix + c for c in children if fnmatch.fnmatch(c, pattern)]
+        return [self._without_base(prefix + c) for c in children if fnmatch.fnmatch(c, pattern)]
 
     def get_directory_structure(self, path: str) -> dict:
         """Undelimited LIST under *path* as a nested dict; files map to ``None``."""
