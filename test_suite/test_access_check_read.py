@@ -685,7 +685,9 @@ def test_a_write_of_the_real_writer_asks_for_access_once(catalog, monkeypatch):
             patched.delattr(RoleManager, "read_for_access_check")
             was = _round_trips(lambda: writer.write("superadmin", "t", data=rows(9), overwrite_columns=[]))
 
-        rest = ["EVALSHA over 5", "INCRBY", "GET", "GET", "EVALSHA over 5", "EVALSHA over 6", "EVALSHA over 1"]
+        # A successful output refresh clears the table's single current repair
+        # record with one O(1) delete; no database-wide SCAN is permitted.
+        rest = ["EVALSHA over 5", "INCRBY", "GET", "GET", "EVALSHA over 5", "EVALSHA over 6", "DEL", "EVALSHA over 1"]
         assert now == ["EVAL_RO over 4"] + rest
         assert was == ["GET", "EXISTS", "SMEMBERS", "HGET", "HGETALL"] + rest
 

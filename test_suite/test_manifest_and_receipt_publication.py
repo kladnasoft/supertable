@@ -20,7 +20,7 @@ import redis
 from supertable import (
     DataReader, DataWriter, DeletionInProgressError, OperationReceiptError, RoleManager, SimpleTable, SuperTable,
 )
-from supertable.errors import LockLostError
+from supertable.errors import LockLostError, SecondaryOutputError
 from supertable import redis_keys as RK
 from supertable.data_reader import Status, engine
 from supertable.mirroring import mirror_common, mirror_manifest
@@ -402,12 +402,19 @@ def test_lost_native_reply_and_mirror_failure_recover_independently(lake, monkey
         faults.setattr(lake.catalog, "commit_leaf_and_bump_root", commit)
         faults.setattr(mirror_manifest, "_binary_copy_if_possible", copy)
         faults.setattr(DataWriter, "_COMMIT_PAUSES_S", (0, 0, 0))
-        result = upsert()
+        with pytest.raises(SecondaryOutputError, match="do not append again"):
+            upsert()
+    # The primary receipt is authoritative; repair outputs after the fault is
+    # gone, without running either data append again.
+    result = lake.receipt(operation_id)["result"]
+    lake.writer._recover_snapshot_outputs(TABLE, {}, lambda text: text, operation_id=operation_id)
     assert result[2:] == (1, 1)
     assert lake.root_version() == before + 2
     assert lake.receipt(operation_id)["root_version"] == before + 1
     assert upsert() == result
-    assert lake.manifest()["generation"] == original["generation"]
+    repaired = lake.manifest()
+    assert repaired["snapshot_path"] == lake.leaf()["path"]
+    assert lake.mirror_rows(repaired) == lake.read()
     assert lake.mirror_rows(original) == [1, 2, 3]
     assert lake.mirror_rows(lake.refresh()) == lake.read() == [2, 3, 4, 10]
     for fullscan in (False, True):
@@ -499,12 +506,15 @@ def test_persistent_parquet_folder_removal_failure_keeps_the_manifest_exact(lake
     preliminary = lake.manifest()
     with monkeypatch.context() as inaccessible, caplog.at_level(logging.ERROR, logger=logger.name):
         inaccessible.setattr(lake.storage, "delete", blocked)
-        assert lake.write([2], keys=["k"], delete_only=True)[2:] == (0, 1)
+        with pytest.raises(SecondaryOutputError, match="do not append again"):
+            lake.write([2], keys=["k"], delete_only=True)
     current = lake.manifest()
     assert current["generation"] != preliminary["generation"]
+    assert lake.read() == [1, 3]
+    assert 2 in folder_rows(), "the failed mirror still contains the old row"
+    lake.writer._recover_snapshot_outputs(TABLE, {}, lambda text: text)
+    assert 2 not in folder_rows(), "repair removes the stale mirror row without another append"
     assert lake.mirror_rows(current) == lake.read() == [1, 3]
-    assert 2 in folder_rows()
-    assert sum("mirroring failed after publication" in entry.message for entry in caplog.records) == 1
     lake.write([4], keys=["k"])
     assert folder_rows() == lake.mirror_rows(lake.manifest()) == lake.read() == [1, 3, 4]
 
@@ -659,7 +669,8 @@ def test_delayed_bookkeeping_cannot_replace_the_new_tables_schema(lake, monkeypa
             assert set(json.loads(schema)) == {"k", "__rowid__", "__timestamp__"}
         finally:
             finish.set()
-        assert old.result(timeout=30)[2:] == (1, 0)
+        with pytest.raises(SecondaryOutputError, match="do not append again"):
+            old.result(timeout=30)
     assert lake.catalog.r.get(key) == schema
     assert lake.read() == [70]
 

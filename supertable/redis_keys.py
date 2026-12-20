@@ -527,9 +527,15 @@ def meta_output_repair_prefix(org: str, sup: str, simple: str) -> str:
     return f"{meta_root(org, sup)}:operations:{_safe('simple', simple)}:output-repair:"
 
 
+def meta_output_repair_current(org: str, sup: str, simple: str) -> str:
+    return meta_output_repair_prefix(org, sup, simple) + "current"
+
+
 def meta_output_repair(org: str, sup: str, simple: str, operation_id: str, snapshot_path: str) -> str:
-    digest = hashlib.sha256(f"{operation_id}\n{snapshot_path}".encode("utf-8")).hexdigest()[:24]
-    return meta_output_repair_prefix(org, sup, simple) + digest
+    # One current record per table is sufficient because publication and output
+    # recovery hold the table lock. A newer committed snapshot supersedes older
+    # repairs; the document itself carries the operation and snapshot identity.
+    return meta_output_repair_prefix(org, sup, simple) + "current"
 
 
 def meta_namespace_deletion_intent(org: str, sup: str) -> str:

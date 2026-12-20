@@ -1394,15 +1394,7 @@ class DataWriter:
 
     def _clear_output_repairs(self, simple_name):
         org, sup = self.super_table.organization, self.super_table.super_name
-        pattern = RK.meta_output_repair_prefix(org, sup, simple_name) + "*"
-        batch = []
-        for key in self.catalog.r.scan_iter(match=pattern, count=100):
-            batch.append(key)
-            if len(batch) == 100:
-                self.catalog.r.delete(*batch)
-                batch.clear()
-        if batch:
-            self.catalog.r.delete(*batch)
+        self.catalog.r.delete(RK.meta_output_repair_current(org, sup, simple_name))
 
     def _sync_snapshot_outputs(self, simple_name, snapshot, footers, lp, *, tidy=False,
                                store_schema=True, token=None, snapshot_path=None,
