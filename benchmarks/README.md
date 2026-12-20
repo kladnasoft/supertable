@@ -156,12 +156,13 @@ were missing rows: `agg_30d_by_country`, `distinct_users_30d`,
 `narrow_window_single_file`, `prune_30d_window`, `two_dim_group_by_30d`.
 
 Comparing 3.0.8+ against an older baseline therefore reports correctness drift
-on exactly those five. That is the fix landing, not a regression. Compare
-against `read-3.0.11-full.json`, the current baseline.
+on exactly those five. That is the fix landing, not a regression. The latest
+committed LOCAL read baseline is `read-3.4.1-full.json`.
 
-The current seals are verified, not assumed: `read-3.0.11-full-fullscan.json`
-is the same suite with pruning disabled, and all 16 seals match the pruned run
-— so pruning provably returns what reading every file returns. Regenerate both
+The seals are verified, not assumed: `read-3.0.11-full-fullscan.json` is the
+same suite with pruning disabled, and all 16 seals match its pruned run. The
+newer `read-3.4.1-full.json` also has exactly the same 16 seals as 3.0.11. When
+a change intentionally alters results, regenerate a pruned/fullscan pair
 together and keep them in step.
 
 Seals have not moved since 3.0.8: the pruning fixes in 3.0.10 (a bare string
