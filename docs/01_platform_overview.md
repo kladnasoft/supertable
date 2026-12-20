@@ -43,9 +43,9 @@ Sources: [package exports](../supertable/__init__.py), [writer](../supertable/da
 
 ## Writing data
 
-An application passes Arrow input and a role name to `DataWriter.write`. The writer validates the table/key arguments, assigns internal row IDs and a timestamp, and acquires the table lock. Empty overwrite keys append; nonempty keys retire matching existing rows through deletion-vector entries. `newer_than` can reject stale replacements.
+An application passes Arrow input and a role name to `DataWriter.write`. The writer validates the table/key arguments, acquires the table lock, assigns internal row IDs and a timestamp, and reads the snapshot being replaced. Empty overwrite keys append; nonempty keys retire matching existing rows through deletion-vector entries. `newer_than` can reject stale replacements.
 
-New Parquet files, tombstone parts, and statistics artifacts are written before the new snapshot JSON. The writer then publishes the leaf pointer and increments the SuperTable root. The live table is the resource list in its current snapshot with the referenced deletions applied. Compaction rewrites selected resources and advances that snapshot.
+New Parquet files, tombstone parts, and statistics artifacts are written before the new snapshot JSON. One Redis script then verifies the table lock and the catalog version that snapshot was built from, stores the leaf, and increments the SuperTable root. An unanswered commit is settled from its operation receipt or snapshot history rather than blindly repeated as a new write. The live table is the resource list in its current snapshot with the referenced deletions applied. Compaction rewrites selected resources and advances that snapshot.
 
 This is a sequence of storage and catalog operations, not a transaction spanning storage and Redis. Historic resources remain on disk/object storage until a separate deletion operation removes them. Details and failure boundaries are in [data writer](06_data_writer.md).
 
@@ -55,13 +55,13 @@ This is a sequence of storage and catalog operations, not a transaction spanning
 
 The DuckDB path constructs views over the selected Parquet files, applies deletion vectors and row/column restrictions, and executes the rewritten SQL. Results are available as a Polars DataFrame or an Arrow batch stream. `fullscan=True` bypasses estimator predicate pruning; it does not disable authorization or deletions.
 
-AUTO routing can choose a registered active Spark cluster using estimated bytes and cluster thresholds. Spark results reach the caller through the same executor and materializer as DuckDB results, with Spark's ARRAY, MAP, STRUCT and interval columns as text. Explicit DuckDB selection is used throughout the SDK examples. See [query engine](09_query_engine.md) for the exact selection.
+AUTO routing can choose a registered active Spark cluster using estimated bytes and cluster thresholds. Spark results reach the caller through the same executor and materializer as DuckDB results. ARRAY, MAP, STRUCT, interval, and other result types without a lossless Spark-wire conversion are deliberately routed to DuckDB or raise; they are not silently substituted with text. Row-filtered or column-excluded reads use DuckDB, and forcing Spark for those reads refuses them. Explicit DuckDB selection is used throughout the SDK examples. See [query engine](09_query_engine.md) for the exact selection.
 
 Reads resolve current leaf metadata. There is no high-level `as_of` query parameter or atomic organization-wide snapshot. Table snapshot history is exposed through predecessor paths and catalog helpers.
 
 ## Access and integration boundaries
 
-The SDK receives role names; it does not establish an authenticated user session for every call. Applications must resolve the caller's authority before selecting a role. High-level read/write/metadata entry points enforce their operation permissions. Metadata checks use table membership and do not apply READ row/column filters; whole-SuperTable metadata requires a wildcard table grant. Direct storage/catalog access and some low-level helpers are not equivalent authorization boundaries.
+The SDK receives role names; it does not establish an authenticated user session for every call. Applications must resolve the caller's authority before selecting a role. High-level read/write/metadata entry points enforce their operation permissions. Metadata permission checks use table membership and do not themselves apply READ filters; `SHOW STATS` additionally masks denied columns and withholds min/max bounds when row filters or tombstones apply. Whole-SuperTable metadata requires a wildcard table grant. Direct storage/catalog access and some low-level helpers are not equivalent authorization boundaries.
 
 Creating a SuperTable initializes the reserved `superadmin` role and a default `superuser`. Role/user mutation methods require an acting role with `RBAC` permission. Reads can enforce allowed columns and row filters, with the actual role-type exceptions documented in [RBAC](11_rbac.md).
 
@@ -69,7 +69,7 @@ The package provides OData-oriented stream and policy helpers, but no HTTP serve
 
 ## Optional outputs and background work
 
-Mirroring is invoked synchronously after native snapshot publication. Its failure does not undo the write. Mirrors copy physical data resources and do not apply native tombstone deletion vectors, so they can contain rows hidden by a native read.
+Mirroring is invoked synchronously after native snapshot publication. By default (`SUPERTABLE_MIRROR_LIVE_ROWS=True`), mirror writers first materialize the live rows, excluding rows hidden by the native deletion vector; setting it to false copies the physical resources with those rows still present. An output failure does not undo native publication: the caller receives `SecondaryOutputError` with `CommitOutcome.PUBLISHED`, and a durable repair record supports idempotent recovery without appending the rows again.
 
 Monitoring and audit use independent queues/sinks. Audit is disabled by default; enabled loggers are created lazily. Quality ingestion notifications and a callable scheduler support asynchronous profiling, but scheduling requires explicit startup. None of these side effects provides an atomic acknowledgment for the native write.
 
