@@ -148,7 +148,9 @@ def test_only_the_chunk_that_needs_it_is_laid_out_anew(monkeypatch):
     held = COLUMNS["a struct of a date"]
     in_chunks = pl.concat([anew(held.slice(0, 9)), held.slice(9), anew(held.slice(0, 4))], rechunk=False)
     arrays = list(schema.polars_arrow_chunks(in_chunks))
-    assert len(seen) == 1 and [len(array) for array in arrays] == [9, 12, 4]
+    expected = sum(bool(schema._offset_inside(chunk.to_arrow())) for chunk in in_chunks.get_chunks())
+    assert len(seen) == expected
+    assert [len(array) for array in arrays] == [9, 12, 4]
 
 
 # ---------------------------------------------------------------------------
@@ -295,3 +297,27 @@ def test_a_cut_frame_with_a_nan_is_written_as_the_frame_built_anew_is():
                            for c in (file.metadata.row_group(0).column(at) for at in range(file.metadata.num_columns))]
     assert bounds(of_the_cut) == bounds(of_the_new)                                # was: no bounds at all
     assert dict(bounds(of_the_cut)) == {"k": True, "s.a": True, "s.n": False, "v": True}
+
+
+def test_a_chunk_forced_to_carry_an_offset_is_the_only_one_rewritten(monkeypatch):
+    """Keep the copy path deterministic on Polars versions that fixed the offset."""
+    read, seen = pl.read_ipc_stream, []
+    monkeypatch.setattr(pl, "read_ipc_stream", lambda source, *a, **k: seen.append(1) or read(source, *a, **k))
+    held = COLUMNS["a struct of a date"]
+    in_chunks = pl.concat([anew(held.slice(0, 9)), held.slice(9), anew(held.slice(0, 4))], rechunk=False)
+    offset_checks = []
+
+    def forced(array):
+        if len(array) != 12:
+            return False
+        offset_checks.append(len(array))
+        # The whole-column check and the chunk's pre-copy check both see the
+        # synthetic offset. Its post-IPC validation sees the repaired layout.
+        return len(offset_checks) <= 2
+
+    monkeypatch.setattr(schema, "_offset_inside", forced)
+    arrays = list(schema.polars_arrow_chunks(in_chunks))
+    assert len(seen) == 1
+    assert len(offset_checks) == 3
+    assert [len(array) for array in arrays] == [9, 12, 4]
+    assert pa.chunked_array(arrays).to_pylist() == in_chunks.to_list()
