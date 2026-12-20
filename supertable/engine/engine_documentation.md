@@ -1,194 +1,195 @@
-# Supertable Query Engine
+# SuperTable query engine
 
 ## Overview
 
-The query engine executes SQL against parquet files stored in S3-compatible object storage. It resolves table references from Redis metadata, creates DuckDB or Spark views over the parquet files, applies RBAC/tombstone/dedup view chains, rewrites the user SQL to target those views, executes, and returns a pandas DataFrame.
+The current read path executes one admitted SQL statement against the Parquet
+resources in current catalog snapshots. It parses and authorizes the query,
+estimates and optionally prunes resources, builds deletion- and policy-filtered
+relations, then runs DuckDB locally or Spark SQL through a registered Thrift
+cluster.
 
-## Execution Flow
+`DataReader.execute()` returns a Polars DataFrame plus `Status` and an optional
+message. `DataReader.stream()` returns a closeable Arrow batch handle.
+`query_sql()` consumes a guarded Arrow stream into column names, row lists, and
+column metadata. It no longer returns pandas output.
 
-```
-query_sql() / DataReader.execute()
+The authoritative detailed references are [the query-engine chapter](../../docs/09_query_engine.md),
+[the reader chapter](../../docs/10_data_reader.md), and [RBAC](../../docs/11_rbac.md).
+This page is the implementation map.
+
+## Execution flow
+
+```text
+DataReader.execute() / DataReader.stream()
   │
-  ├─ SQLParser            Parse SQL, extract table aliases + columns
-  ├─ restrict_read_access  RBAC gate (raise on deny, return view defs)
-  ├─ DataEstimator         Resolve snapshots from Redis, collect files, validate columns
-  │    └─ Returns Reflection (files, bytes, freshness_ms, schema)
-  ├─ Wire rbac_views onto Reflection
-  ├─ Wire dedup_views + tombstone_views from Redis table config
-  ├─ Executor._auto_pick   Choose engine (Lite / Pro / Spark)
-  └─ Engine.execute
-       ├─ Create reflection views (parquet_scan)
-       ├─ Create RBAC view         (column + row filtering)
-       ├─ Create tombstone view    (soft-delete anti-join)
-       ├─ Create dedup view        (ROW_NUMBER latest-per-key)
-       ├─ Rewrite SQL table refs → hashed view names
-       └─ Execute + return DataFrame
+  ├─ classify_query / system_query
+  │    Admit one read statement; recognize EXPLAIN and SHOW STATS
+  ├─ SQLParser
+  │    Use the DuckDB reading for table resolution on either engine
+  ├─ target preflight
+  │    Require existing roots and leaves; reads never bootstrap a missing lake
+  ├─ restrict_read_access
+  │    Resolve the named role in every referenced SuperTable and build policies
+  ├─ DataEstimator
+  │    Read current leaves/snapshots, select resources, apply safe pruning,
+  │    estimate bytes, and preserve the snapshot used for each table
+  ├─ DataReader policy wiring
+  │    Attach role/share controls and deletion vectors from those same snapshots
+  ├─ Executor._choose_engine
+  │    Apply policy/type restrictions, AUTO routing, and fallbacks
+  └─ DuckDBEngine or SparkThriftExecutor
+       Build authorized relations, execute the rewritten SQL, stream Arrow batches
 ```
+
+The caller's DuckDB statement is not simply transpiled through SQLGlot. DuckDB
+serializes its own parse tree, table references are replaced with the query's
+relations, and DuckDB deserializes that tree for execution. Spark receives a
+SQLGlot rendering in Spark's dialect because there is no Spark parser in this
+package. Both paths must account for the same physical tables.
+
+A query must reference at least one table. The read gate rejects writes, DDL,
+multiple statements, direct file-reading table functions, engine-state/file/URL
+introspection, Java reflection, and the other unsafe shapes listed in the query
+chapter.
 
 ## Engines
 
-### DuckDB Lite (`duckdb_lite.py`)
-Ephemeral. New instance per request — connection and all state are discarded after the query. No caching. Best for small datasets or data that is actively being written to (versions churning).
+### DuckDB (`duckdb.py`)
 
-### DuckDB Pro (`duckdb_pro.py`)
-Persistent singleton. Keeps a long-lived connection with version-based view caching, HTTP metadata cache (parquet footers), and optional external file cache (disk). Old views are ref-counted and dropped when stale + unreferenced. Best for stable, repeatedly-queried datasets.
+There is one DuckDB implementation. The old `duckdb_lite.py` / `duckdb_pro.py`
+split no longer exists, and `lite`/`pro` configuration labels do not select
+separate execution implementations.
+
+DuckDB runs in process. With pooling enabled, a stream leases a pooled database
+until it closes. Databases have independent memory, thread, spill, file-access,
+view-cache, and deletion-vector-cache state. The pool can be unbounded or capped;
+when capped, concurrent streams can share a database. A separate guarded DATE
+pool and query-private databases handle cases that must not share state.
+
+The read connection loads required extensions and object-store credentials before
+`lock_file_access` freezes its allowed directories and URL schemes. If that lock
+cannot be established as designed, the read fails rather than running unlocked.
+The SQL admission gate and RBAC remain separate controls.
 
 ### Spark Thrift (`spark_thrift.py`)
-Connects to a remote Spark Thrift Server via PyHive. Registers parquet files as temp views (batched unions for multi-file tables), applies timestamp CAST wrappers for DuckDB-written nanos columns, transpiles SQL from DuckDB dialect to Spark dialect. Per-statement timeout via `_execute_with_stmt_timeout`. Best for datasets exceeding single-node DuckDB capacity (10+ GB).
 
-## Engine Auto-Selection
+Spark uses PyHive against an active registered Thrift cluster. Each query owns
+its session, cursor, temporary views, and result handle. It writes `s3a://`
+paths, configures supplied S3 options, disables Spark variable substitution,
+and applies per-operation timeouts by shutting down the socket on expiry or
+cancellation.
 
-`Executor._auto_pick()` chooses based on **data size** and **data freshness** (age of most recent snapshot):
+Spark streams rows with `fetchmany` and converts batches to Arrow. Supported
+wire types retain explicit Arrow types. Nested and other unsupported wire types
+raise `UnsupportedSparkResultType`; the normal `Executor` retries those results
+on DuckDB and reports the engine actually used. Calling the Spark executor
+directly exposes the exception instead.
 
-```
-                        Data freshness
-                   FRESH (<5 min)       STABLE (≥5 min)
-              ┌─────────────────────┬─────────────────────┐
-  Small       │       LITE          │       LITE          │
-  (≤100 MB)   │  cheap anyway       │  cheap anyway       │
-              ├─────────────────────┼─────────────────────┤
-  Medium      │       LITE          │       PRO           │
-  (100MB–10GB)│  cache would churn  │  cache pays off     │
-              ├─────────────────────┼─────────────────────┤
-  Large       │       SPARK *       │       SPARK *       │
-  (≥10 GB)    │  too big for DuckDB │  too big for DuckDB │
-              └─────────────────────┴─────────────────────┘
+## Engine selection
 
-* Spark only if pyspark is importable; falls back to PRO otherwise.
-```
+`Engine` has `AUTO`, `DUCKDB`, and `SPARK_SQL` members.
 
-Freshness is derived from `Reflection.freshness_ms` — the max `last_updated_ms` across all snapshots involved in the query. Unknown freshness (0) is treated as stable.
+For AUTO, the estimator's byte total is compared with the smallest `min_bytes`
+among active registered clusters. No active cluster means DuckDB. At or above
+the threshold, AUTO initially selects Spark; cluster selection then enforces
+positive per-cluster `max_bytes` and chooses randomly among eligible clusters.
+Initial AUTO selection does not check those maxima and does not itself guarantee
+a fallback after cluster-selection failure.
 
-## View Chain
+Correctness restrictions surround that byte decision:
 
-Views are layered in this order (each wraps the previous):
+- Row filters or excluded columns make AUTO use DuckDB. Explicit Spark raises
+  `PermissionError` for these policies.
+- Typed empty snapshots and recognized nested/interval declarations or result
+  expressions select DuckDB through `spark_fallback_required()`, even when Spark
+  was explicitly requested.
+- Legacy unsafe float statistics make AUTO use DuckDB; explicit Spark raises
+  `ValueError` for a guarded read.
+- Unsupported Spark result metadata discovered after execution starts triggers a
+  DuckDB retry through `Executor`.
 
-```
-parquet_scan → RBAC view → tombstone view → dedup view → user query
-```
+`engine_lite_max_bytes` and `engine_freshness_sec` remain declared configuration
+fields but do not participate in `Executor._auto_pick()`. The executor resolves
+DuckDB settings from the `lite` section; no separate Pro router is active.
 
-**RBAC view**: Column projection (`allowed_columns`) + row filter (`WHERE` clause) from role definition. Columns required by downstream tombstone/dedup views are automatically augmented via `augment_rbac_columns()` — the dedup view's outer projection hides them from the user.
+## Reflection and policy chain
 
-**Tombstone view**: `NOT EXISTS` anti-join against a `VALUES` list of soft-deleted composite keys. Bounded by compaction threshold (~1000 keys max).
+The principal relation stack is:
 
-**Dedup view**: `ROW_NUMBER() OVER (PARTITION BY <pk> ORDER BY <order_col> DESC) = 1`. Keeps only the latest row per primary key. Internal columns (`__rn__`, `__timestamp__`) are excluded from the outer projection.
-
-Each view name includes a per-query UUID suffix to prevent collisions under concurrency.
-
-## Key Data Classes
-
-**`Reflection`** — Output of `DataEstimator.estimate()`. Carries everything the executor needs:
-- `supers: List[SuperSnapshot]` — resolved file lists per table
-- `reflection_bytes: int` — total parquet file size
-- `freshness_ms: int` — max last_updated_ms across snapshots
-- `rbac_views: Dict[str, RbacViewDef]` — per-alias RBAC filters
-- `dedup_views: Dict[str, DedupViewDef]` — per-alias dedup config
-- `tombstone_views: Dict[str, TombstoneDef]` — per-alias soft-delete keys
-
-**`TableDefinition`** — From `SQLParser.get_table_tuples()`:
-- `super_name, simple_name, alias` — table identity
-- `columns: List[str]` — requested columns (`[]` means SELECT *)
-
-**`RbacViewDef`** — `allowed_columns` + `where_clause`
-**`DedupViewDef`** — `primary_keys` + `order_column` + `visible_columns`
-**`TombstoneDef`** — `primary_keys` + `deleted_keys`
-
-## Environment Variables
-
-### Engine Selection
-| Variable | Default | Description |
-|---|---|---|
-| `SUPERTABLE_ENGINE_LITE_MAX_BYTES` | `104857600` (100 MB) | Upper bound for Lite in AUTO mode |
-| `SUPERTABLE_ENGINE_SPARK_MIN_BYTES` | `10737418240` (10 GB) | Lower bound for Spark in AUTO mode |
-| `SUPERTABLE_ENGINE_FRESHNESS_SEC` | `300` (5 min) | Age threshold separating fresh vs stable data |
-
-### DuckDB Configuration
-| Variable | Default | Description |
-|---|---|---|
-| `SUPERTABLE_DUCKDB_MEMORY_LIMIT` | `1GB` | DuckDB memory cap (both Lite and Pro) |
-| `SUPERTABLE_DUCKDB_THREADS` | auto-derived | Explicit thread count override |
-| `SUPERTABLE_DUCKDB_IO_MULTIPLIER` | `3` | CPU × multiplier for IO threads (auto mode) |
-| `SUPERTABLE_DUCKDB_HTTP_TIMEOUT` | DuckDB default (30s) | HTTP timeout in seconds |
-| `SUPERTABLE_DUCKDB_HTTP_METADATA_CACHE` | `1` (on) | Parquet footer cache on persistent connection |
-| `SUPERTABLE_DUCKDB_EXTERNAL_CACHE_SIZE` | unset (off) | External file cache size (enables disk cache) |
-| `SUPERTABLE_DUCKDB_EXTERNAL_CACHE_DIR` | unset | Disk cache directory |
-| `SUPERTABLE_DUCKDB_MATERIALIZE` | `view` | `view` (lazy) or `table` (eager materialisation) |
-
-### S3 / Storage
-| Variable | Default | Description |
-|---|---|---|
-| `STORAGE_ENDPOINT_URL` | unset | S3-compatible endpoint |
-| `STORAGE_REGION` | `us-east-1` | S3 region |
-| `STORAGE_ACCESS_KEY` | unset | S3 access key |
-| `STORAGE_SECRET_KEY` | unset | S3 secret key |
-| `STORAGE_SESSION_TOKEN` | unset | STS session token |
-| `STORAGE_BUCKET` | unset | Default bucket |
-| `STORAGE_FORCE_PATH_STYLE` | `true` | Path-style vs vhost-style URLs |
-| `STORAGE_USE_SSL` | unset (off) | Enable HTTPS for S3 |
-| `SUPERTABLE_DUCKDB_PRESIGNED` | unset (off) | Force presigned URLs for all paths |
-| `SUPERTABLE_DUCKDB_USE_HTTPFS` | unset (off) | Force HTTP URLs instead of `s3://` |
-
-### Spark Thrift
-| Variable | Default | Description |
-|---|---|---|
-| `SUPERTABLE_SPARK_QUERY_TIMEOUT` | `300` (5 min) | Overall query timeout (watchdog) |
-| `SUPERTABLE_SPARK_STATEMENT_TIMEOUT` | `120` (2 min) | Per-statement timeout (EXPLAIN, user query) |
-| `SUPERTABLE_SPARK_CONNECT_TIMEOUT` | `30` | Socket connect timeout |
-| `SUPERTABLE_SPARK_BATCH_SIZE` | `50` | Files per batch when registering views |
-
-## File Map
-
-```
-supertable/engine/
-├── __init__.py              Package exports (Engine, Executor, PlanStats, DataEstimator)
-├── engine_enum.py           Engine enum (AUTO, DUCKDB, SPARK_SQL)
-├── engine_common.py         Shared: S3 config, httpfs, view creation (reflection/RBAC/dedup/tombstone), query rewriting, connection init, augment_rbac_columns
-├── executor.py              Engine router + auto-pick logic
-├── duckdb_lite.py           Ephemeral DuckDB executor (fire-and-forget)
-├── duckdb_pro.py            Persistent DuckDB executor (singleton, view cache, ref-counting)
-├── spark_thrift.py          Spark Thrift executor (PyHive, s3a paths, timestamp CAST, transpile)
-├── data_estimator.py        Snapshot resolution, file collection, column validation
-├── plan_stats.py            Simple stat accumulator for execution plans
-└── tests/
-    ├── conftest.py          Shared fixtures (mock Redis, DuckDB connection, clean env)
-    ├── test_engine.py        198 tests covering all modules
-    └── test_dedup_read.py   27 tests for dedup-on-read flow
-
-supertable/data_classes.py   Reflection, SuperSnapshot, RbacViewDef, DedupViewDef, TombstoneDef, TableDefinition
-supertable/data_reader.py    Facade: parse → RBAC → estimate → wire views → execute → extend plan
-supertable/utils/sql_parser.py  SQLParser: table/column extraction via sqlglot
-
-supertable/rbac/
-├── access_control.py        restrict_read_access (returns RbacViewDef dict), check_write_access, check_meta_access
-├── permissions.py           RoleType enum, Permission enum, ROLE_PERMISSIONS matrix
-├── role_manager.py          CRUD for roles (Redis-backed)
-├── filter_builder.py        JSON filter → SQL WHERE clause
-├── row_column_security.py   Role validation + content hashing
-└── user_manager.py          CRUD for users (Redis-backed)
+```text
+selected Parquet resources
+  → schema/type reconciliation
+  → row-ID deletion-vector anti join
+  → allowed/excluded columns and row predicate
+  → rewritten user SQL
 ```
 
-## RBAC Flow
+There is no general read-time latest-per-primary-key dedup in the current writer
+and reader contract. Appended rows sharing a key remain visible unless a writer
+mutation tombstoned their row IDs. Upserts and deletes create row-ID deletion
+vectors at write time; compaction can later remove dead rows physically.
 
-```
-restrict_read_access(role_name, tables)
-  ├─ Resolve role from Redis via RoleManager
-  ├─ Check READ permission (raise PermissionError if denied)
-  ├─ Superadmin/Admin → return {} (no filtering)
-  └─ Reader/Writer with restrictions:
-       ├─ Validate table access (role.tables)
-       ├─ Validate column access (role.columns vs requested columns)
-       ├─ Build WHERE clause from role.filters via FilterBuilder
-       └─ Return {alias: RbacViewDef(allowed_columns, where_clause)}
-```
+DuckDB carries filter-only policy columns internally and removes them from the
+caller projection. Effective row policies are materialized before caller SQL so
+comparisons are made on the values visible to that read. A table whose legacy
+files have no row IDs uses a compatible no-anti-join path only where no such IDs
+can be named by its writer-created vector.
 
-The returned dict is set on `Reflection.rbac_views` before execution. All three executors create filtered views from these definitions. `augment_rbac_columns()` ensures PK and order columns needed by downstream dedup/tombstone views pass through the RBAC view — the dedup outer projection hides them from the user.
+`SHOW STATS` bypasses both executors. `DataReader` loads the current statistics
+artifact, applies role/share column policy, and nulls stored minimum/maximum
+values when row filters or deletion-vector parts could expose hidden-row bounds.
 
-## SQL Parsing
+## Snapshot and pruning boundaries
 
-`SQLParser(super_name, query, dialect)` uses sqlglot to extract:
-- Table references with schema resolution (missing schema → default `super_name`)
-- Per-alias column lists (qualified and unqualified resolution)
-- Star semantics: `SELECT *` → `columns=[]` for all tables; `SELECT t.*` → `columns=[]` for alias `t`
-- SELECT alias detection to avoid recording computed aliases as physical columns
+`DataEstimator` reads the root and named leaves together where the concrete
+`RedisCatalog` supports it. It uses a usable inline snapshot payload or reads the
+snapshot file. A missing inline payload is not an instruction to skip deletion or
+share controls: those controls come from the same pinned snapshot as the files.
 
-Output: `List[TableDefinition]` consumed by RBAC, estimator, and executors.
+Predicate pruning uses Parquet row-group statistics conservatively. Missing,
+ambiguous, mixed-type, or unsafe statistics retain files. Pruning also preserves
+the schema and, where required, the file order and type unification of a full
+read. `fullscan=True` bypasses this SuperTable pruning step; DuckDB still applies
+its own scan optimizations.
+
+An existing table with no resources but a declared schema produces a typed empty
+relation. A table with neither resources nor a declared schema fails estimation.
+
+## Key data classes
+
+Defined in `supertable/data_classes.py`:
+
+- **`TableDefinition`**: SuperTable/table/alias identity, explicitly requested
+  columns, optional grouping names, and possible engine-bound column names.
+- **`SuperSnapshot`**: resolved files, schema names and declared types, optional
+  DuckDB read order, mixed-type/temporal/float guards, and legacy-name metadata.
+- **`RbacViewDef`**: allowed columns, excluded columns, and an optional row
+  predicate for one alias.
+- **`TombstoneDef`**: resolved deletion-vector parts plus stable cache/part keys.
+- **`Reflection`**: storage type, byte/file totals, selected `SuperSnapshot`
+  objects, per-alias RBAC and deletion-vector definitions, and freshness metadata.
+
+`freshness_ms` remains on `Reflection` but is not an active routing input.
+
+## Source map
+
+| Source | Responsibility |
+| --- | --- |
+| `engine/engine_enum.py` | Public `Engine` values |
+| `engine/executor.py` | Engine choice, execution, Spark-to-DuckDB result fallback |
+| `engine/data_estimator.py` | Snapshot resolution, resource selection, estimates, pruning metadata |
+| `engine/duckdb.py` | Pooled DuckDB execution and Arrow streams |
+| `engine/engine_common.py` | Relation construction, configuration, caches, file-access lock |
+| `engine/arrow_result.py` | Arrow validation, materialization, row/metadata responses |
+| `engine/spark_thrift.py` | Spark Thrift sessions, views, timeouts, Arrow conversion |
+| `engine/spark_fallback.py` | Static empty/nested/interval DuckDB eligibility checks |
+| `engine/float_scan.py` | Legacy floating-point safety and materialization decisions |
+| `engine/decimal_scan.py` | Exact decimal scan metadata and coercion support |
+| `data_reader.py` | Public read facade, command handling, policy/snapshot wiring |
+| `utils/sql_parser.py` | Physical tables, columns, predicates, and query-shape metadata |
+| `utils/engine_reading.py` | DuckDB parse-tree reading and validated relation rewriting |
+| `rbac/access_control.py` | Role resolution and table/column/filter authorization |
+
+See [configuration](../../docs/02_configuration.md) for environment settings and
+[the query-engine chapter](../../docs/09_query_engine.md) for the detailed parser,
+cache, temporal, object-store, and concurrency contracts.
