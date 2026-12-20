@@ -133,7 +133,7 @@ Job states are `pending`, `running`, `done`, `failed`, `cancelled`, and `expired
 | `SUPERTABLE_STREAM_MAX_AHEAD_CHUNKS` | `0` | Producer waits for acknowledgements when nonzero; zero disables this limit. |
 | `SUPERTABLE_STREAM_MAX_SPILL_BYTES` | `0` | Stops production after the configured spill threshold is exceeded; zero disables the check. |
 | `SUPERTABLE_STREAM_DEADLINE_SEC` | `3600` | Default execution deadline; explicit `deadline_sec=0` removes it. |
-| `SUPERTABLE_STREAM_JOB_TTL_SEC` | `3600` | Redis record and chunk-index expiration, refreshed by updates. |
+| `SUPERTABLE_STREAM_JOB_TTL_SEC` | `3600` | Job-record expiration is refreshed by every update; chunk-list expiration is refreshed when a chunk is appended and when the job reaches a terminal state. Cancellation has its own key with this TTL. |
 
 `iter_job_batches(organization, job_id, ..., follow=True, poll_interval=0.1, timeout=None, acknowledge=True)` reads from chunk zero, polls for new chunks, and acknowledges each fully consumed chunk. `follow=False` reads available chunks and returns when caught up. The timeout is measured from iterator start, not reset after each chunk, and is checked while waiting without available chunks. Transient Redis errors have a bounded retry helper.
 
