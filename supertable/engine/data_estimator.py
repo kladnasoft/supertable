@@ -170,9 +170,9 @@ def share_markers_a_read_does_not_take(leaf, taken) -> List[str]:
     found: List[str] = []
     payload = leaf.get("payload")
     for name in SHARE_NARROWS_BY:
-        if leaf.get(name) not in (None, ""):
+        if name in leaf and leaf.get(name) is not None:
             found.append(f"{name} on the catalog entry itself")
-        if isinstance(payload, dict) and payload is not taken and payload.get(name) not in (None, ""):
+        if isinstance(payload, dict) and payload is not taken and name in payload and payload.get(name) is not None:
             found.append(f"{name} in a payload that holds no snapshot")
     return found
 
@@ -625,7 +625,7 @@ class DataEstimator:
             # What a share narrows a read by, written on the entry itself
             # (``share_markers_a_read_does_not_take``).
             for name in SHARE_NARROWS_BY:
-                if it.get(name) not in (None, ""):
+                if name in it and it.get(name) is not None:
                     entry[name] = it[name]
             snapshots.append(entry)
         return snapshots

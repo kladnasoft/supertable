@@ -3231,7 +3231,7 @@ return 0
                 # the read can be refused (``DataEstimator``): left out here,
                 # nothing said the entry had carried one.
                 for name in ("_row_filter", "_allowed_columns"):
-                    if obj.get(name) not in (None, ""):
+                    if name in obj and obj.get(name) is not None:
                         item[name] = obj[name]
                 yield item
             except Exception:

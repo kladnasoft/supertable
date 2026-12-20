@@ -40,6 +40,11 @@ from supertable.utils.diagnostic_redaction import redact_text
 _CATALOG_AS_DEFINED = RedisCatalog
 
 
+# Explicit migration sentinel for shares intentionally unrestricted by rows.
+# Empty text is never interpreted this way.
+SHARE_UNRESTRICTED = "TRUE"
+
+
 class Status(Enum):
     OK = "ok"
     ERROR = "error"
@@ -133,13 +138,18 @@ def _apply_share_policy(rbac_views: dict, table, snapshot, misplaced_markers) ->
             warn_legacy_share_columns(table.super_name, table.simple_name)
             _narrow_to_the_shares_columns(rbac_views, table.alias, columns)
         row_filter = snapshot.get("_row_filter")
-        if row_filter is not None and row_filter != "":
-            predicate = admit_row_predicate(row_filter)
-            view = rbac_views.get(table.alias)
-            if view is None:
-                rbac_views[table.alias] = RbacViewDef(where_clause=predicate)
-            else:
-                view.where_clause = f"({view.where_clause}) AND ({predicate})" if view.where_clause else predicate
+        if row_filter is None:
+            return
+        if isinstance(row_filter, str) and row_filter.strip().upper() == SHARE_UNRESTRICTED:
+            return
+        if not isinstance(row_filter, str) or not row_filter.strip():
+            raise ValueError("share row filter is empty; use the explicit TRUE sentinel to migrate")
+        predicate = admit_row_predicate(row_filter)
+        view = rbac_views.get(table.alias)
+        if view is None:
+            rbac_views[table.alias] = RbacViewDef(where_clause=predicate)
+        else:
+            view.where_clause = f"({view.where_clause}) AND ({predicate})" if view.where_clause else predicate
     except Exception as error:
         raise ShareFilterUnavailable(
             f"cannot establish the share row filter for "

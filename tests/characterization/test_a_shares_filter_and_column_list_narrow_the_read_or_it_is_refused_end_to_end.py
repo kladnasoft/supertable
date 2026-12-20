@@ -133,6 +133,9 @@ def test_an_entry_without_a_filter_is_read_as_before(share):
     share.publish(path_only)
     assert share.keys() == [1, 2, 3, 4]
     share.publish(dict(share.entry, _row_filter="", _allowed_columns=None))
+    assert "cannot establish the share row filter" in share.refused()
+    # Intentional unrestricted shares migrate explicitly; empty text never does.
+    share.publish(dict(share.entry, payload=dict(share.snapshot, _row_filter="TRUE"), _allowed_columns=None))
     assert share.keys() == [1, 2, 3, 4]
 
 

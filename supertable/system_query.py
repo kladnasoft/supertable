@@ -525,6 +525,8 @@ def _judge_row_predicate_as_sqlglot_reads_it(text: str) -> None:
     condition = where.this if where is not None else None
     if condition is None:
         raise ValueError(_NOT_ONE_EXPRESSION)
+    if isinstance(condition, (exp.Array, exp.Map, exp.Struct, exp.Tuple, exp.Literal)):
+        raise ValueError("a row predicate must be a boolean expression")
     written = root.sql(dialect="duckdb", comments=False)
     if written != _ROW_PREDICATE_SELECT + condition.sql(dialect="duckdb", comments=False):
         raise ValueError(_NOT_ONE_EXPRESSION)
