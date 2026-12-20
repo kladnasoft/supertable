@@ -138,6 +138,29 @@ class TestWhatTheDrainLeaves:
         assert removed == 2 and sunset == {f0["file"], f1["file"]}
         assert left == [] and rows_in(new) == [1, 3, 11]
 
+    def test_the_vector_is_partitioned_once_for_many_files(self, data_dir, monkeypatch):
+        f0 = a_file(data_dir, "f0.parquet", [1, 2, 3])
+        f1 = a_file(data_dir, "f1.parquet", [10, 11])
+        calls = 0
+        real = pl.DataFrame.partition_by
+
+        def counted(frame, *args, **kwargs):
+            nonlocal calls
+            if args[:1] == (TOMBSTONE_FILE_COL,):
+                calls += 1
+            return real(frame, *args, **kwargs)
+
+        monkeypatch.setattr(pl.DataFrame, "partition_by", counted)
+        left: list = []
+        removed, new, sunset = drain(
+            {"resources": [f0, f1]},
+            vector([(f0["file"], 2), (f1["file"], 10)]), data_dir, left,
+        )
+
+        assert calls == 1
+        assert removed == 2 and sunset == {f0["file"], f1["file"]}
+        assert left == [] and rows_in(new) == [1, 3, 11]
+
     def test_a_pair_that_names_a_file_the_snapshot_does_not_list(self, data_dir, monkeypatch):
         """The row is somewhere else: in the file the named one was merged into."""
         merged = a_file(data_dir, "merged.parquet", [1, 2, 3, 4])
