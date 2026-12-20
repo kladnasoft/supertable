@@ -1,6 +1,6 @@
 # SuperTable documentation
 
-These pages describe the active Python source tree at revision `5fe87d0`, reviewed on 2026-09-13. The content was rebuilt from executable code and configuration declarations, using the existing documentation filenames as the chapter structure. Existing documentation prose, code comments, and docstrings were excluded from the reconstruction.
+These pages describe the active Python source tree at revision `b17e850`, reviewed on 2026-12-20. Each chapter is checked against executable code and configuration declarations, using the existing documentation filenames as the chapter structure. Source links provide the implementation reference for each behavioral statement.
 
 `pyproject.toml`, `setup.py` and the package version identify this tree as `3.5.9`.
 
