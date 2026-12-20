@@ -60,7 +60,7 @@ reader.execute(
 
 Authorization and parser construction occur before that broad execution handler. Callers must also handle exceptions such as `PermissionError`, invalid parser inputs, and catalog failures during preflight; an error is not always represented by the status tuple.
 
-`execute()` does not add a row limit. Materialization consumes the complete result into memory. Choose SQL `LIMIT` or `stream()` when the expected result is large.
+Without `row_cap`, `execute()` does not add a row limit. Materialization consumes the complete result into memory. Choose SQL `LIMIT`, `row_cap`, or `stream()` when the expected result is large.
 
 An `INTERVAL` in the result (`ts - ts`, `MAX(ts) - MIN(ts)`, `INTERVAL 1 HOUR`) is returned as `Duration('us')`, a day being 24 hours. An interval that holds months has no length and is refused with an error that names the column: write `CAST(... AS VARCHAR)` for its text, or take its parts with `date_part()` or `date_diff()`. A column of a type polars cannot hold at all is an error status, not an exception.
 
@@ -74,9 +74,9 @@ A materialized frame refuses DATE and TIMESTAMP infinities, and temporal seconds
 
 What is refused of a column's own values is refused of the values inside it: the elements of a `LIST` or an `ARRAY`, the fields of a `STRUCT`, the keys and values of a `MAP`, the members of a `UNION`, to any depth. `SELECT [TIME '24:00:00']` came back as `[NULL]`, `SELECT [340282366920938463463374607431768211455::UHUGEINT]` as `[-1]`, `list(md5_number(txt))` with half of its numbers negative, a `HUGEINT` of 39 digits in a list rounded when the frame handed it to Python, and a `BIGNUM` in a struct as bytes. The error names the column; cast the part that does not fit (`list(md5_number(txt)::VARCHAR)`). A number of up to 38 digits inside a list or a struct is returned as it was, as a `DECIMAL(38, 0)`. What lies under a list, a struct or a map that is NULL is no value of the result and is not asked. `stream()` refuses the numbers and the `BIGNUM` in the same way; a `TIME` of `24:00:00` it hands on as Arrow has it, inside a column as at the top of one. An `INTERVAL` inside a list or a struct is refused by `execute()` whatever it holds, as a type a frame does not have.
 
-`stream()` and `execute()` differ in two more things: a stream keeps repeated column names where `execute()` adds `_1`, and `query_sql` turns NaN into NULL and, through its rows, drops nanoseconds.
+A stream keeps repeated column names where `execute()` adds `_1`. `query_sql()` preserves non-finite floats with explicit transport tags rather than turning them into NULL; its Python row conversion drops nanoseconds.
 
-A table with no file left is read as an empty relation with its declared column names and the types DuckDB gives the table's files. Nested arrays retain their dimensions, Float16 maps to FLOAT, and a Polars `Duration` maps to its count as BIGINT. A read of an unsupported declared type reports the affected column.
+A table with no file left but with a declared schema is read as a typed empty relation. Nested arrays retain their dimensions, Float16 maps to FLOAT, and a Polars `Duration` declaration maps to its count as BIGINT. A read of an unsupported declared type reports the affected column; a snapshot with neither files nor a declared schema cannot be read.
 
 AUTO can select Spark when a registered cluster meets the estimated size threshold. A Spark result is materialized the same way, from the stream handle described in [Query engine](09_query_engine.md#5-spark-execution).
 
@@ -90,7 +90,7 @@ An unqualified name such as `orders` uses the constructor's `super_name`. A qual
 
 - Missing root: `SuperTableNotFoundError`, returned as `Status.ERROR` with its message.
 - Missing leaf: `TableNotFoundError`, returned as `Status.ERROR` with its message.
-- Missing source columns or absent Parquet resources: execution error during estimation.
+- Missing source columns, or a snapshot with neither Parquet resources nor a declared schema: execution error during estimation. A resource-free snapshot with a declared schema produces a typed empty result.
 
 The read gate permits one read statement and rejects writes, multiple statements, table functions in FROM or after `LATERAL`, and functions that read the engine's state, files or URLs or call Java; see [Query engine](09_query_engine.md), section 1. A comment in the query is not sent to the engine. SELECT queries may contain CTEs, joins, subqueries, and set operations subject to the parser and selected engine. A query with no named source table fails parser validation.
 
@@ -100,7 +100,7 @@ After the table preflight the role is read from Redis in one round trip (`restri
 
 ## 3. EXPLAIN and SHOW STATS
 
-Use `execute()` or `stream()` for explanations and `execute()` for `SHOW STATS`.
+Use `execute()` or `stream()` for both explanations and `SHOW STATS`. A streamed `SHOW STATS` result is exposed as an Arrow `TableStreamHandle` over the policy-filtered statistics.
 
 ```python
 explain_reader = DataReader(
@@ -157,10 +157,11 @@ reader.stream(
     fullscan: bool = False,
     batch_rows: int = 0,
     expose_rowid: bool = False,
+    row_cap: int | None = None,
 )
 ```
 
-`engine=None` resolves to AUTO. `batch_rows=0` uses `SUPERTABLE_STREAM_BATCH_ROWS`, default `65536`. The handle provides `schema`, `batches()`, `cancel()`, `close()`, and context-manager cleanup. `batches()` closes resources in its `finally` block; explicit context management also cleans up when a consumer stops early.
+`engine=None` resolves to AUTO. `batch_rows=0` uses `SUPERTABLE_STREAM_BATCH_ROWS`, default `65536`. `row_cap` applies the same optional statement-level `LIMIT` as `execute()`. The handle provides `schema`, `batches()`, `cancel()`, `close()`, and context-manager cleanup. `batches()` closes resources in its `finally` block; explicit context management also cleans up when a consumer stops early.
 
 `cancel()` stops the read in flight and is safe to call from another thread. DuckDB interrupts its cursor. Spark shuts its Thrift socket down, and the fetch in flight, or the next one, raises a `RuntimeError` saying the stream was interrupted (see [Query engine](09_query_engine.md#5-spark-execution)). `close()` releases resources. These are separate operations. A failed stream preparation raises `RuntimeError` rather than returning a status tuple. Exceptions may also arise while batches are consumed.
 
@@ -208,9 +209,9 @@ query_sql(
 ) -> tuple[list[str], list[list], list[dict]]
 ```
 
-The result of a SELECT is held to `limit` rows: the helper hands the bound to the reader (`execute(row_cap=limit)`), which puts it on the statement the engine runs. A query without a row bound gets one, a larger `LIMIT` is brought down to it, a smaller one stands. The query's text reaches the reader as it was given: the bound used to be written into it, by writing the whole query out again with SQLGlot, which changed what some queries mean (see [Query engine](09_query_engine.md), section 1).
+The result of a SELECT is held to `limit` rows: the helper opens `stream(row_cap=limit)`, which puts the bound on the statement the engine runs. A query without a row bound gets one, a larger `LIMIT` is brought down to it, a smaller one stands. The query's text reaches the reader as it was given: the bound used to be written into it, by writing the whole query out again with SQLGlot, which changed what some queries mean (see [Query engine](09_query_engine.md), section 1).
 
-The helper converts NaN values to nulls where Polars permits it and returns rows as lists. Each column metadata entry contains `name`, the string form of its Polars `type`, and `nullable=True`; nullability is not inferred. The optional `out` dictionary receives `query_id` and `query_hash` if planning occurred. `Status.ERROR` becomes `RuntimeError("Query execution failed: ...")`.
+The helper consumes guarded Arrow batches and returns rows as lists. It recursively represents NaN as `{"$number": "nan"}`, positive infinity as `{"$number": "+inf"}`, and negative infinity as `{"$number": "-inf"}`; null remains `None`. Each column metadata entry contains `name`, the string form of its Polars `type`, and `nullable=True`; nullability is not inferred. The optional `out` dictionary receives `query_id` and `query_hash` if planning occurred, plus `requested_engine` and, when reported by plan statistics, `actual_engine` and `selected_engine`. A stream preparation or conversion failure translated by this helper becomes `RuntimeError("Query execution failed: ...")`.
 
 ## 6. Persist a query stream as a job
 
@@ -248,7 +249,7 @@ Job states are `pending`, `running`, `done`, `failed`, `cancelled`, and `expired
 | `SUPERTABLE_STREAM_MAX_AHEAD_CHUNKS` | `0` | Zero disables producer waiting for acknowledgements |
 | `SUPERTABLE_STREAM_MAX_SPILL_BYTES` | `0` | Zero disables the stored-byte cap |
 | `SUPERTABLE_STREAM_DEADLINE_SEC` | `3600` | Default job execution deadline |
-| `SUPERTABLE_STREAM_JOB_TTL_SEC` | `3600` | Redis record/chunk-reference TTL, refreshed on updates |
+| `SUPERTABLE_STREAM_JOB_TTL_SEC` | `3600` | Job-record TTL refreshes on updates; chunk-list TTL refreshes on append and at terminal state |
 
 `iter_job_batches(..., follow=True, poll_interval=0.1, timeout=None, acknowledge=True)` reads available chunks in order and follows running jobs. It acknowledges each consumed chunk by default. Failed jobs raise after their available chunks are consumed; cancelled and expired jobs end without that failure exception, so inspect the final job record when completeness matters.
 
