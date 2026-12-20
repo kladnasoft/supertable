@@ -262,7 +262,7 @@ def _spark_create_parquet_view(cursor, table_name: str, files: List[str]) -> Lis
 
         # Union all parts into one batch view
         batch_view = f"__{table_name}_batch{batch_idx}__"
-        union_sql = " UNION ALL ".join(f"SELECT * FROM {p}" for p in part_views)
+        union_sql = " UNION ALL BY NAME ".join(f"SELECT * FROM {p}" for p in part_views)
         cursor.execute(
             f"CREATE OR REPLACE TEMPORARY VIEW {batch_view} AS {union_sql}"
         )
@@ -276,7 +276,7 @@ def _spark_create_parquet_view(cursor, table_name: str, files: List[str]) -> Lis
     if len(all_batch_views) == 1:
         union_sql = f"SELECT * FROM {all_batch_views[0]}"
     else:
-        union_sql = " UNION ALL ".join(f"SELECT * FROM {v}" for v in all_batch_views)
+        union_sql = " UNION ALL BY NAME ".join(f"SELECT * FROM {v}" for v in all_batch_views)
 
     cursor.execute(
         f"CREATE OR REPLACE TEMPORARY VIEW {table_name} AS {union_sql}"
