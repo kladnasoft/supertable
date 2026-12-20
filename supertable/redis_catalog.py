@@ -98,21 +98,35 @@ class _StorageWork:
         self.asked = None
 
     def __enter__(self):
-        key = self.key
-        held = self.catalog.__dict__.setdefault("_storage_claims", {}).setdefault(key, _StorageClaim())
-        self.held = held
-        held.stop = threading.Event()
-        held.keeper = None
-        if held.sure_until and not held.over:
-            self.catalog._keep_storage_claim(key, held)
+        previous = before_change.get()
+        try:
+            key = self.key
+            held = self.catalog.__dict__.setdefault("_storage_claims", {}).setdefault(key, _StorageClaim())
+            self.held = held
+            held.stop = threading.Event()
+            held.keeper = None
+            if held.sure_until and not held.over:
+                self.catalog._keep_storage_claim(key, held)
 
-        def ask():
-            if not self.catalog._storage_claim_is_sure(key):
-                raise self.lost()
+            def ask():
+                if not self.catalog._storage_claim_is_sure(key):
+                    raise self.lost()
 
-        self.ask = ask
-        self.asked = before_change.set(ask)
-        return self
+            self.ask = ask
+            self.asked = before_change.set(ask)
+            return self
+        except BaseException:
+            # __exit__ is not called when __enter__ raises. Roll back a guard
+            # that was already installed, including under a pending Ctrl-C.
+            try:
+                before_change.set(previous)
+            finally:
+                before_change.set(previous)
+            held = getattr(self, "held", None)
+            if held is not None and held.stop is not None:
+                held.stop.set()
+                held.stop = held.keeper = None
+            raise
 
     def __exit__(self, exc_type, exc_value, traceback):
         # Do not route this through generator/contextlib exception delivery:
@@ -3948,12 +3962,19 @@ return ARGV[1]
             return 0
         if deletion_token is None:
             token = secrets.token_hex(16)
+            previous_guard = before_change.get()
             try:
                 self.begin_namespace_deletion(org, sup, token)
                 with self.storage_claim(org, sup, None, token):
                     return self.delete_super_table(org, sup, count, deletion_token=token)
             finally:
-                self.release_storage_worker(org, sup, None, token)
+                try:
+                    self.release_storage_worker(org, sup, None, token)
+                finally:
+                    try:
+                        before_change.set(previous_guard)
+                    finally:
+                        before_change.set(previous_guard)
 
         root = RK.meta_root(org, sup)
         intent = RK.meta_namespace_deletion_intent(org, sup)
