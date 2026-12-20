@@ -452,12 +452,6 @@ def _read_parquet_safe(
     """
     p = profiler or get_null_profiler()
     required = required or must_exist
-    if not _safe_exists(path, profiler=p, strict=required):
-        if must_exist:
-            raise SnapshotFileMissing(
-                f"{path}: named by the table's snapshot and not found in the storage")
-        logging.info(f"[race] file already sunset by another writer: {path}")
-        return None
     try:
         with p.span("io.read_parquet"):
             # Project to *columns* when given so only those column chunks are
@@ -503,8 +497,8 @@ def _read_parquet_safe(
 # ---------------------------------------------------------------------------
 # An upsert or delete reads every file it could not rule out and uses them in
 # the order given.  The reads do not depend on one another, and most of what
-# one costs is waiting: on an object store an existence check and a download,
-# two round trips, for every file.  So while the file whose turn it is is
+# one costs is waiting: on an object store, a download for every file.
+# So while the file whose turn it is is
 # being used, the ones after it are already being read, by a few threads that
 # the process keeps.
 #

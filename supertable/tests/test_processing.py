@@ -221,14 +221,15 @@ class TestSafeExists:
 
 class TestReadParquetSafe:
 
-    @patch(f"{_MOD}._safe_exists", return_value=False)
-    def test_file_not_exists_returns_none(self, mock_ex):
+    @patch(f"{_MOD}._get_storage")
+    def test_file_not_exists_returns_none(self, mock_gs):
         from supertable.processing import _read_parquet_safe
+        mock_gs.return_value.read_parquet.side_effect = FileNotFoundError()
         assert _read_parquet_safe("/missing") is None
+        mock_gs.return_value.exists.assert_not_called()
 
     @patch(f"{_MOD}._get_storage")
-    @patch(f"{_MOD}._safe_exists", return_value=True)
-    def test_happy_path(self, mock_ex, mock_gs):
+    def test_happy_path(self, mock_gs):
         import pyarrow as pa
         from supertable.processing import _read_parquet_safe
         tbl = pa.table({"id": [1, 2]})
@@ -236,20 +237,21 @@ class TestReadParquetSafe:
         result = _read_parquet_safe("/data.parquet")
         assert result is not None
         assert result.shape[0] == 2
+        mock_gs.return_value.exists.assert_not_called()
 
     @patch(f"{_MOD}._get_storage")
-    @patch(f"{_MOD}._safe_exists", return_value=True)
-    def test_file_not_found_during_read(self, mock_ex, mock_gs):
+    def test_file_not_found_during_read(self, mock_gs):
         from supertable.processing import _read_parquet_safe
         mock_gs.return_value.read_parquet.side_effect = FileNotFoundError()
         assert _read_parquet_safe("/vanished") is None
+        mock_gs.return_value.exists.assert_not_called()
 
     @patch(f"{_MOD}._get_storage")
-    @patch(f"{_MOD}._safe_exists", return_value=True)
-    def test_generic_exception_returns_none(self, mock_ex, mock_gs):
+    def test_generic_exception_returns_none(self, mock_gs):
         from supertable.processing import _read_parquet_safe
         mock_gs.return_value.read_parquet.side_effect = RuntimeError("corrupt")
         assert _read_parquet_safe("/bad") is None
+        mock_gs.return_value.exists.assert_not_called()
 
 
 # ===========================================================================

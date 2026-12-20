@@ -1573,6 +1573,6 @@ class TestThroughRealFiles:
             assert counted[n_threads]["files_read"] == 4                # the four before it
             # the read that stopped was made once, not tried again by the caller
             assert [p for p, _ in storage.read].count(entries[4][0]) == 1
-        # everything the reads counted, the read that stopped included (it had asked whether the file exists)
+        # Every attempted read is counted once; no separate existence span remains.
         assert counted[2] == counted[1] and counted[8] == counted[1]
-        assert counted[1]["io.exists.n"] == 5 and counted[1]["io.read_parquet.n"] == 5
+        assert "io.exists.n" not in counted[1] and counted[1]["io.read_parquet.n"] == 5
