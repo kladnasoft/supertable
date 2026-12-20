@@ -95,9 +95,15 @@ WHERE category = 'Eigenprodukte';
 
 **9. "Isolate UNIQA, then exclude it."** (the daily category slicer move)
 
+Isolate UNIQA:
+
 ```sql
 SELECT * FROM mart_mobimed_monthly WHERE category = 'UNIQA';
+```
 
+Then exclude it:
+
+```sql
 SELECT invoice_month, SUM(invoice_count) AS invoices,
        ROUND(SUM(gross_total), 2) AS gross_total
 FROM mart_mobimed_monthly
@@ -218,12 +224,18 @@ GROUP BY storno_reason;
 
 **20. "Compare each month's card fees: Hobex terminal vs Stripe."**
 
+Hobex terminal fees:
+
 ```sql
 SELECT substr(s.settlement_date, 1, 7) AS month,
        ROUND(SUM(s.fee_amount), 2) AS hobex_fees
 FROM raw_hobex_settlements s
 GROUP BY 1 ORDER BY 1;
--- and, side by side:
+```
+
+Stripe fees, to place side by side:
+
+```sql
 SELECT substr(b.available_on, 1, 7) AS month,
        ROUND(SUM(b.fee), 2) AS stripe_fees
 FROM raw_stripe_balance_transactions b
