@@ -115,14 +115,18 @@ APPEND = [
     "GET meta:leaf:doc:orders",
     COMMIT,
     AFTER_THE_COMMIT,                                   # one round trip
+    "DEL meta:root:operations:orders:output-repair:current",  # clear durable repair marker
     "EVALSHA lock:leaf:doc:orders",                     # unlock
 ]
+CLEAR_REPAIR = "DEL meta:root:operations:orders:output-repair:current"
+RECORD_REPAIR = "SET meta:root:operations:orders:output-repair:current"
 # The same append before: five reads for the access check, the entry asked for
 # and then read, the commit in three steps, and three round trips after it.
 APPEND_AS_IT_WAS = FIVE_READS + APPEND[1:3] + [
     "GET meta:root", "EXISTS meta:leaf:doc:orders",
     "GET meta:root", "GET meta:leaf:doc:orders",
-] + THREE_STEPS + ["SET schema:doc:orders", "SADD meta:table_names", "GET meta:mirrors", "EVALSHA lock:leaf:doc:orders"]
+] + THREE_STEPS + ["SET schema:doc:orders", "SADD meta:table_names", "GET meta:mirrors",
+                     "DEL meta:root:operations:orders:output-repair:current", "EVALSHA lock:leaf:doc:orders"]
 
 
 def _rows(first: int, count: int = 3) -> pl.DataFrame:
@@ -162,6 +166,29 @@ def _as_redis_7(monkeypatch) -> None:
     monkeypatch.setattr(redis.Redis, "execute_command", execute_command)
 
 
+def _commit_with_the_legacy_calls(catalog, org, sup, simple, payload, path, **options):
+    """Test-only adapter: expose the legacy calls while returning the receipt
+    the remediated writer requires. Production code never calls this adapter."""
+    token = options.get("lock_token")
+    if token and not catalog.verify_simple_lock(org, sup, simple, token):
+        raise LockLostError(org, sup, simple)
+    if options.get("path_only"):
+        leaf_version = catalog.set_leaf_path_cas(org, sup, simple, path, now_ms=options.get("now_ms"))
+    else:
+        leaf_version = catalog.set_leaf_payload_cas(
+            org, sup, simple, payload, path, now_ms=options.get("now_ms"),
+        )
+    root_version = catalog.bump_root(org, sup, now_ms=options.get("now_ms"))
+    return int(leaf_version), int(root_version)
+
+
+def _store_schema_with_the_legacy_calls(catalog, org, sup, simple, schema_json, **_options):
+    """Test-only unfenced schema/name/mirror reads for the old-lane oracle."""
+    catalog.r.set(RK.schema(org, sup, simple), schema_json)
+    catalog.r.sadd(RK.meta_table_names(org, sup), simple)
+    return catalog._mirrors_from_raw(catalog.r.get(RK.meta_mirrors(org, sup)))
+
+
 def _lake(monkeypatch, as_it_was: bool = False, redis_7: bool = True):
     engine_duckdb.reset_shared_duckdb_state()
     if redis_7:
@@ -190,19 +217,22 @@ def _lake(monkeypatch, as_it_was: bool = False, redis_7: bool = True):
     state = {"recording": False, "quiet": False, "before": None, "fail": None}
     lake_prefix = RK.meta_root(ORG, sup)[:-len("meta:root")]
     role_doc = re.compile(r"(rbac:roles:doc:)[0-9a-f]{32}$")
+    retired_leaf = re.compile(r"(retired_leaf:)[0-9a-f]{64}$")
 
     def short(key) -> str:
         key = str(key)
         key = key[len(lake_prefix):] if key.startswith(lake_prefix) else key
-        return role_doc.sub(r"\1<id>", key)
+        key = role_doc.sub(r"\1<id>", key)
+        return retired_leaf.sub(r"\1<id>", key)
 
     def name(args) -> str:
         command = str(args[0]).upper()
         if command in ("EVALSHA", "EVAL", "EVAL_RO"):
             count = int(args[2])
             keys = list(args[3:3 + count])
-            if (count == 5 and keys[0] == RK.lock_leaf(ORG, sup, TABLE)
-                    or count == 6 and keys[0] == RK.meta_leaf(ORG, sup, TABLE)):
+            if ((count == 5 and keys[0] == RK.lock_leaf(ORG, sup, TABLE)
+                    or count == 6 and keys[0] == RK.meta_leaf(ORG, sup, TABLE))
+                    and ":unpublished_first_write:" in keys[-1]):
                 token = args[3 + count + (0 if count == 5 else 3)]
                 assert keys[-1] == RK.unpublished_first_write(ORG, RK.meta_leaf(ORG, sup, TABLE), token)
                 keys[-1] = "unpublished_first_write:<id>"
@@ -242,8 +272,8 @@ def _lake(monkeypatch, as_it_was: bool = False, redis_7: bool = True):
     monkeypatch.setattr(Pipeline, "execute", execute)
     if as_it_was:
         monkeypatch.setattr(data_writer_module, "SimpleTable", _OpenedAsItWas)
-        monkeypatch.delattr(RedisCatalog, "commit_leaf_and_bump_root")
-        monkeypatch.delattr(RedisCatalog, "store_schema_and_read_mirrors")
+        monkeypatch.setattr(RedisCatalog, "commit_leaf_and_bump_root", _commit_with_the_legacy_calls)
+        monkeypatch.setattr(RedisCatalog, "store_schema_and_read_mirrors", _store_schema_with_the_legacy_calls)
         monkeypatch.delattr(RoleManager, "read_for_access_check")
         # a query, too, as it was: its tables asked about one call at a time
         monkeypatch.delattr(RedisCatalog, "root_and_leaves_exist")
@@ -349,7 +379,7 @@ def test_an_append_goes_to_redis_these_eight_times(lake):
     result, trips = lake.write(_rows(3))
 
     assert trips == APPEND
-    assert len(trips) == 8
+    assert len(trips) == 9
     assert result[2] == 3, "three rows inserted"
     assert lake.read() == _expected(range(6))
 
@@ -523,7 +553,7 @@ def test_the_way_it_was_is_the_sequence_these_changes_started_from(hermetic_fake
     engine_duckdb.reset_shared_duckdb_state()
 
     assert trips == APPEND_AS_IT_WAS
-    assert (len(APPEND_AS_IT_WAS), len(APPEND)) == (18, 8)
+    assert (len(APPEND_AS_IT_WAS), len(APPEND)) == (19, 9)
 
 
 # ---------------------------------------------------------------------------
@@ -704,17 +734,18 @@ def test_the_formats_read_after_the_commit_are_the_ones_mirrored_to(lake):
     _result, trips = lake.write(_rows(3))
 
     assert trips.count("GET meta:mirrors") == 0, "no read of its own: it came with the two writes"
-    assert trips[-3:] == [AFTER_THE_COMMIT, MIRROR_CLAIM, UNLOCK_AND_RELEASE]
+    assert trips[-4:] == [AFTER_THE_COMMIT, MIRROR_CLAIM, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
     assert len(lake.mirrored()) == 2, "both files of the table are in the mirror"
 
     # a mirrored write goes to Redis as often as one that is not
     _result, trips = lake.write(_rows(6))
-    assert trips == APPEND[:-2] + [AFTER_THE_COMMIT_MIRRORED, UNLOCK_AND_RELEASE]
+    assert trips == APPEND[:-3] + [AFTER_THE_COMMIT_MIRRORED, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
     assert len(lake.mirrored()) == 3
 
     MirrorFormats.set_with_lock(lake.super_table, [])
     _result, trips = lake.write(_rows(9))
-    assert trips[-2:] == [AFTER_THE_COMMIT_MIRRORED, "EVALSHA lock:leaf:doc:orders"], "nothing was claimed"
+    assert trips[-3:] == [AFTER_THE_COMMIT_MIRRORED, CLEAR_REPAIR,
+                          "EVALSHA lock:leaf:doc:orders"], "nothing was claimed"
     _result, trips = lake.write(_rows(12))
     assert trips == APPEND
     assert len(lake.mirrored()) == 3, "switched off: the mirror is left as it was"
@@ -727,12 +758,16 @@ def test_a_bookkeeping_trip_that_fails_does_not_fail_the_write_or_its_mirror(lak
     MirrorFormats.set_with_lock(lake.super_table, ["PARQUET"])
     lake.state["fail"] = lambda trip: trip == AFTER_THE_COMMIT
 
-    result, trips = lake.write(_rows(3))
+    from supertable.errors import CommitOutcome, SecondaryOutputError
+    with pytest.raises(SecondaryOutputError) as raised:
+        lake.write(_rows(3))
+    trips = list(lake.trips)
 
     lake.state["fail"] = None
-    assert result[2] == 3
-    assert trips[-5:] == [AFTER_THE_COMMIT, AFTER_THE_COMMIT, "GET meta:mirrors",
-                          MIRROR_CLAIM, UNLOCK_AND_RELEASE]
+    assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
+    assert "schema" in raised.value.failed_outputs
+    assert trips[6:] == [AFTER_THE_COMMIT, AFTER_THE_COMMIT, "GET meta:mirrors",
+                         MIRROR_CLAIM, RECORD_REPAIR, UNLOCK_AND_RELEASE]
     assert len(lake.mirrored()) == 2
     assert lake.read() == _expected(range(6))
 
@@ -968,7 +1003,7 @@ def test_a_redis_that_does_not_run_a_script_sent_as_a_read_is_written_to_as_befo
     engine_duckdb.reset_shared_duckdb_state()
 
     assert trips == FIVE_READS + APPEND[1:]
-    assert len(trips) == 12 and result[2] == 3
+    assert len(trips) == 13 and result[2] == 3
     assert (refusal, refused) == ("This SuperTable is locked. Cannot write to this table.", FIVE_READS[:1])
     assert old.read() == _expected(range(6))
 

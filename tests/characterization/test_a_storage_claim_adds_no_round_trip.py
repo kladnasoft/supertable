@@ -26,12 +26,14 @@ from tests.characterization.test_the_round_trips_of_a_write_to_redis import (
 UNLOCK = "EVALSHA lock:leaf:doc:orders"
 UNLOCK_AND_RELEASE = f"{UNLOCK} meta:deletion-intent:workers"
 AFTER_THE_COMMIT_MIRRORED = f"{AFTER_THE_COMMIT} meta:deletion-intent:workers"
+CLEAR_REPAIR = "DEL meta:root:operations:orders:output-repair:current"
 DROP_KEYS = ("lock:leaf:doc:orders meta:deletion-intent:table:orders meta:mirrors:parquet:orders "
              "meta:root:operations:orders:generation")
 BEGIN_DROP = f"EVALSHA {DROP_KEYS} meta:deletion-intent:workers meta:deletion-intent"
 REMOVE_ENTRY = (f"EVALSHA lock:leaf:doc:orders meta:deletion-intent:table:orders meta:leaf:doc:orders "
                 f"meta:mirrors:parquet:orders meta:root:operations:orders:generation "
-                f"meta:mirrors:parquet:orders:generation_index meta:deletion-intent:workers")
+                f"meta:mirrors:parquet:orders:generation_index meta:deletion-intent:workers "
+                f"supertable:kladna-soft:system:retired_leaf:<id> schema:doc:orders meta:table_names")
 
 
 @pytest.fixture
@@ -61,7 +63,7 @@ def test_a_mirrored_write_goes_to_redis_as_often_as_one_that_is_not(lake, format
     MirrorFormats.set_with_lock(lake.super_table, formats)
     lake.write(_rows(3))                                   # this process learns that the lake is mirrored
     _result, trips = lake.write(_rows(6))
-    assert trips == APPEND[:-2] + [AFTER_THE_COMMIT_MIRRORED, UNLOCK_AND_RELEASE]
+    assert trips == APPEND[:-3] + [AFTER_THE_COMMIT_MIRRORED, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
     _result, upsert = lake.write(pl.DataFrame({"id": [1], "region": ["eu"], "amount": [-1]}),
                                  overwrite_columns=["id"])
     assert upsert == trips
@@ -76,9 +78,9 @@ def test_a_compaction_claims_with_its_read_of_the_mirrors_and_only_where_one_is_
         _result, trips = lake.compact()
         after = trips[trips.index(COMMIT) + 1:] if COMMIT in trips else trips[-2:]
         assert after == [f"EVALSHA {LOCK_KEYS} meta:mirrors meta:deletion-intent:workers",
-                         UNLOCK_AND_RELEASE if formats else UNLOCK]
+                         CLEAR_REPAIR, UNLOCK_AND_RELEASE if formats else UNLOCK]
         assert "GET meta:mirrors" not in trips
-        assert len(trips) == 12
+        assert len(trips) == 13
         lake.write(_rows(20))
 
 
@@ -114,7 +116,7 @@ def test_the_first_write_of_a_process_to_a_mirrored_lake_claims_with_the_schema(
     for hint in ("_UNMIRRORED_LAKES", "_MIRRORED_LAKES"):  # what this process knows: nothing, as a new one
         getattr(redis_catalog, hint, set()).clear()
     _result, trips = lake.write(_rows(3))
-    assert trips == APPEND[:-2] + [AFTER_THE_COMMIT_MIRRORED, UNLOCK_AND_RELEASE]
+    assert trips == APPEND[:-3] + [AFTER_THE_COMMIT_MIRRORED, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
 
 
 def test_an_unmirrored_write_names_no_claim(lake):
