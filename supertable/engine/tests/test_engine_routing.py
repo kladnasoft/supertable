@@ -18,6 +18,10 @@ active cluster is known (in which case AUTO won't pick Spark anyway).
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import polars as pl
+import pytest
 
 from supertable.engine.executor import Executor
 from supertable.engine.engine_config import EngineRuntimeConfig
@@ -190,3 +194,65 @@ def test_select_force_ignores_size_window():
     cat = _SelCatalog([_c("A", 10 * GIB, 0)])
     # force=True skips the size filter — a tiny job still selects a cluster.
     assert cat.select_spark_cluster("org", 1, force=True)["name"] == "A"
+
+
+# --------------------------------------------------------------------------- #
+# KIMI-05 — one eligibility window for AUTO and concrete cluster selection
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("clusters,job_bytes,eligible", [
+    ([_c("small", 0, 100), _c("large", 1000, 0)], 500, False),
+    ([_c("small", 0, 100), _c("large", 1000, 0)], 0, True),
+    ([_c("small", 0, 100), _c("large", 1000, 0)], 100, True),
+    ([_c("small", 0, 100), _c("large", 1000, 0)], 1000, True),
+    ([_c("unbounded", 1000, 0)], 5000, True),
+    ([dict(_c("inactive", 0, 0), status="draining")], 500, False),
+    ([_c("bad", "not-a-number", 0)], 500, False),
+    ([_c("bad", 0, "not-a-number")], 500, False),
+    ([_c("bad", 0, -1)], 500, False),
+    ([_c("bad", True, 0)], 500, False),
+    ([_c("bad", 0, 1.5)], 1, False),
+    ([_c("bad", "bad", "bad"), _c("valid", 0, 1000)], 500, True),
+])
+def test_auto_and_concrete_selection_share_the_eligibility_window(clusters, job_bytes, eligible):
+    automatic = _executor(_Catalog(clusters))._auto_pick(_reflection(job_bytes), _cfg(0))
+    concrete = _SelCatalog(clusters).select_spark_cluster("org", job_bytes)
+    assert (automatic is Engine.SPARK_SQL) is eligible
+    assert (concrete is not None) is eligible
+    if concrete is not None and any(c["name"] == "valid" for c in clusters):
+        assert concrete["name"] == "valid"
+
+
+@pytest.mark.parametrize("mode", ["buffered", "streamed"])
+def test_auto_ineligible_window_never_calls_spark(mode, monkeypatch):
+    clusters = [_c("small", 0, 100), _c("large", 1000, 0)]
+    executor = _executor(_Catalog(clusters))
+    executor.duck_exec = SimpleNamespace(stream=lambda **_kwargs: "duck-stream")
+    executor._get_spark = lambda: (_ for _ in ()).throw(
+        AssertionError("Spark was called without an eligible cluster"))
+    monkeypatch.setattr(
+        "supertable.engine.executor.resolve_engine_configs",
+        lambda *_args: {"lite": MagicMock(), "pro": MagicMock()},
+    )
+    reflection = _reflection(500)
+    reflection.supers = []
+    reflection.rbac_views = {}
+    parser = MagicMock(_parsed=None)
+    stats = SimpleNamespace(add_stat=lambda _stat: None)
+    if mode == "buffered":
+        with patch("supertable.engine.executor.materialize", lambda _handle: pl.DataFrame({"x": [1]})):
+            frame, used = executor.execute(
+                Engine.AUTO, reflection, parser, None, MagicMock(), stats, "",
+            )
+        assert used == "duckdb" and frame.rows() == [(1,)]
+    else:
+        handle = executor.stream(
+            reflection, parser, None, MagicMock(), "", engine=Engine.AUTO,
+            plan_stats=stats,
+        )
+        assert handle == "duck-stream"
+
+
+def test_forced_spark_still_ignores_size_windows():
+    cat = _SelCatalog([_c("forced", 1000, 1001)])
+    assert cat.select_spark_cluster("org", 500, force=True)["name"] == "forced"

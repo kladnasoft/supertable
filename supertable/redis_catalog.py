@@ -4471,22 +4471,17 @@ return ARGV[1]
         4. Among the clusters that can take the job, pick one at **random** so
            load spreads evenly across the eligible fleet.
         """
+        from supertable.engine.spark_eligibility import spark_cluster_eligible
+
         clusters = self.list_spark_clusters(org)
         candidates = []
 
         for c in clusters:
-            if c.get("status") != "active":
+            if force:
+                if not isinstance(c, dict) or c.get("status") != "active":
+                    continue
+            elif not spark_cluster_eligible(c, job_bytes):
                 continue
-            if not force:
-                try:
-                    min_b = int(c.get("min_bytes", 0))
-                    max_b = int(c.get("max_bytes", 0))
-                except (TypeError, ValueError):
-                    continue
-                if job_bytes < min_b:
-                    continue
-                if max_b > 0 and job_bytes > max_b:
-                    continue
             candidates.append(c)
 
         if not candidates:

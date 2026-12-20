@@ -97,11 +97,8 @@ class Executor:
         """Pick DuckDB or Spark.
 
         With one DuckDB engine the choice is binary: hand the query to Spark
-        only when an **active Spark cluster is registered** for the org AND the
-        job reaches the fleet's minimum accepted size (the smallest
-        ``min_bytes`` across active clusters — see :meth:`_spark_min_bytes`).
-        Everything else runs on DuckDB, so with no cluster registered AUTO
-        always picks DuckDB.
+        only when at least one active cluster's complete ``[min_bytes,
+        max_bytes]`` window accepts the job. Everything else runs on DuckDB.
 
         The concrete cluster is chosen later by
         :meth:`RedisCatalog.select_spark_cluster`, at random among the active
@@ -122,17 +119,18 @@ class Executor:
         # If no Spark cluster is registered, AUTO always picks DuckDB. The old
         # size/freshness matrix existed only to decide between the lite and pro
         # DuckDB flavours, and pro is gone.
-        active_clusters = self._active_spark_clusters()
-        spark_available = bool(active_clusters)
-        spark_min = self._spark_min_bytes(cfg, active_clusters)
+        from supertable.engine.spark_eligibility import spark_cluster_eligible
 
-        if spark_available and bytes_total >= spark_min:
+        active_clusters = self._active_spark_clusters()
+        eligible = [c for c in active_clusters if spark_cluster_eligible(c, bytes_total)]
+
+        if eligible:
             chosen = Engine.SPARK_SQL
-            reason = (f"bytes={bytes_total} >= fleet_min={spark_min} "
-                      f"({len(active_clusters)} active cluster(s))")
-        elif spark_available:
+            reason = (f"{len(eligible)} of {len(active_clusters)} active cluster(s) "
+                      f"accept bytes={bytes_total}")
+        elif active_clusters:
             chosen = Engine.DUCKDB
-            reason = f"bytes={bytes_total} < fleet_min={spark_min}"
+            reason = f"no active Spark cluster accepts bytes={bytes_total}"
         else:
             chosen = Engine.DUCKDB
             reason = "no active Spark cluster"
