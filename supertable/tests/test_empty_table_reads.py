@@ -65,7 +65,7 @@ class TestPolarsTypeTranslation:
         ("Array(Float16, shape=(2, 3))", "FLOAT[][]"),
         ("Boolean", "BOOLEAN"),
         ("Date", "DATE"),
-        ("Time", "TIME"),
+        ("Time", "TIME_NS"),
         ("String", "VARCHAR"),
         ("Utf8", "VARCHAR"),
         ("Binary", "BLOB"),

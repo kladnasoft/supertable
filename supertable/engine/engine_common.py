@@ -964,7 +964,7 @@ _DUCKDB_TYPE_BY_POLARS_BASE: Dict[str, str] = {
     "int128": "DECIMAL(38,0)", "uint128": "DECIMAL(38,0)",
     "float16": "FLOAT", "float32": "FLOAT", "float64": "DOUBLE",
     "boolean": "BOOLEAN", "bool": "BOOLEAN",
-    "date": "DATE", "time": "TIME", "duration": "BIGINT",
+    "date": "DATE", "time": "TIME_NS", "duration": "BIGINT",
     "utf8": "VARCHAR", "string": "VARCHAR", "categorical": "VARCHAR", "enum": "VARCHAR",
     "binary": "BLOB", "null": "INTEGER",
     "byte": "TINYINT", "short": "SMALLINT", "integer": "INTEGER", "long": "BIGINT",

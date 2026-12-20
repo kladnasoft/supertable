@@ -15,6 +15,10 @@ _NESTED_FUNCTIONS = {
 def spark_fallback_required(reflection, parser) -> bool:
     """Whether Spark cannot preserve a declared or syntactically nested result."""
     for snapshot in getattr(reflection, "supers", ()) or ():
+        # Spark's Parquet view builder needs at least one file. DuckDB already
+        # builds a typed zero-row relation from this declared snapshot schema.
+        if getattr(snapshot, "files", None) == [] and getattr(snapshot, "column_types", None):
+            return True
         for declared in (getattr(snapshot, "column_types", None) or {}).values():
             normalized = str(declared).replace(" ", "").lower()
             if any(marker in normalized for marker in _TYPE_MARKERS):
