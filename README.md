@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-KSPUL--1.2-blue)
-![Version](https://img.shields.io/badge/version-2.0.0-brightgreen)
+![Version](https://img.shields.io/badge/version-3.5.9-brightgreen)
 
 **SuperTable — versioned data lake library for SQL analytics.**
 
@@ -49,9 +49,10 @@ variables.
 ```
 
 Data is organised as **Organization → SuperTable → SimpleTable**. Each
-`SimpleTable` is a versioned, append-only collection of Parquet files
-backed by a snapshot linked list — every write produces a new immutable
-snapshot whose `previous_snapshot` points at the predecessor.
+`SimpleTable` is a versioned collection of Parquet files backed by a
+snapshot linked list. Each published mutation writes an immutable snapshot whose
+`previous_snapshot` points at the predecessor; no-op writes can return without
+publishing a new version.
 
 | Layer | Technology |
 |---|---|
@@ -128,20 +129,22 @@ script index.
 
 - **Versioned tables** with snapshot isolation, upsert (`overwrite_columns`),
   soft deletes (`delete_only=True`), schema evolution, and staleness filtering
-- **DuckDB query engine** — embedded, zero-copy reads from object storage
-- **Spark SQL via Thrift** — for queries exceeding DuckDB memory limits
+- **DuckDB query engine** — embedded SQL over the current Parquet snapshots,
+  with direct or presigned object-store reads where supported
+- **Spark SQL via Thrift** — byte-estimate and cluster-eligibility routing to
+  registered clusters, with correctness-driven fallback to DuckDB
 - **RBAC** — role types (superadmin, admin, writer, reader, meta) with
   row-level and column-level security enforced through view chains
-- **Audit logging** — tamper-evident SHA-256 hash chain in Redis Streams with
-  Parquet export
+- **Audit logging** — optional per-instance SHA-256 batch chaining with Redis
+  Streams and independent best-effort Parquet delivery
 - **Monitoring** — `MonitoringWriter` pushes read/write/metric payloads to
   Redis lists; structured JSON logging with correlation IDs
-- **Ingestion** — staging areas (`Staging`) and automated ingestion pipes
-  (`SuperPipe`)
-- **Mirroring** — optional Delta Lake / Iceberg / Parquet export after every
-  write
-- **Snapshot history** — every write chains to `previous_snapshot`, enabling
-  point-in-time inspection without separate historical tables
+- **Ingestion** — staging areas (`Staging`) and Redis pipe definitions
+  (`SuperPipe`); this package has no worker that executes those definitions
+- **Mirroring** — optional Delta Lake / Iceberg / Parquet outputs synchronized
+  after published writes
+- **Snapshot history** — published snapshots chain to `previous_snapshot` for
+  low-level history traversal while the referenced objects remain available
 
 ---
 
@@ -157,9 +160,9 @@ See [docs/00_index.md](docs/00_index.md) for the full table of contents.
 | 04 | [Storage Backends](docs/04_storage.md) | StorageInterface, S3, MinIO, Azure, GCP, local |
 | 05 | [Redis Catalog](docs/05_redis_catalog.md) | Metadata store, key naming, operations, CAS |
 | 06 | [Data Writer](docs/06_data_writer.md) | Write pipeline, locking, dedup, tombstones |
-| 07 | [Ingestion & Pipes](docs/07_ingestion.md) | Staging areas, automated ingestion pipes |
+| 07 | [Ingestion & Pipes](docs/07_ingestion.md) | Staging, pipe definitions, and result streaming |
 | 08 | [Distributed Locking](docs/08_locking.md) | Redis locks, file locks, deadlock prevention |
-| 09 | [Query Engine](docs/09_query_engine.md) | DuckDB Lite/Pro, Spark SQL, auto selection |
+| 09 | [Query Engine](docs/09_query_engine.md) | DuckDB, Spark SQL, eligibility and fallback |
 | 10 | [Data Reader](docs/10_data_reader.md) | Read facade, snapshot history, view chain |
 | 11 | [RBAC & Access Control](docs/11_rbac.md) | Roles, users, row/column security |
 | 12 | [Audit Logging](docs/12_audit.md) | SHA-256 hash chain, DORA/SOC 2, SIEM |
