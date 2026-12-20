@@ -53,6 +53,8 @@ failure reproduces exactly. The seed is printed in the failure message:
 ./test_suite/test_suite.sh --write --seed 20260914
 ```
 
+Other launcher options are `--transactions N` to change the default 120-transaction workload and `--keep` to preserve the throwaway workspace for inspection. The Redis container is still removed. Unrecognized options are forwarded to pytest in their original order, for example `--read -k joins -x`.
+
 ### Semantics the model reproduces
 
 Each was measured against the real writer, not assumed. Two are easy to get
@@ -103,6 +105,16 @@ reads, which end as they always did for it; a key of another kind in one lake
 leaves every other lake its one read. A query's check asks the same script for
 its role alone. The real writer and reader then run, and their round trips are
 counted.
+
+### Publication, deletion, and lease recovery
+
+`--write` also runs the real-Redis integration files selected by `test_suite.runtime`:
+
+- [`test_manifest_and_receipt_publication.py`](test_manifest_and_receipt_publication.py) covers prepared-operation replay across process exits, typed request fingerprints, path-only publication, independent native/mirror failure recovery, complete versioned Parquet generations, and fenced cleanup after interrupted drops.
+- [`test_commit_reply_during_drop.py`](test_commit_reply_during_drop.py) crosses lost commit replies with table/lake drops and recreation. It checks commit outcomes, temporary first-write evidence, retired receipts, delayed lock acquisition, and that settling an existing commit does not increment the root twice.
+- The stopped-worker and drop-focused files cover lease-bounded storage claims, fencing after a stopped process resumes, completion after lock loss, cleanup of indexed and legacy manifest-generation keys, and errors that distinguish a pending drop from an independently missing file.
+
+These tests use the public writer/reader and deletion APIs against LOCAL storage and real Redis; several use subprocesses or deterministic fault injection rather than relying on timing alone.
 
 ## Read half
 
