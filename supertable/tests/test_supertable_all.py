@@ -1101,6 +1101,7 @@ class TestDataWriterWrite:
         mock_catalog.acquire_simple_lock.return_value = "lock_token_123"
         mock_catalog.release_simple_lock.return_value = True
         mock_catalog.reserve_rowids.return_value = 0
+        mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
         mock_catalog_cls.return_value = mock_catalog
 
         # Setup SimpleTable mock
@@ -1135,7 +1136,8 @@ class TestDataWriterWrite:
         mock_access.assert_called_once()
         mock_catalog.acquire_simple_lock.assert_called_once()
         mock_catalog.release_simple_lock.assert_called_once()
-        mock_catalog.bump_root.assert_called_once()
+        mock_catalog.commit_leaf_and_bump_root.assert_called_once()
+        mock_catalog.bump_root.assert_not_called()
 
     @patch("supertable.data_writer.check_write_access")
     @patch("supertable.data_writer.RedisCatalog")
@@ -1151,6 +1153,7 @@ class TestDataWriterWrite:
         mock_catalog = MagicMock()
         mock_catalog.acquire_simple_lock.return_value = None  # lock failed
         mock_catalog.reserve_rowids.return_value = 0
+        mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
         mock_catalog_cls.return_value = mock_catalog
 
         dw = DataWriter("test_super", "test_org")
@@ -1214,6 +1217,7 @@ class TestDataWriterWrite:
         mock_catalog = MagicMock()
         mock_catalog.acquire_simple_lock.return_value = "token_abc"
         mock_catalog.reserve_rowids.return_value = 0
+        mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
         mock_catalog_cls.return_value = mock_catalog
 
         # Fail during processing
@@ -1267,6 +1271,7 @@ class TestDataWriterWrite:
         mock_catalog.acquire_simple_lock.return_value = "tok"
         mock_catalog.release_simple_lock.return_value = True
         mock_catalog.reserve_rowids.return_value = 0
+        mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
         mock_catalog_cls.return_value = mock_catalog
 
         mock_simple = MagicMock()
@@ -1291,10 +1296,16 @@ class TestDataWriterWrite:
 
         dw = DataWriter("test_super", "test_org")
         arrow = _arrow_table({"x": [1]})
-        result = dw.write("user_hash", "my_table", arrow, ["x"])
+        from supertable.errors import CommitOutcome, SecondaryOutputError
+        with pytest.raises(SecondaryOutputError) as raised:
+            dw.write("user_hash", "my_table", arrow, ["x"])
 
-        # Write should still succeed
-        assert result is not None
+        # The primary commit is explicit; the caller must repair the output,
+        # not repeat the append or mistake it for an unpublished write.
+        assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
+        assert raised.value.snapshot_path == "ns.json"
+        assert raised.value.failed_outputs
+        mock_catalog.commit_leaf_and_bump_root.assert_called_once()
 
     @patch("supertable.data_writer.MonitoringWriter")
     @patch("supertable.data_writer.MirrorFormats")
@@ -1330,7 +1341,8 @@ class TestDataWriterWrite:
         mock_catalog.acquire_simple_lock.return_value = "tok"
         mock_catalog.release_simple_lock.return_value = True
         mock_catalog.reserve_rowids.return_value = 0
-        # set_leaf_payload_cas fails → fallback to set_leaf_path_cas
+        mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
+        # Legacy CAS methods are armed to fail if the atomic path wrongly uses them.
         mock_catalog.set_leaf_payload_cas.side_effect = Exception("not supported")
         mock_catalog_cls.return_value = mock_catalog
 
@@ -1354,7 +1366,9 @@ class TestDataWriterWrite:
         result = dw.write("user_hash", "my_table", arrow, ["x"])
 
         assert result is not None
-        mock_catalog.set_leaf_path_cas.assert_called_once()
+        mock_catalog.commit_leaf_and_bump_root.assert_called_once()
+        mock_catalog.set_leaf_payload_cas.assert_not_called()
+        mock_catalog.set_leaf_path_cas.assert_not_called()
 
     @patch("supertable.data_writer.MonitoringWriter")
     @patch("supertable.data_writer.MirrorFormats")
@@ -1390,6 +1404,7 @@ class TestDataWriterWrite:
         mock_catalog.acquire_simple_lock.return_value = "tok"
         mock_catalog.release_simple_lock.return_value = True
         mock_catalog.reserve_rowids.return_value = 0
+        mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
         mock_catalog_cls.return_value = mock_catalog
 
         mock_simple = MagicMock()
