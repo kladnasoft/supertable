@@ -1640,6 +1640,7 @@ class TestDuckDBEngine:
         try:
             fake_con = MagicMock()
             mock_duckdb.connect.return_value = fake_con
+            mock_duckdb.Error = duckdb.Error
             mock_init.side_effect = RuntimeError("init failed")
 
             parser = MagicMock()

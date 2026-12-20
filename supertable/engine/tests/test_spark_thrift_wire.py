@@ -40,7 +40,7 @@ spark = import_module("supertable.engine.spark_thrift")
 executor_mod = import_module("supertable.engine.executor")
 
 OK = T.TStatus(statusCode=T.TStatusCode.SUCCESS_STATUS)
-USER_SQL = "SELECT v FROM t"
+USER_SQL = "SELECT 1"
 
 _TYPED_COLUMNS = {
     T.TTypeId.BOOLEAN_TYPE: ("boolVal", T.TBoolColumn, False),

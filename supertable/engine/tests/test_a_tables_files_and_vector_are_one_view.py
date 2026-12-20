@@ -485,9 +485,12 @@ def test_a_missing_part_of_the_vector_stops_the_read(lake):
     """Nothing is passed over: a table read without a part of its vector
     brings back the rows that part deleted."""
     engine, con = _engine(lake, cache=ec.TombstoneCache(0))
-    with pytest.raises(Exception, match="dv-gone"):
+    with pytest.raises(Exception) as raised:
         _rows(_stream(engine, lake, "SELECT id FROM emp",
                       vector=[lake.parts[0], str(lake.tmp / "dv-gone.parquet")]))
+    assert "emp" in str(raised.value)
+    # Setup errors deliberately do not disclose a snapshot's physical path.
+    assert "dv-gone" not in str(raised.value)
     assert _views(con) == []
 
 
