@@ -245,6 +245,25 @@ class CommitOutcome(str, Enum):
     UNKNOWN = "unknown"
 
 
+class SecondaryOutputError(RuntimeError):
+    """The primary snapshot is published, but one or more outputs failed."""
+
+    def __init__(self, organization, super_name, simple_name, snapshot_path,
+                 operation_id, failed_outputs):
+        self.organization = organization
+        self.super_name = super_name
+        self.simple_name = simple_name
+        self.snapshot_path = snapshot_path
+        self.supertable_operation_id = operation_id
+        self.failed_outputs = failed_outputs
+        self.supertable_commit = CommitOutcome.PUBLISHED
+        names = ", ".join(sorted(failed_outputs)) or "unknown"
+        super().__init__(
+            f"Primary snapshot {snapshot_path} is published; secondary output(s) "
+            f"failed: {names}. Repair the outputs from this snapshot; do not append again."
+        )
+
+
 def commit_outcome(error: BaseException) -> CommitOutcome | None:
     """Return the outcome attached to a failure that reached publication."""
     if isinstance(error, CommitOutcomeUnknownError):
@@ -262,6 +281,7 @@ __all__ = [
     "SnapshotSupersededError",
     "CommitOutcomeUnknownError",
     "OperationReceiptError",
+    "SecondaryOutputError",
     "CommitOutcome",
     "commit_outcome",
     "RowIdCounterUnstableError",

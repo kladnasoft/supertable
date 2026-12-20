@@ -31,6 +31,7 @@ from supertable.errors import (
     OperationReceiptError,
     RowIdCounterUnstableError,
     RowsWithoutRowIdError,
+    SecondaryOutputError,
     SnapshotSupersededError,
     SuperTableNotFoundError,
     TableNotFoundError,
@@ -48,6 +49,7 @@ from supertable.simple_table import (
     schema_is_of_the_files,
 )
 from supertable.utils.helper import columns_read_as_one, fold_column_name
+from supertable.utils.diagnostic_redaction import redact_text
 from supertable.legacy_columns import is_suffixed_system_column, names_need_attention, warn_legacy_share_columns, warn_legacy_writer
 from supertable.utils.schema import (
     frame_as_arrow,
@@ -118,7 +120,7 @@ from supertable.processing import (
 from supertable.rbac.access_control import check_write_access  # noqa: F401
 from supertable.odata import row_identity
 from supertable.redis_catalog import LeafPayloadNotStorable, RedisCatalog
-from supertable.mirroring.mirror_formats import MirrorFormats
+from supertable.mirroring.mirror_formats import FormatMirror, MirrorFormats
 from supertable.audit import emit as _audit_emit, EventCategory, Actions, Severity, make_detail
 
 
@@ -1376,10 +1378,41 @@ class DataWriter:
             path, held = previous, None
         return None
 
+    def _output_failure(self, simple_name, snapshot_path, operation_id, failures):
+        org, sup = self.super_table.organization, self.super_table.super_name
+        safe = {str(name): redact_text(error) for name, error in failures.items()}
+        try:
+            key = RK.meta_output_repair(org, sup, simple_name, operation_id, snapshot_path)
+            self.catalog.r.set(key, json.dumps({
+                "operation_id": operation_id,
+                "snapshot_path": snapshot_path,
+                "failed_outputs": safe,
+                "recorded_at_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
+            }, ensure_ascii=False, allow_nan=False))
+        except Exception as error:
+            safe["repair_marker"] = redact_text(error)
+        return SecondaryOutputError(
+            org, sup, simple_name, snapshot_path, operation_id, safe,
+        )
+
+    def _clear_output_repairs(self, simple_name):
+        org, sup = self.super_table.organization, self.super_table.super_name
+        pattern = RK.meta_output_repair_prefix(org, sup, simple_name) + "*"
+        batch = []
+        for key in self.catalog.r.scan_iter(match=pattern, count=100):
+            batch.append(key)
+            if len(batch) == 100:
+                self.catalog.r.delete(*batch)
+                batch.clear()
+        if batch:
+            self.catalog.r.delete(*batch)
+
     def _sync_snapshot_outputs(self, simple_name, snapshot, footers, lp, *, tidy=False,
-                               store_schema=True, token=None, snapshot_path=None):
-        """Refresh secondary outputs while holding the table lock."""
+                               store_schema=True, token=None, snapshot_path=None,
+                               operation_id=None):
+        """Refresh every secondary output, or report the authoritative snapshot."""
         enabled = None
+        failures = {}
         if store_schema:
             org, sup = self.super_table.organization, self.super_table.super_name
             schema = snapshot.get("schema", {})
@@ -1401,19 +1434,29 @@ class DataWriter:
                     self.catalog.r.set(RK.schema(org, sup, simple_name), schema_json)
                     self.catalog.r.sadd(RK.meta_table_names(org, sup), simple_name)
             except Exception as error:
-                logger.error(lp(f"schema/table_names refresh failed after publication: {error}"))
+                failures["schema"] = error
 
         options = {"mirrors": enabled} if enabled is not None else {}
         if token and snapshot_path:
             options["publication"] = (self.catalog, token, snapshot_path)
         if tidy:
             options["tidy"] = True
-        MirrorFormats.mirror_if_enabled(
-            super_table=self.super_table, table_name=simple_name,
-            simple_snapshot=snapshot, footers=footers, **options,
-        )
+        try:
+            MirrorFormats.mirror_if_enabled(
+                super_table=self.super_table, table_name=simple_name,
+                simple_snapshot=snapshot, footers=footers, **options,
+            )
+        except Exception as error:
+            # The dispatcher can report the configured format set; this marker
+            # names the output family even when the failure is format-specific.
+            format_names = set(FormatMirror.normalize(enabled or []))
+            failures.update({name: error for name in format_names} or {"mirrors": error})
 
-    def _recover_snapshot_outputs(self, simple_name, footers, lp, *, tidy=False):
+        if failures:
+            raise self._output_failure(simple_name, snapshot_path, operation_id, failures)
+        self._clear_output_repairs(simple_name)
+
+    def _recover_snapshot_outputs(self, simple_name, footers, lp, *, tidy=False, operation_id=None):
         """Recover a published write's outputs from the latest fenced snapshot."""
         org, sup = self.super_table.organization, self.super_table.super_name
         token = uuid.uuid4().hex
@@ -1427,6 +1470,7 @@ class DataWriter:
             leaf = self.catalog.get_own_leaf(org, sup, simple_name)
             if leaf is None:
                 # The table was dropped after publication. It owns no outputs now.
+                self._clear_output_repairs(simple_name)
                 return
             snapshot = leaf.get("payload")
             if isinstance(snapshot, dict) and isinstance(snapshot.get("snapshot"), dict):
@@ -1438,7 +1482,8 @@ class DataWriter:
             if not self.catalog.verify_simple_lock(org, sup, simple_name, token):
                 raise LockLostError(org, sup, simple_name)
             self._sync_snapshot_outputs(simple_name, snapshot, footers, lp, tidy=tidy,
-                                        token=token, snapshot_path=leaf["path"])
+                                        token=token, snapshot_path=leaf["path"],
+                                        operation_id=operation_id)
         finally:
             # An interruption (Ctrl-C) that stops the release before it has run
             # to its end leaves the lock renewed for as long as the process
@@ -3409,12 +3454,20 @@ class DataWriter:
 
                 try:
                     if without_the_lock:
-                        self._recover_snapshot_outputs(simple_name, footer_md_cache, lp)
+                        self._recover_snapshot_outputs(
+                            simple_name, footer_md_cache, lp, operation_id=progress.operation_id,
+                        )
                     else:
                         self._sync_snapshot_outputs(simple_name, new_snapshot_dict, footer_md_cache, lp,
-                                                    token=token, snapshot_path=new_snapshot_path)
+                                                    token=token, snapshot_path=new_snapshot_path,
+                                                    operation_id=progress.operation_id)
+                except SecondaryOutputError:
+                    raise
                 except Exception as error:
-                    logger.error(lp(f"mirroring failed after publication: {error}"))
+                    raise self._output_failure(
+                        simple_name, new_snapshot_path, progress.operation_id,
+                        {"recovery": error},
+                    ) from error
                 mark("mirror")
 
                 # Prepare monitoring payload (NOT writing, only enqueue later)
@@ -4122,13 +4175,22 @@ class DataWriter:
 
                 try:
                     if without_the_lock:
-                        self._recover_snapshot_outputs(simple_name, footer_md_cache, lp, tidy=True)
+                        self._recover_snapshot_outputs(
+                            simple_name, footer_md_cache, lp, tidy=True,
+                            operation_id=progress.operation_id,
+                        )
                     else:
                         self._sync_snapshot_outputs(simple_name, new_snapshot_dict, footer_md_cache,
                                                     lp, tidy=True, store_schema=False,
-                                                    token=token, snapshot_path=new_snapshot_path)
+                                                    token=token, snapshot_path=new_snapshot_path,
+                                                    operation_id=progress.operation_id)
+                except SecondaryOutputError:
+                    raise
                 except Exception as error:
-                    logger.error(lp(f"mirroring failed after publication: {error}"))
+                    raise self._output_failure(
+                        simple_name, new_snapshot_path, progress.operation_id,
+                        {"recovery": error},
+                    ) from error
                 mark("mirror")
 
                 # --- Final stats payload -----------------------------------------

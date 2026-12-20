@@ -523,6 +523,15 @@ def meta_operation_receipt(org: str, sup: str, simple: str, operation_id: str) -
     return f"{meta_root(org, sup)}:operations:{_safe('simple', simple)}:receipt:{_safe('operation_id', operation_id)}"
 
 
+def meta_output_repair_prefix(org: str, sup: str, simple: str) -> str:
+    return f"{meta_root(org, sup)}:operations:{_safe('simple', simple)}:output-repair:"
+
+
+def meta_output_repair(org: str, sup: str, simple: str, operation_id: str, snapshot_path: str) -> str:
+    digest = hashlib.sha256(f"{operation_id}\n{snapshot_path}".encode("utf-8")).hexdigest()[:24]
+    return meta_output_repair_prefix(org, sup, simple) + digest
+
+
 def meta_namespace_deletion_intent(org: str, sup: str) -> str:
     """Tombstone marking a supertable as being deleted (STRING).
 
