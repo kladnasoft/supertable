@@ -16,9 +16,9 @@ root = catalog.get_root("acme", "sales")
 leaf = catalog.get_leaf("acme", "sales", "orders")
 ```
 
-The main connector reads host, port, database, password, SSL, and Sentinel settings from the imported settings object. It shares clients through a process-local configuration-keyed cache. `close_all_redis_clients()` clears the cache, disconnects pools, and closes clients. Responses are always decoded to text.
+The main connector reads host, port, database, username, password, SSL, URL, and Sentinel settings from the imported settings object. It shares clients through a process-local configuration-keyed cache. `close_all_redis_clients()` clears the cache, disconnects pools, and closes clients. Responses are always decoded to text.
 
-`RedisOptions` derives connection attributes in `__post_init__`; its host and similar fields are not constructor override arguments. It forces `decode_responses=True` and `sentinel_strict=True`. The main connector does not consume the URL or username settings. See [configuration](02_configuration.md) for the distinction between declared settings and connector behavior.
+`RedisOptions` derives connection attributes in `__post_init__`; its host and similar fields are not constructor override arguments. A nonempty `SUPERTABLE_REDIS_URL` accepts `redis://` or `rediss://`; its host, port, database, username, and password override the split settings where present, and the scheme selects whether TLS is enabled. URL credentials are percent-decoded, and a username without a password is dropped. The connector does not use `SUPERTABLE_REFLECTION_REDIS_URL`. It forces `decode_responses=True` and `sentinel_strict=True`, independently of the declared strict setting. See [configuration](02_configuration.md) for the complete connection rules.
 
 With Sentinel enabled and at least one parsed `host:port`, the connector discovers the configured master and retries `PING` for roughly three seconds. Discovery failure raises under the forced strict mode. Enabling Sentinel without any parsed hosts falls back to the direct connection. The Sentinel construction branch does not pass the direct connection's SSL flag.
 
