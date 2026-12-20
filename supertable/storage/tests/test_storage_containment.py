@@ -1,6 +1,7 @@
 """S3: direct storage calls must enforce their physical containment policy."""
 
 import pytest
+from types import SimpleNamespace
 
 from supertable.storage.local_storage import LocalStorage
 from supertable.storage.storage_interface import StorageInterface
@@ -9,6 +10,14 @@ from supertable.storage.s3_storage import S3Storage
 from supertable.storage.minio_storage import MinioStorage
 from supertable.storage.azure_storage import AzureBlobStorage
 from supertable.storage.gcp_storage import GCSStorage
+
+
+@pytest.fixture(autouse=True)
+def _no_global_allowed_roots(monkeypatch):
+    monkeypatch.setattr(
+        "supertable.storage.local_storage.settings",
+        SimpleNamespace(SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES=""),
+    )
 
 
 @pytest.mark.parametrize("key", [
