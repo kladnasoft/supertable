@@ -520,9 +520,9 @@ end
 if redis.call('GET', KEYS[2]) ~= ARGV[1] or claimant(KEYS[7], ARGV[2]) ~= ARGV[1] then
   return 0
 end
-if #KEYS > 8 then
-  redis.call('DEL', unpack(KEYS, 9))
-  redis.call('ZREM', KEYS[6], unpack(KEYS, 9))
+if #KEYS > 10 then
+  redis.call('DEL', unpack(KEYS, 11))
+  redis.call('ZREM', KEYS[6], unpack(KEYS, 11))
 end
 if redis.call('ZCARD', KEYS[6]) > 0 then return 2 end
 if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
@@ -530,6 +530,8 @@ local retired = retiring(KEYS[3])
 redis.call('DEL', unpack(KEYS, 2, 6))
 remember(KEYS[8], retired)
 redis.call('HDEL', KEYS[7], ARGV[2])
+redis.call('DEL', KEYS[9])
+redis.call('SREM', KEYS[10], ARGV[2])
 return 1
 """
     _LUA_DELETE_UNOWNED_TABLE = _LUA_STORAGE_CLAIMS + _LUA_RETIRED_LEAF + """
@@ -539,6 +541,8 @@ end
 local retired = retiring(KEYS[5])
 redis.call('DEL', unpack(KEYS, 3, 8))
 remember(KEYS[9], retired)
+redis.call('DEL', KEYS[10])
+redis.call('SREM', KEYS[11], ARGV[1])
 return 1
 """
     # KEYS: claims, lake intent.  ARGV: token, a new intent, life.
@@ -3821,7 +3825,9 @@ return 0
             generations: List[Any] = []
             while True:
                 reply = self._claim_script(self._LUA_DELETE_OWNED_TABLE)(
-                    keys=[*keys, workers, RK.retired_leaf(org, keys[2]), *generations], args=[lock_token, simple])
+                    keys=[*keys, workers, RK.retired_leaf(org, keys[2]),
+                          RK.schema(org, sup, simple), RK.meta_table_names(org, sup), *generations],
+                    args=[lock_token, simple])
                 if reply == 1:
                     self._storage_claim_is_gone(org, sup, simple, lock_token)
                     return True
@@ -3836,7 +3842,9 @@ return 0
                     raise redis.ResponseError("Parquet generation index contains another table's key")
         try:
             reply = self._claim_script(self._LUA_DELETE_UNOWNED_TABLE)(
-                keys=[workers, RK.meta_namespace_deletion_intent(org, sup), *keys, RK.retired_leaf(org, keys[2])],
+                keys=[workers, RK.meta_namespace_deletion_intent(org, sup), *keys,
+                      RK.retired_leaf(org, keys[2]), RK.schema(org, sup, simple),
+                      RK.meta_table_names(org, sup)],
                 args=[simple])
             if reply != 1:
                 raise DeletionInProgressError(org, sup, simple)
