@@ -35,7 +35,8 @@ coverage.xml
 *.sublime-project
 *.sublime-workspace
 
-# Virtual environments
+# Virtual environments and local credentials
+.env
 .env/
 .venv-test
 .venv-testpypi

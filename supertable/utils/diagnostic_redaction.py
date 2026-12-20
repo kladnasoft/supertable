@@ -14,7 +14,28 @@ verbatim.
 
 from __future__ import annotations
 
+import re
+
 _MAX_TYPE_NAME = 64
+_MAX_DIAGNOSTIC_CHARS = 16_000
+_REDACTED = "<redacted>"
+_SENSITIVE_ASSIGNMENT = re.compile(
+    r"(?i)(\b[a-z0-9_.-]*(?:secret|password|passwd|access[._-]?key|"
+    r"session[._-]?token|api[._-]?key|authorization|credential|bearer)"
+    r"[a-z0-9_.-]*\b\s*=\s*)(\"[^\"]*\"|'[^']*'|[^\s;,&]+)"
+)
+
+
+def redact_text(value) -> str:
+    """Return bounded diagnostic text with credential assignments masked."""
+    try:
+        text = str(value)
+        text = _SENSITIVE_ASSIGNMENT.sub(lambda match: match.group(1) + _REDACTED, text)
+        if len(text) > _MAX_DIAGNOSTIC_CHARS:
+            return text[:_MAX_DIAGNOSTIC_CHARS] + "…<truncated>"
+        return text
+    except Exception:  # noqa: BLE001 - diagnostics must fail closed
+        return "<redaction failed>"
 
 
 def safe_exception_type(exc: BaseException) -> str:

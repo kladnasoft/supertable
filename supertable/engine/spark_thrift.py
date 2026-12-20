@@ -21,6 +21,7 @@ from supertable.query_plan_manager import QueryPlanManager
 from supertable.utils.sql_parser import SQLParser
 from supertable.data_classes import Reflection, RbacViewDef, has_row_filter_or_exclusions
 from supertable.redis_catalog import RedisCatalog
+from supertable.utils.diagnostic_redaction import redact_text
 
 from supertable.engine.engine_common import (
     quote_if_needed,
@@ -644,6 +645,10 @@ def _configure_spark_s3(cursor, cluster: Optional[Dict] = None) -> None:
     if secret_key:
         settings.append(("spark.hadoop.fs.s3a.secret.key", secret_key))
 
+    session_token = _cluster.get("s3_session_token")
+    if session_token:
+        settings.append(("spark.hadoop.fs.s3a.session.token", session_token))
+
     region = _cluster.get("s3_region")
     if region:
         settings.append(("spark.hadoop.fs.s3a.endpoint.region", region))
@@ -665,10 +670,10 @@ def _configure_spark_s3(cursor, cluster: Optional[Dict] = None) -> None:
     for key, value in settings:
         try:
             sql = f"SET {key}={value}"
-            logger.debug(f"[spark.thrift] {sql}")
+            logger.debug("[spark.thrift] %s", redact_text(sql))
             cursor.execute(sql)
         except Exception as e:
-            logger.debug(f"[spark.thrift] SET {key} failed: {e}")
+            logger.debug("[spark.thrift] SET %s failed: %s", key, redact_text(e))
 
 
 def _thrift_socket(conn):
