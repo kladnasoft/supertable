@@ -463,32 +463,30 @@ def _read_parquet_schema(storage, original_path: str):
         abstraction exposes no range read), but only once per table.
     """
     if not original_path:
-        return None
+        raise RuntimeError("A Parquet footer is required to establish timestamp types")
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
-    except Exception:
-        return None
+    except Exception as error:
+        raise RuntimeError("Parquet footer support is unavailable") from error
 
     s3a = _to_s3a_path(original_path)
     if not s3a.startswith("s3a://"):
         # Local filesystem path: pyarrow reads only the footer from the path.
         try:
-            if os.path.isfile(original_path):
-                return pq.read_schema(original_path)
-        except Exception:
-            return None
-        return None
+            return pq.read_schema(original_path)
+        except Exception as error:
+            raise RuntimeError("Could not read the local Parquet footer") from error
 
     if storage is None:
-        return None
+        raise RuntimeError("Object-store footer reads require storage")
     # s3a://bucket/full_key  →  bucket + object key (key already includes any
     # base_prefix).  ``storage.read_bytes`` re-applies base_prefix and uses its
     # own bucket, so strip base_prefix from the key here to avoid doubling it.
     rest = s3a[len("s3a://"):]
     _bucket, _, full_key = rest.partition("/")
     if not full_key:
-        return None
+        raise RuntimeError("The object-store footer path has no key")
     base = (getattr(storage, "base_prefix", "") or "").strip("/")
     rel_key = full_key
     if base and full_key.startswith(base + "/"):
@@ -496,8 +494,8 @@ def _read_parquet_schema(storage, original_path: str):
     try:
         data = storage.read_bytes(rel_key)
         return pq.read_schema(pa.BufferReader(data))
-    except Exception:
-        return None
+    except Exception as error:
+        raise RuntimeError("Could not read the object-store Parquet footer") from error
 
 
 def _parquet_timestamp_units(storage, original_path: str) -> Optional[Dict[str, str]]:
@@ -509,7 +507,7 @@ def _parquet_timestamp_units(storage, original_path: str) -> Optional[Dict[str, 
     """
     schema = _read_parquet_schema(storage, original_path)
     if schema is None:
-        return None
+        raise RuntimeError("Parquet footer metadata is unavailable")
     try:
         import pyarrow.types as patypes
         units: Dict[str, str] = {}
@@ -518,8 +516,8 @@ def _parquet_timestamp_units(storage, original_path: str) -> Optional[Dict[str, 
             if patypes.is_timestamp(field.type):
                 units[field.name] = getattr(field.type, "unit", "us") or "us"
         return units
-    except Exception:
-        return None
+    except Exception as error:
+        raise RuntimeError("Could not interpret Parquet timestamp footer metadata") from error
 
 
 def _ts_to_timestamp_expr(col_name: str, unit: str) -> str:
@@ -562,7 +560,7 @@ def _build_tscast_select(desc_rows, ts_units: Optional[Dict[str, str]]):
     Returns ``(select_parts, cast_cols)``.
     """
     if ts_units is None:
-        ts_units = {"__timestamp__": "ns"}
+        raise RuntimeError("Spark timestamp metadata is unavailable; refusing to guess")
     select_parts: List[str] = []
     cast_cols: List[str] = []
     for row in desc_rows or []:
@@ -986,7 +984,10 @@ class SparkThriftExecutor:
                 try:
                     cursor.execute(f"SET {_tw_key}={_tw_val}")
                 except Exception as _tw_err:
-                    logger.debug(f"{log_prefix}[spark.thrift] SET {_tw_key} failed (non-fatal): {redact_text(_tw_err)}")
+                    raise RuntimeError(
+                        f"Spark required timestamp setting {_tw_key} failed: "
+                        f"{redact_text(_tw_err)}"
+                    ) from _tw_err
 
             # 4. Register reflection tables
             snapshots_by_key = {
@@ -995,10 +996,9 @@ class SparkThriftExecutor:
             }
             table_defs = parser.get_table_tuples()
             alias_to_table_name: Dict[str, str] = {}
-            # table_name -> a representative ORIGINAL (pre-s3a) snapshot file,
-            # used to read the parquet footer once per table for type-based
-            # timestamp detection in step 4a below.
-            table_repr_file: Dict[str, str] = {}
+            # table_name -> every ORIGINAL (pre-s3a) snapshot file. Timestamp
+            # discovery is complete only when every physical footer was read.
+            table_original_files: Dict[str, List[str]] = {}
 
             for td in table_defs:
                 key = (td.super_name, td.simple_name)
@@ -1010,10 +1010,9 @@ class SparkThriftExecutor:
                     sup.super_name, sup.simple_name, sup.simple_version,
                 )
 
-                # Keep one ORIGINAL (pre-s3a) file per table for the footer read
-                # that drives type-based timestamp detection (step 4a).
-                if sup.files and table_name not in table_repr_file:
-                    table_repr_file[table_name] = sup.files[0]
+                # Keep every original path for the footer reads in step 4a.
+                if table_name not in table_original_files:
+                    table_original_files[table_name] = list(sup.files or [])
 
                 # Resolve to Spark's access form: direct s3a:// by default, or
                 # presigned URLs when SUPERTABLE_SPARK_PRESIGNED is on (handles
@@ -1060,9 +1059,18 @@ class SparkThriftExecutor:
                     desc_rows = cursor.fetchall()
 
                     if table_name not in _ts_units_cache:
-                        _ts_units_cache[table_name] = _parquet_timestamp_units(
-                            self.storage, table_repr_file.get(table_name),
-                        )
+                        merged_units: Dict[str, str] = {}
+                        for original_file in table_original_files.get(table_name, []):
+                            file_units = _parquet_timestamp_units(self.storage, original_file)
+                            for column, unit in file_units.items():
+                                previous = merged_units.get(column)
+                                if previous is not None and previous != unit:
+                                    raise RuntimeError(
+                                        f"Spark timestamp column {column!r} has different physical "
+                                        "units across files; use DuckDB for this layout"
+                                    )
+                                merged_units[column] = unit
+                        _ts_units_cache[table_name] = merged_units
                     ts_units = _ts_units_cache[table_name]
 
                     select_parts, cast_cols = _build_tscast_select(desc_rows, ts_units)
@@ -1083,13 +1091,10 @@ class SparkThriftExecutor:
                             f"{cast_cols} back to TIMESTAMP"
                         )
                 except Exception as cast_err:
-                    # Non-fatal: if DESCRIBE or the wrapper fails, the original
-                    # view stays in place.  The query may still fail with a type
-                    # mismatch, but at least we don't break the happy path.
-                    logger.debug(
-                        f"{log_prefix}[spark.thrift] timestamp wrapper "
-                        f"failed for {table_name} (non-fatal): {redact_text(cast_err)}"
-                    )
+                    raise RuntimeError(
+                        f"Spark timestamp adaptation failed for {table_name}: "
+                        f"{redact_text(cast_err)}"
+                    ) from cast_err
 
             logger.info(
                 f"{log_prefix}[spark.thrift] registered {len(alias_to_table_name)} table(s), "
@@ -1339,8 +1344,7 @@ def _spark_description(cursor, connection):
     returned as it is.
     """
     description = getattr(cursor, "description", None)
-    if not description or not any(
-            _hive_type_name(col) == "DECIMAL_TYPE" for col in description):
+    if not description:
         return description
     try:
         from TCLIService import ttypes

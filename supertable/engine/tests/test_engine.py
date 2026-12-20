@@ -1892,13 +1892,11 @@ class TestSparkTimestampCast:
         assert parts == ["`source_ts_ms`", "`transaction_created_at`"]
 
     def test_footer_unreadable_casts_only_system_col(self):
-        # ts_units None → only __timestamp__ (assumed nanos), never the heuristic.
+        # Unknown timestamp metadata now refuses the read instead of guessing.
         desc = [("__timestamp__", "bigint"), ("created_at", "bigint"),
                 ("stat_date", "bigint")]
-        parts, cast = _build_tscast_select(desc, None)
-        assert cast == ["__timestamp__"]
-        assert "`created_at`" in parts and "`stat_date`" in parts
-        assert not any("timestamp_micros(`created_at`" in p for p in parts)
+        with pytest.raises(RuntimeError, match="timestamp metadata"):
+            _build_tscast_select(desc, None)
 
     def test_non_bigint_timestamp_not_cast(self):
         # A micros __timestamp__ already reads as TIMESTAMP in Spark → not BIGINT
@@ -2028,9 +2026,10 @@ class TestSparkTimestampCast:
             storage_type="local", reflection_bytes=100, total_reflections=1,
             supers=[SuperSnapshot("s", "t", 1, [f], {"user_id", "created_at"})],
         )
-        SparkThriftExecutor(storage=MagicMock()).execute(
-            reflection, parser, MagicMock(), lambda e: None,
-        )
+        with patch("supertable.engine.spark_thrift._spark_description", return_value=None):
+            SparkThriftExecutor(storage=MagicMock()).execute(
+                reflection, parser, MagicMock(), lambda e: None,
+            )
 
         all_sql = [c[0][0] for c in fake_cursor.execute.call_args_list]
         tscast = [s for s in all_sql if "_tscast__" in s and "CREATE OR REPLACE" in s]
@@ -2072,9 +2071,10 @@ class TestSparkTimestampCast:
             storage_type="local", reflection_bytes=100, total_reflections=1,
             supers=[SuperSnapshot("s", "t", 1, [f], {"user_id", "created_at"})],
         )
-        SparkThriftExecutor(storage=MagicMock()).execute(
-            reflection, parser, MagicMock(), lambda e: None,
-        )
+        with patch("supertable.engine.spark_thrift._spark_description", return_value=None):
+            SparkThriftExecutor(storage=MagicMock()).execute(
+                reflection, parser, MagicMock(), lambda e: None,
+            )
         all_sql = [c[0][0] for c in fake_cursor.execute.call_args_list]
         assert not any("_tscast__" in s for s in all_sql), \
             f"unexpected tscast wrapper for a native micros timestamp: {all_sql}"

@@ -1,6 +1,7 @@
 """Explicit opt-in proof through a real Spark HiveServer2/Thrift session."""
 
 import os
+from datetime import datetime
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -81,3 +82,16 @@ def test_thrift_nested_result_is_refused_rather_than_returned_as_text(tmp_path):
     _write(path, {"id": [1], "__rowid__": [1], "__timestamp__": [0]})
     with pytest.raises(UnsupportedSparkResultType, match="cannot preserve"):
         _execute([path], "SELECT [id] AS nested FROM t")
+
+
+def test_thrift_nanosecond_timestamps_return_as_timestamps(tmp_path):
+    path = str(tmp_path / "nanos.parquet")
+    _write(path, {
+        "event_ts": pa.array([0, 1000], type=pa.timestamp("ns")),
+        "__rowid__": [1, 2], "__timestamp__": pa.array([0, 0], type=pa.timestamp("ns")),
+    })
+    frame = _execute([path], "SELECT event_ts FROM t ORDER BY event_ts")
+    assert frame.rows() == [
+        (datetime(1970, 1, 1),),
+        (datetime(1970, 1, 1, 0, 0, 0, 1),),
+    ]
