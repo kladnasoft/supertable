@@ -568,6 +568,13 @@ def _outcome(do):
         return ("raised", type(error).__name__, str(error))
 
 
+def _same_outcome(was, now):
+    """Compare outcome kinds; Redis error text includes per-script locations."""
+    if was[:2] == now[:2] == ("raised", "ResponseError"):
+        return
+    assert now == was
+
+
 @pytest.fixture
 def two_lakes(catalog):
     """Two lakes of this test's own, in the same state: one for the three
@@ -590,6 +597,7 @@ def test_one_script_leaves_what_the_three_calls_leave(catalog, two_lakes, leaf, 
             if value is not None:
                 client.set(key, value)
     was_lake, now_lake = two_lakes
+    before_now = {key: client.get(key) for key in _lake_keys(now_lake)}
 
     for step in range(2):       # the second commit meets what the first one left
         was = _outcome(lambda: _publish_in_three_calls(
@@ -597,10 +605,14 @@ def test_one_script_leaves_what_the_three_calls_leave(catalog, two_lakes, leaf, 
         now = _outcome(lambda: catalog.commit_leaf_and_bump_root(
             ORG, now_lake, "t", snapshot, f"s{step}.json", now_ms=NOW + step, lock_token=TOKEN))
 
-        assert now == was
-        assert now[0] == "returned"
-        for was_key, now_key in zip(_lake_keys(was_lake)[:2], _lake_keys(now_lake)[:2]):
-            assert client.get(now_key) == client.get(was_key), "byte for byte"
+        _same_outcome(was, now)
+        if root in {"a root whose version is text", "a root that is a list", "text that is not JSON"}:
+            assert now[:2] == was[:2] == ("raised", "ResponseError")
+            assert {key: client.get(key) for key in before_now} == before_now
+        else:
+            assert now[0] == "returned"
+            for was_key, now_key in zip(_lake_keys(was_lake)[:2], _lake_keys(now_lake)[:2]):
+                assert client.get(now_key) == client.get(was_key), "byte for byte"
 
 
 @pytest.mark.parametrize("held_by", [None, "ffffffffffffffffffffffffffffffff", TOKEN + "0", ""],
@@ -974,6 +986,7 @@ def test_without_payload_one_script_leaves_what_the_three_calls_leave(catalog, t
     for lake in two_lakes:
         _put(client, lake, LEAVES_BEFORE[leaf], ROOTS_BEFORE[root])
     was_lake, now_lake = two_lakes
+    before_now = {key: client.get(key) for key in _lake_keys(now_lake)}
 
     def in_three_calls():
         if catalog.verify_simple_lock(ORG, was_lake, "t", TOKEN) is False:
@@ -986,10 +999,15 @@ def test_without_payload_one_script_leaves_what_the_three_calls_leave(catalog, t
         ORG, now_lake, "t", {"ratio": float("nan")}, PATH, now_ms=NOW, lock_token=TOKEN,
         path_only=True, expected_version=VERSIONS_BEFORE[leaf]))
 
-    assert now == was and now[0] == "returned"
-    for was_key, now_key in zip(_lake_keys(was_lake)[:2], _lake_keys(now_lake)[:2]):
-        assert client.get(now_key) == client.get(was_key), "byte for byte"
-    assert "payload" not in json.loads(client.get(_lake_keys(now_lake)[0]))
+    _same_outcome(was, now)
+    if root == "text that is not JSON":
+        assert now[:2] == was[:2] == ("raised", "ResponseError")
+        assert {key: client.get(key) for key in before_now} == before_now
+    else:
+        assert now[0] == "returned"
+        for was_key, now_key in zip(_lake_keys(was_lake)[:2], _lake_keys(now_lake)[:2]):
+            assert client.get(now_key) == client.get(was_key), "byte for byte"
+        assert "payload" not in json.loads(client.get(_lake_keys(now_lake)[0]))
 
 
 def test_a_lock_given_up_is_released_and_a_redis_out_of_reach_is_told_from_a_lock_that_was_gone(

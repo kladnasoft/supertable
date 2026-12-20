@@ -686,29 +686,143 @@ return new_version
 local key = KEYS[1]
 local now_ms = tonumber(ARGV[1])
 
-local cur = redis.call('GET', key)
-local doc = nil
-local old_version = -1
-if cur then
-  local ok, obj = pcall(cjson.decode, cur)
-  if ok and type(obj) == 'table' then
-    doc = obj
-    local v = tonumber(obj['version'])
-    if v then
-      old_version = v
+local function skip_ws(raw, at)
+  while at <= #raw do
+    local b = string.byte(raw, at)
+    if b ~= 32 and b ~= 9 and b ~= 10 and b ~= 13 then break end
+    at = at + 1
+  end
+  return at
+end
+
+local function string_end(raw, at)
+  at = at + 1
+  while at <= #raw do
+    local b = string.byte(raw, at)
+    if b == 92 then
+      at = at + 2
+    elseif b == 34 then
+      return at + 1
+    else
+      at = at + 1
+    end
+  end
+  error('unterminated JSON string')
+end
+
+local function value_end(raw, at)
+  local first = string.sub(raw, at, at)
+  if first == '"' then return string_end(raw, at) end
+  if first == '{' or first == '[' then
+    local stack = {}
+    if first == '{' then stack[1] = '}' else stack[1] = ']' end
+    at = at + 1
+    while at <= #raw do
+      local ch = string.sub(raw, at, at)
+      if ch == '"' then
+        at = string_end(raw, at)
+      elseif ch == '{' or ch == '[' then
+        if ch == '{' then stack[#stack + 1] = '}' else stack[#stack + 1] = ']' end
+        at = at + 1
+      elseif ch == '}' or ch == ']' then
+        if stack[#stack] ~= ch then error('mismatched JSON container') end
+        stack[#stack] = nil
+        at = at + 1
+        if #stack == 0 then return at end
+      else
+        at = at + 1
+      end
+    end
+    error('unterminated JSON container')
+  end
+  while at <= #raw do
+    local ch = string.sub(raw, at, at)
+    local b = string.byte(raw, at)
+    if ch == ',' or ch == '}' or b == 32 or b == 9 or b == 10 or b == 13 then break end
+    at = at + 1
+  end
+  return at
+end
+
+local function top_level_fields(raw)
+  local fields = {}
+  local at = skip_ws(raw, 1)
+  if string.sub(raw, at, at) ~= '{' then error('root document is not an object') end
+  at = at + 1
+  while true do
+    at = skip_ws(raw, at)
+    local ch = string.sub(raw, at, at)
+    if ch == '}' then return fields, at end
+    if ch ~= '"' then error('root document has a non-string field') end
+    local after_name = string_end(raw, at)
+    local name = cjson.decode(string.sub(raw, at, after_name - 1))
+    at = skip_ws(raw, after_name)
+    if string.sub(raw, at, at) ~= ':' then error('root field has no colon') end
+    local first = skip_ws(raw, at + 1)
+    local after_value = value_end(raw, first)
+    if name == 'version' or name == 'ts' then
+      if fields[name] then error('duplicate top-level ' .. name) end
+      fields[name] = {first, after_value - 1}
+    end
+    at = skip_ws(raw, after_value)
+    ch = string.sub(raw, at, at)
+    if ch == ',' then
+      at = at + 1
+    elseif ch == '}' then
+      return fields, at
+    else
+      error('root field has no closing delimiter')
     end
   end
 end
-if doc == nil then
-  doc = {}
+
+local function replace_fields(raw, fields, closing, old_version)
+  local changes = {
+    {fields['version'][1], fields['version'][2], string.format('%.0f', old_version + 1)}
+  }
+  if fields['ts'] then
+    changes[#changes + 1] = {fields['ts'][1], fields['ts'][2], string.format('%.0f', now_ms)}
+  else
+    changes[#changes + 1] = {closing, closing - 1, ',"ts":' .. string.format('%.0f', now_ms)}
+  end
+  table.sort(changes, function(a, b) return a[1] < b[1] end)
+  local parts = {}
+  local at = 1
+  for _, change in ipairs(changes) do
+    parts[#parts + 1] = string.sub(raw, at, change[1] - 1)
+    parts[#parts + 1] = change[3]
+    at = change[2] + 1
+  end
+  parts[#parts + 1] = string.sub(raw, at)
+  return table.concat(parts)
 end
--- Merge, never replace: the root document also carries flags written by
--- update_root_flags (read_only / cloned_from / clone_type / clone_ts /
--- replica_tables) which _resolve_replica_info and the RBAC read-only guard
--- read back.  Re-encoding only {version, ts} would drop them on every write.
+
+local cur = redis.call('GET', key)
+local doc = nil
+local old_version = -1
+local new_val = nil
+if cur and cur ~= '' then
+  local ok, obj = pcall(cjson.decode, cur)
+  if not ok or type(obj) ~= 'table' then error('root document is not valid JSON') end
+  local fields, closing = top_level_fields(cur)
+  if skip_ws(cur, closing + 1) <= #cur then error('content follows the root document') end
+  if not fields['version'] then error('root document has no top-level version') end
+  local version_text = string.sub(cur, fields['version'][1], fields['version'][2])
+  if not string.match(version_text, '^%d+$') then error('root version is not an integer') end
+  local v = tonumber(version_text)
+  if not v or v >= 9007199254740992 then error('root version exceeds exact increment range') end
+  old_version = v
+  doc = obj
+  new_val = replace_fields(cur, fields, closing, old_version)
+else
+  doc = {}
+  new_val = '{"version":0,"ts":' .. string.format('%.0f', now_ms) .. '}'
+end
+-- Only the top-level version and timestamp are changed. Every other byte is
+-- carried from the original document, including arrays, large integers,
+-- nested duplicate fields, Unicode, and custom flags.
 doc['version'] = old_version + 1
 doc['ts'] = now_ms
-local new_val = cjson.encode(doc)
 """
     _LUA_ROOT_BUMP = _LUA_ROOT_DOCUMENT + """
 redis.call('SET', key, new_val)

@@ -143,6 +143,13 @@ def _run(function, *args, **options):
         return ("raised", type(error).__name__, str(error))
 
 
+def _same_outcome(was, now):
+    """Redis embeds script hashes/line numbers in otherwise equivalent errors."""
+    if was[:2] == now[:2] == ("raised", "ResponseError"):
+        return
+    assert now == was
+
+
 LEAVES = {
     "no leaf": None,
     "a leaf this release wrote": '{"version":41,"ts":1794000000000,"path":"x\\/y.json","payload":{"resources":[]}}',
@@ -190,19 +197,33 @@ def test_it_leaves_in_redis_what_the_three_calls_leave(twin, leaf, root):
     was_side, now_side = twin
     for one in twin:
         one.put(LEAVES[leaf], ROOTS[root])
+    before = now_side.state()
 
     was = _run(_three_calls, was_side.catalog, SNAPSHOT)
     now = _run(_one_call, now_side.catalog, SNAPSHOT)
 
-    assert now == was
-    assert now[0] == "returned" and type(now[1]) is tuple and len(now[1]) == 2
-    assert now_side.state() == was_side.state(), "byte for byte"
+    _same_outcome(was, now)
+    valid_root = root in {
+        "no root", "a root", "a root as the script writes it", "a root with flags",
+        "a root at version 0", "an empty value",
+    }
+    if valid_root:
+        assert now[0] == "returned" and type(now[1]) is tuple and len(now[1]) == 2
+    else:
+        assert now[:2] == was[:2] == ("raised", "ResponseError")
+    if valid_root:
+        assert now_side.state() == was_side.state(), "byte for byte"
+    else:
+        assert now_side.state() == before, "invalid root: no leaf or root mutation"
 
     # and the commit after it, which meets what this one left
     was = _run(_three_calls, was_side.catalog, SNAPSHOT, path="next.json", now_ms=NOW + 1)
     now = _run(_one_call, now_side.catalog, SNAPSHOT, path="next.json", now_ms=NOW + 1)
-    assert now == was
-    assert now_side.state() == was_side.state()
+    _same_outcome(was, now)
+    if valid_root:
+        assert now_side.state() == was_side.state()
+    else:
+        assert now_side.state() == before
 
 
 @pytest.mark.parametrize("payload", sorted(PAYLOADS))
@@ -472,21 +493,31 @@ def test_without_payload_it_leaves_what_the_three_calls_leave(twin, leaf, root):
     was_side, now_side = twin
     for one in twin:
         one.put(LEAVES[leaf], ROOTS[root])
+    before = now_side.state()
 
     was = _run(_three_calls_without_payload, was_side.catalog)
     now = _run(_one_call, now_side.catalog, {"ratio": float("nan")}, path_only=True)
 
-    assert now == was
-    assert now[0] == "returned" and type(now[1]) is tuple and len(now[1]) == 2
+    _same_outcome(was, now)
+    if root == "text that is not JSON":
+        assert now[:2] == was[:2] == ("raised", "ResponseError")
+    else:
+        assert now[0] == "returned" and type(now[1]) is tuple and len(now[1]) == 2
     assert now_side.trips == [("EVALSHA", COMMIT_KEYS)]
-    assert now_side.state() == was_side.state(), "byte for byte"
-    assert "payload" not in json.loads(now_side.state()[LEAF])
+    if root == "text that is not JSON":
+        assert now_side.state() == before
+    else:
+        assert now_side.state() == was_side.state(), "byte for byte"
+        assert "payload" not in json.loads(now_side.state()[LEAF])
 
     # and a commit with payload after it, which meets what this one left
     was = _run(_three_calls, was_side.catalog, SNAPSHOT, path="next.json", now_ms=NOW + 1)
     now = _run(_one_call, now_side.catalog, SNAPSHOT, path="next.json", now_ms=NOW + 1)
-    assert now == was
-    assert now_side.state() == was_side.state()
+    _same_outcome(was, now)
+    if root == "text that is not JSON":
+        assert now_side.state() == before
+    else:
+        assert now_side.state() == was_side.state()
 
 
 def test_without_payload_the_payload_is_not_looked_at(side):
