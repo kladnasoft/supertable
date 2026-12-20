@@ -109,7 +109,11 @@ def test_a_table_without_a_share_filter_is_read_whole(share):
 @pytest.mark.parametrize("no_filter", [None, ""])
 def test_a_share_that_says_it_has_no_filter_is_read_whole(share, no_filter):
     share.filtered_by(no_filter)
-    assert share.ids() == ALL_IDS
+    if no_filter is None:
+        assert share.ids() == ALL_IDS
+    else:
+        # Empty text is a malformed policy, not an unrestricted sentinel.
+        assert "share row filter is empty" in _refused(share)
 
 
 @pytest.mark.parametrize("row_filter, expected", [

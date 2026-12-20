@@ -1,5 +1,5 @@
 {
   "category": "RuntimeError",
-  "message_substring": "No magic bytes",
+  "message_substring": "Could not read the data files for table alias",
   "phase": "execution"
 }

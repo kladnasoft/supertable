@@ -296,7 +296,9 @@ def test_a_table_whose_files_agree_is_read_as_it_was(told):
     assert ids(sup, "n = -15.5") == [4]
     assert ids(sup, "n < 0.5", fullscan=True) == [1, 2, 4, 5]
     assert read(sup, "SELECT * FROM t").height == 5
-    assert told and set(told) == {()}
+    # The audited baseline's include_floats=True path tracks this Float64
+    # column even though both files agree on its physical and logical type.
+    assert told and set(told) == {("n",)}
 
 
 def test_only_the_column_the_files_differ_in_is_shown_through_an_expression(told):

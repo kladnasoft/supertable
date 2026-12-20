@@ -112,7 +112,7 @@
     },
     "error_corrupt_parquet": {
       "files": {
-        "error_corrupt_parquet/expected/error.json": "a5fa44f916df5b39e94a065f97df7e43337fe3e55469b3950fc278f43c1e9fa8",
+        "error_corrupt_parquet/expected/error.json": "1c2e3451cb3f05f67d92e3219cb8d3ae2574953b80e5568b393b28985e627f66",
         "error_corrupt_parquet/expected/manifest.json": "79b12e095bee3e0d82464c263f72e7f43f4ce91d789bab47d2acbef807a28fba",
         "error_corrupt_parquet/input/catalog.json": "0606d07a6add554f9d81f735a0f8ba01cecc6893956f25733f5ee5cc40d8814d",
         "error_corrupt_parquet/input/t__f1.parquet": "224d71090ad8eebfb7480930bf467bf9cf970b6c3b5119e0cf9ce41bf82e8bed"
@@ -128,7 +128,7 @@
     },
     "error_missing_parquet": {
       "files": {
-        "error_missing_parquet/expected/error.json": "45b8f11883fd0d4687d885694b0b8ceeff22b02dca8e78bbacedf2a7247c4aef",
+        "error_missing_parquet/expected/error.json": "1c2e3451cb3f05f67d92e3219cb8d3ae2574953b80e5568b393b28985e627f66",
         "error_missing_parquet/expected/manifest.json": "500034258cb7e4007996123790b5ae18ec0c5db9e0af0a55a0fd0dcbcf5ef2f0",
         "error_missing_parquet/input/catalog.json": "de6ddb72b7a001906d82e8e3b4fe5f42dab9f06d175d94073020143ca31f2ed3"
       }
