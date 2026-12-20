@@ -71,17 +71,18 @@ locker.extend(key, token, ttl_ms)                      # → bool
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SUPERTABLE_REDIS_URL` | — | Full connection URL (overrides split vars) |
+| `SUPERTABLE_REDIS_URL` | — | `redis://` / `rediss://`; supplied host, port, DB, and userinfo override split settings, and the scheme selects TLS |
 | `SUPERTABLE_REDIS_HOST` | `localhost` | Redis host |
 | `SUPERTABLE_REDIS_PORT` | `6379` | Redis port |
 | `SUPERTABLE_REDIS_DB` | `0` | Redis database index |
 | `SUPERTABLE_REDIS_PASSWORD` | — | Redis auth |
-| `SUPERTABLE_REDIS_DECODE_RESPONSES` | `false` | Return `str` instead of `bytes` |
 | `SUPERTABLE_REDIS_SENTINEL` | `false` | Enable Sentinel mode |
 | `SUPERTABLE_REDIS_SENTINELS` | — | Comma-separated `host:port` pairs |
 | `SUPERTABLE_REDIS_SENTINEL_MASTER` | `mymaster` | Sentinel master name |
-| `SUPERTABLE_REDIS_SENTINEL_PASSWORD` | — | Sentinel auth (falls back to `REDIS_PASSWORD`) |
-| `SUPERTABLE_REDIS_SENTINEL_STRICT` | `false` | Fail hard if Sentinel unavailable |
+| `SUPERTABLE_REDIS_SENTINEL_PASSWORD` | — | Sentinel auth; falls back to `SUPERTABLE_REDIS_PASSWORD`, and can supply the master's password in Sentinel mode |
+| `SUPERTABLE_REDIS_SENTINEL_STRICT` | ignored | The options builder always forces strict mode |
+
+Responses are always decoded to text; there is no supported `SUPERTABLE_REDIS_DECODE_RESPONSES` toggle. A username without a password is dropped. Strict Sentinel discovery is always enabled when Sentinel hosts are configured. See [Redis configuration](../../../docs/02_configuration.md) for the complete current contract.
 
 ---
 
