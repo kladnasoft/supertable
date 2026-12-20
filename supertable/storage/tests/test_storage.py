@@ -170,6 +170,16 @@ from supertable.storage import s3_storage as _s3_module
 from supertable.storage import storage_factory as _factory_module
 from dataclasses import replace as _dc_replace
 
+# If another test module imported these production modules first, their
+# from-imported exception classes still point at the real SDK. Align the test
+# doubles explicitly, and restore them before the module cache is refreshed.
+_ORIGINAL_PRODUCTION_EXCEPTIONS = {
+    _minio_module: ("S3Error", _minio_module.S3Error),
+    _s3_module: ("ClientError", _s3_module.ClientError),
+}
+_minio_module.S3Error = _FakeS3Error
+_s3_module.ClientError = _FakeClientError
+
 
 def _patch_settings(test_case, **overrides):
     """Substitute the per-module ``settings`` binding for the duration of
@@ -2450,9 +2460,10 @@ def tearDownModule():
         elif hasattr(_m, "Minio"):
             delattr(_m, "Minio")
 
-    # 3) Drop production storage modules that bound the fakes via ``from X import
-    #    Y`` so they re-import against the restored real packages on next use
-    #    (``get_storage`` imports them lazily via importlib).
+    # 3) Restore and then drop production storage modules that bound the fakes
+    #    via ``from X import Y`` so they re-import against the real packages.
+    for module, (attribute, original) in _ORIGINAL_PRODUCTION_EXCEPTIONS.items():
+        setattr(module, attribute, original)
     for name in _PRODUCTION_MODULES_TO_REFRESH:
         sys.modules.pop(name, None)
 
@@ -2492,14 +2503,14 @@ class TestRetryDoesNotTruncateTheBody(unittest.TestCase):
         return st
 
     def _redirect_once(self, sent):
-        from botocore.exceptions import ClientError
+        from supertable.storage import s3_storage as storage_module
 
         def put(**kw):
             body = kw["Body"]
             data = body.read() if hasattr(body, "read") else body
             sent.append(len(data))
             if len(sent) == 1:
-                raise ClientError(
+                raise storage_module.ClientError(
                     {"Error": {"Code": "PermanentRedirect"}}, "PutObject")
             return {"ETag": "ok"}
 
@@ -2526,7 +2537,7 @@ class TestRetryDoesNotTruncateTheBody(unittest.TestCase):
         Failing with the original error is correct; storing an empty object and
         calling it a success is what this fix exists to stop.
         """
-        from botocore.exceptions import ClientError
+        from supertable.storage import s3_storage as storage_module
 
         class NoSeek:
             def __init__(self):
@@ -2538,7 +2549,7 @@ class TestRetryDoesNotTruncateTheBody(unittest.TestCase):
 
         sent = []
         st = self._storage(self._redirect_once(sent))
-        with self.assertRaises(ClientError):
+        with self.assertRaises(storage_module.ClientError):
             st._call("put_object", Bucket="b", Key="k", Body=NoSeek())
         self.assertEqual(len(sent), 1, "it must not retry an unrewindable body")
 
