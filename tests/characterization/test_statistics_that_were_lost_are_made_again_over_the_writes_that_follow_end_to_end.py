@@ -197,3 +197,30 @@ def test_a_compaction_describes_what_is_left_and_says_so(lake):
     for _ in range(4):
         lake.append()
     assert lake.described() == lake.files() and lake.left() is None
+
+
+def test_a_failed_footer_is_left_for_later_writes_and_recovers(lake, monkeypatch):
+    failed = lake.snapshot()["resources"][0]["file"]
+    original = lake.storage.read_bytes
+
+    def failing(path):
+        if path == failed:
+            raise RuntimeError("injected transient footer failure")
+        return original(path)
+
+    lake.lose_the_statistics()
+    monkeypatch.setattr(lake.storage, "read_bytes", failing)
+    lake.append()
+    # One selected footer failed and seven were not attempted. Its own file is
+    # described, but the failed one must not be subtracted as if it were handled.
+    assert (lake.files(), lake.described(), lake.left()) == (11, 3, 8)
+    assert lake.keys() == list(range(11))
+
+    monkeypatch.setattr(lake.storage, "read_bytes", original)
+    lake.append()
+    assert (lake.described(), lake.left()) == (7, 5)
+    lake.append()
+    assert (lake.described(), lake.left()) == (11, 2)
+    lake.append()
+    assert (lake.files(), lake.described(), lake.left()) == (14, 14, None)
+    assert lake.keys() == list(range(14))

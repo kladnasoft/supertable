@@ -6184,6 +6184,7 @@ def extract_stats_rows(
         file_paths: List[str],
         profiler: Optional[Profiler] = None,
         footer_md_cache: Optional[Dict] = None,
+        outcomes: Optional[Dict[str, str]] = None,
 ) -> polars.DataFrame:
     """Read the footers of *file_paths* and return their stats rows.
 
@@ -6196,6 +6197,9 @@ def extract_stats_rows(
     already parsed in memory at write time (from the exact bytes that were
     uploaded).  When a path is present its footer is reused directly, skipping a
     full-file re-download; otherwise the footer is read back from storage.
+
+    When *outcomes* is supplied it records ``described`` or ``failed`` for every
+    attempted path. A readable file with no row groups is still ``described``.
     """
     p = profiler or get_null_profiler()
     cache = footer_md_cache or {}
@@ -6209,8 +6213,19 @@ def extract_stats_rows(
         else:
             p.add("stats_footer_cache_hit", 1)
         if md is None:
+            if outcomes is not None:
+                outcomes[path] = "failed"
             continue
-        all_rows.extend(_stats_rows_for_metadata(path, md))
+        try:
+            rows_for_file = _stats_rows_for_metadata(path, md)
+        except Exception as error:
+            logging.warning(f"[stats] failed to extract footer statistics at {path}: {error}")
+            if outcomes is not None:
+                outcomes[path] = "failed"
+            continue
+        all_rows.extend(rows_for_file)
+        if outcomes is not None:
+            outcomes[path] = "described"
     if not all_rows:
         return _empty_stats_df()
     p.add("stats_rows_extracted", len(all_rows))
@@ -6292,8 +6307,11 @@ def _rows_for_files_not_described(
             break
         take.append(path)
         taken += size
-    rows = extract_stats_rows(take, profiler=profiler)
-    return (rows if rows.height else None), len(missing) - len(take)
+    outcomes: Dict[str, str] = {}
+    rows = extract_stats_rows(take, profiler=profiler, outcomes=outcomes)
+    failed = sum(outcomes.get(path) != "described" for path in take)
+    not_attempted = len(missing) - len(take)
+    return (rows if rows.height else None), failed + not_attempted
 
 
 def build_stats_file(
