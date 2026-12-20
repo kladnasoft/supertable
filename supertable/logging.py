@@ -64,6 +64,7 @@ from starlette.responses import Response
 # ---------------------------------------------------------------------------
 
 from supertable.config.settings import settings
+from supertable.utils.diagnostic_redaction import redact_data, redact_text
 
 CORRELATION_HEADER = settings.SUPERTABLE_CORRELATION_HEADER
 
@@ -125,7 +126,7 @@ class JSONFormatter(logging.Formatter):
         if record.exc_info and record.exc_info[1]:
             doc["exception"] = self.formatException(record.exc_info)
 
-        return json.dumps(doc, default=str, ensure_ascii=False)
+        return json.dumps(redact_data(doc), default=str, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +172,7 @@ class TextFormatter(logging.Formatter):
         )
 
     def _wrap(self, color: str, text: str) -> str:
+        text = redact_text(text)
         if not self._color:
             return text
         return f"{color}{text}{self._RESET}"
@@ -202,7 +204,7 @@ class TextFormatter(logging.Formatter):
                 return self._wrap(self._YELLOW, line)
             if proxied:
                 return self._wrap(self._CYAN, line)
-            return line
+            return redact_text(line)
 
         # ── Proxy event ───────────────────────────────────────────
         if event == "proxy":
@@ -235,7 +237,7 @@ class TextFormatter(logging.Formatter):
         if event is None:
             return self._wrap(self._DIM, line)
 
-        return line
+        return redact_text(line)
 
 
 # ---------------------------------------------------------------------------

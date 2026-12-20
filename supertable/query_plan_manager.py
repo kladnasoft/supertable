@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from supertable.config.defaults import logger
 from supertable.utils.helper import generate_hash_uid
+from supertable.utils.diagnostic_redaction import redact_text
 
 try:
     from supertable.config.homedir import get_app_home
@@ -65,7 +66,7 @@ class QueryPlanManager:
         try:
             self._cleanup_old_plans(max_keep=200)
         except Exception as e:
-            logger.debug(f"Plan cleanup skipped: {e}")
+            logger.debug(f"Plan cleanup skipped: {redact_text(e)}")
 
     def generate_query_plan_filename(self, alias: str, extension: str = "json") -> str:
         """
@@ -107,7 +108,7 @@ class QueryPlanManager:
             except FileNotFoundError:
                 continue
             except Exception as e:
-                logger.debug(f"Could not delete old plan file {old_file}: {e}")
+                logger.debug(f"Could not delete old plan file {old_file}: {redact_text(e)}")
 
 
 def _extract_ts_from_filename(path: str) -> int:

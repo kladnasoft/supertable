@@ -49,7 +49,7 @@ from supertable.simple_table import (
     schema_is_of_the_files,
 )
 from supertable.utils.helper import columns_read_as_one, fold_column_name
-from supertable.utils.diagnostic_redaction import redact_text
+from supertable.utils.diagnostic_redaction import redact_data, redact_text
 from supertable.legacy_columns import is_suffixed_system_column, names_need_attention, warn_legacy_share_columns, warn_legacy_writer
 from supertable.utils.schema import (
     frame_as_arrow,
@@ -151,14 +151,11 @@ class _CommitProgress:
 
 
 def _safe_json(obj):
-    """JSON-dump helper that never raises.  Falls back to str on failure."""
+    """Serialize redacted diagnostic JSON without a raw-value fallback."""
     try:
-        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(redact_data(obj), ensure_ascii=False, separators=(",", ":"))
     except Exception:
-        try:
-            return json.dumps(str(obj), ensure_ascii=False)
-        except Exception:
-            return "{}"
+        return "{}"
 
 
 def _operation_value_type(dtype):
