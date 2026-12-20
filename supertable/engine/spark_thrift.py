@@ -1301,6 +1301,10 @@ class SparkThriftExecutor:
 #: description before the first batch, and every batch shares it; inferring
 #: per batch would let an all-NULL column in one batch disagree with a typed
 #: column in the next, and pyarrow would then refuse to build the table.
+class UnsupportedSparkResultType(RuntimeError):
+    """The Spark wire result has no lossless Arrow representation here."""
+
+
 _HIVE_TO_ARROW = {
     "BOOLEAN_TYPE": pa.bool_(),
     "TINYINT_TYPE": pa.int8(),
@@ -1381,7 +1385,13 @@ def _spark_arrow_schema(description) -> Optional[pa.Schema]:
                     f"Spark sent no precision and scale for DECIMAL column {name!r}")
             arrow_type = pa.decimal128(precision, scale)
         else:
-            arrow_type = _HIVE_TO_ARROW.get(type_name, pa.string())
+            try:
+                arrow_type = _HIVE_TO_ARROW[type_name]
+            except KeyError:
+                raise UnsupportedSparkResultType(
+                    f"Spark cannot preserve result column {name!r} of wire type "
+                    f"{type_name or 'unknown'}; use DuckDB"
+                ) from None
         fields.append(pa.field(name.split(".")[-1], arrow_type))
     return pa.schema(fields)
 

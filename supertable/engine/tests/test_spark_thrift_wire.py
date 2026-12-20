@@ -351,19 +351,26 @@ def test_result_types_arrive_as_their_own_types(hive_server):
     """A DATE failed every batch it was in, and every DECIMAL was forced to
     decimal128(38, 18), which cannot hold DECIMAL(38,0)'s 21 digits or
     DECIMAL(38,20)'s 20 decimals. ARRAY and NULL left the schema unknown."""
-    script = _Spark(TYPED, TYPED_ROWS)
-    handle = _stream(hive_server(script, "NONE"), batch_rows=100)
+    with pytest.raises(spark.UnsupportedSparkResultType, match="cannot preserve"):
+        _stream(hive_server(_Spark(TYPED, TYPED_ROWS), "NONE"), batch_rows=100)
+
+    # The same wire test still covers every lossless primitive type. ARRAY is
+    # the one unsupported field and is deliberately excluded from this read.
+    keep = [0, 1, 2, 3, 4, 6, 7]
+    columns = [TYPED[index] for index in keep]
+    values = [tuple(row[index] for index in keep) for row in TYPED_ROWS]
+    handle = _stream(hive_server(_Spark(columns, values), "NONE"), batch_rows=100)
 
     assert handle.schema == pa.schema([
         ("d", pa.date32()), ("ts", pa.timestamp("us")), ("x", pa.decimal128(10, 2)),
         ("big", pa.decimal128(38, 0)), ("frac", pa.decimal128(38, 20)),
-        ("arr", pa.string()), ("n", pa.null()), ("i", pa.int64()),
+        ("n", pa.null()), ("i", pa.int64()),
     ])
     rows = pa.Table.from_batches(list(handle.batches()), schema=handle.schema).to_pylist()
     assert rows[0] == {
         "d": date(2024, 1, 1), "ts": datetime(2024, 1, 1, 10, 0, 0, 123456),
         "x": Decimal("1.25"), "big": Decimal("123456789012345678901"),
-        "frac": Decimal("0.12345678901234567890"), "arr": "[1,2]", "n": None, "i": 7,
+        "frac": Decimal("0.12345678901234567890"), "n": None, "i": 7,
     }
     assert set(rows[1].values()) == {None}
 

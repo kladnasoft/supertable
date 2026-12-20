@@ -158,6 +158,10 @@ class Executor:
             if engine is Engine.SPARK_SQL:
                 raise PermissionError("Use DuckDB for queries with row filters or column exclusions.")
             return Engine.DUCKDB
+        if engine is not Engine.DUCKDB:
+            from supertable.engine.spark_fallback import spark_fallback_required
+            if spark_fallback_required(reflection, parser):
+                return Engine.DUCKDB
         chosen = engine if engine is not Engine.AUTO else self._auto_pick(reflection, cfg)
         if chosen is Engine.SPARK_SQL:
             from supertable.engine.float_scan import tables_needing_float_materialization
@@ -200,40 +204,51 @@ class Executor:
         duck_cfg = cfgs["lite"]
         chosen = self._choose_engine(engine, reflection, duck_cfg, parser)
 
-        # Recorded before the handle is returned: AUTO has resolved by this
-        # point, and the caller consumes batches long after this frame exits.
-        if plan_stats is not None:
-            plan_stats.add_stat({
-                "ENGINE": "spark_sql" if chosen == Engine.SPARK_SQL else "duckdb",
-            })
-
         def timer_capture(evt: str):
             timer.capture_and_reset_timing(evt)
 
+        used = "duckdb"
         if chosen == Engine.SPARK_SQL:
+            from supertable.engine.spark_thrift import UnsupportedSparkResultType
             rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
-            return self._get_spark().execute(
+            try:
+                handle = self._get_spark().execute(
+                    reflection=reflection,
+                    parser=parser,
+                    query_manager=query_manager,
+                    timer_capture=timer_capture,
+                    log_prefix=log_prefix,
+                    force=(engine == Engine.SPARK_SQL),
+                    stream_batch_rows=rows,
+                )
+                used = "spark_sql"
+            except UnsupportedSparkResultType:
+                logger.info("[engine.spark] result type cannot be preserved; retrying with DuckDB")
+                handle = self.duck_exec.stream(
+                    reflection=reflection, parser=parser, query_manager=query_manager,
+                    timer_capture=timer_capture, log_prefix=log_prefix,
+                    engine_config=duck_cfg, batch_rows=batch_rows,
+                    explain=explain, explain_options=explain_options, expose_rowid=expose_rowid,
+                )
+        else:
+            handle = self.duck_exec.stream(
                 reflection=reflection,
                 parser=parser,
                 query_manager=query_manager,
                 timer_capture=timer_capture,
                 log_prefix=log_prefix,
-                force=(engine == Engine.SPARK_SQL),
-                stream_batch_rows=rows,
+                engine_config=duck_cfg,
+                batch_rows=batch_rows,
+                explain=explain,
+                explain_options=explain_options,
+                expose_rowid=expose_rowid,
             )
 
-        return self.duck_exec.stream(
-            reflection=reflection,
-            parser=parser,
-            query_manager=query_manager,
-            timer_capture=timer_capture,
-            log_prefix=log_prefix,
-            engine_config=duck_cfg,
-            batch_rows=batch_rows,
-            explain=explain,
-            explain_options=explain_options,
-            expose_rowid=expose_rowid,
-        )
+        # Record only after the selected executor has produced a valid handle;
+        # a late type fallback must report the engine that actually served it.
+        if plan_stats is not None:
+            plan_stats.add_stat({"ENGINE": used})
+        return handle
 
     def execute(
         self,
@@ -278,17 +293,28 @@ class Executor:
             used = "duckdb"
 
         elif chosen == Engine.SPARK_SQL:
-            handle = self._get_spark().execute(
-                reflection=reflection,
-                parser=parser,
-                query_manager=query_manager,
-                timer_capture=timer_capture,
-                log_prefix=log_prefix,
-                force=(engine == Engine.SPARK_SQL),
-                stream_batch_rows=settings.SUPERTABLE_STREAM_BATCH_ROWS,
-            )
-            df = materialize(handle)
-            used = "spark_sql"
+            from supertable.engine.spark_thrift import UnsupportedSparkResultType
+            try:
+                handle = self._get_spark().execute(
+                    reflection=reflection,
+                    parser=parser,
+                    query_manager=query_manager,
+                    timer_capture=timer_capture,
+                    log_prefix=log_prefix,
+                    force=(engine == Engine.SPARK_SQL),
+                    stream_batch_rows=settings.SUPERTABLE_STREAM_BATCH_ROWS,
+                )
+                df = materialize(handle)
+                used = "spark_sql"
+            except UnsupportedSparkResultType:
+                logger.info("[engine.spark] result type cannot be preserved; retrying with DuckDB")
+                handle = self.duck_exec.stream(
+                    reflection=reflection, parser=parser, query_manager=query_manager,
+                    timer_capture=timer_capture, log_prefix=log_prefix,
+                    engine_config=duck_cfg, explain=explain, explain_options=explain_options,
+                )
+                df = materialize(handle)
+                used = "duckdb"
 
         else:
             raise ValueError(f"Unsupported engine: {engine}")

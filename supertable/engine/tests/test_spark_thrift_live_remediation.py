@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from supertable.data_classes import Reflection, SuperSnapshot, TombstoneDef
-from supertable.engine.spark_thrift import SparkThriftExecutor
+from supertable.engine.spark_thrift import SparkThriftExecutor, UnsupportedSparkResultType
 from supertable.utils.sql_parser import SQLParser
 
 
@@ -74,3 +74,10 @@ def test_thrift_schema_evolution_and_tombstone_keep_columns_aligned(tmp_path):
         vector=vector,
     )
     assert frame.rows() == [(1, "one", None), (3, None, None)]
+
+
+def test_thrift_nested_result_is_refused_rather_than_returned_as_text(tmp_path):
+    path = str(tmp_path / "nested.parquet")
+    _write(path, {"id": [1], "__rowid__": [1], "__timestamp__": [0]})
+    with pytest.raises(UnsupportedSparkResultType, match="cannot preserve"):
+        _execute([path], "SELECT [id] AS nested FROM t")
