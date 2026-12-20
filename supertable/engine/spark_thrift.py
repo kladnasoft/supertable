@@ -161,6 +161,11 @@ def _resolve_spark_file(storage, file_path: str) -> str:
 # Spark SQL helpers
 # =========================================================
 
+def _spark_identifier(name: str) -> str:
+    """Quote one complete Spark identifier, including every embedded backtick."""
+    return "`" + str(name).replace("`", "``") + "`"
+
+
 def _spark_table_name(super_name: str, simple_name: str, version: int) -> str:
     """Generate a deterministic Spark temp table name.
 
@@ -292,7 +297,7 @@ def _spark_create_rbac_view(
         select_cols = "*"
     else:
         select_cols = ", ".join(
-            f"`{c}`" for c in rbac_view_def.allowed_columns
+            _spark_identifier(c) for c in rbac_view_def.allowed_columns
         )
 
     where_sql = ""
@@ -344,7 +349,7 @@ def _spark_create_tombstone_view(
 
     user_cols = [c for c in src_cols if c not in _SPARK_SYSTEM_COLS]
     if user_cols:
-        select_cols = ", ".join(f"src.`{c}`" for c in user_cols)
+        select_cols = ", ".join(f"src.{_spark_identifier(c)}" for c in user_cols)
     else:
         # Can't introspect — fall back to SELECT * (system columns may leak).
         select_cols = "src.*"
@@ -491,7 +496,7 @@ def _ts_to_timestamp_expr(col_name: str, unit: str) -> str:
     the source unit.  Nanoseconds have no Spark timestamp type, so they are
     reduced to microseconds with integer division (``DIV 1000``) first.
     """
-    q = f"`{col_name}`"
+    q = _spark_identifier(col_name)
     if unit == "s":
         expr = f"timestamp_seconds({q})"
     elif unit == "ms":
@@ -539,7 +544,7 @@ def _build_tscast_select(desc_rows, ts_units: Optional[Dict[str, str]]):
             select_parts.append(_ts_to_timestamp_expr(col_name, ts_units[col_name]))
             cast_cols.append(col_name)
         else:
-            select_parts.append(f"`{col_name}`")
+            select_parts.append(_spark_identifier(col_name))
     return select_parts, cast_cols
 
 
