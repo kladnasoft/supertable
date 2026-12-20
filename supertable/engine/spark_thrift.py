@@ -1232,9 +1232,9 @@ class SparkThriftExecutor:
                 return handle
 
             # Buffered fallback. Executor always streams, but execute() is
-            # called directly too, so this stays — returning polars rather than
-            # pandas, which cannot hold a null inside a numeric column.
-            columns = [d[0] for d in cursor.description] if cursor.description else []
+            # called directly too, so it uses the same fail-closed type check.
+            schema = _spark_arrow_schema(_spark_description(cursor, conn))
+            columns = schema.names if schema else []
             rows = cursor.fetchall()
             result = (pl.DataFrame(rows, schema=columns, orient="row")
                       if columns else pl.DataFrame())
@@ -1350,11 +1350,27 @@ def _spark_description(cursor, connection):
         return description
     reply = client.GetResultSetMetadata(request)
     if reply.status.statusCode != ttypes.TStatusCode.SUCCESS_STATUS:
-        raise RuntimeError(
-            f"cannot read the result's column types: {reply.status.errorMessage}")
+        raise RuntimeError(redact_text(
+            f"cannot read the result's column types: {reply.status.errorMessage}"
+        ))
     filled = []
+    complex_names = (
+        ("arrayEntry", "ARRAY_TYPE"), ("mapEntry", "MAP_TYPE"),
+        ("structEntry", "STRUCT_TYPE"), ("unionEntry", "UNION_TYPE"),
+    )
     for col, meta in zip(description, reply.schema.columns):
-        entry = meta.typeDesc.types[0].primitiveEntry
+        type_entry = meta.typeDesc.types[0]
+        entry = type_entry.primitiveEntry
+        if entry is not None and getattr(entry, "type", None) is not None:
+            wire_name = ttypes.TTypeId._VALUES_TO_NAMES.get(entry.type)
+            if wire_name:
+                col = (col[0], wire_name, *col[2:])
+        else:
+            for attribute, wire_name in complex_names:
+                if getattr(type_entry, attribute, None) is not None:
+                    col = (col[0], wire_name, *col[2:])
+                    break
+
         qualifiers = (entry.typeQualifiers.qualifiers or {}
                       if entry is not None and entry.typeQualifiers else {})
         precision, scale = qualifiers.get("precision"), qualifiers.get("scale")

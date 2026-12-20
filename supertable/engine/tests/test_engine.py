@@ -1777,7 +1777,7 @@ class TestSparkThriftExecutor:
     def test_execute_flow(self, mock_rewrite, mock_view, mock_s3, mock_conn, mock_cluster):
         mock_cluster.return_value = {"cluster_id": "c1", "thrift_host": "h", "thrift_port": 10000}
         fake_cursor = MagicMock()
-        fake_cursor.description = [("col1",)]
+        fake_cursor.description = [("col1", "BIGINT_TYPE", None, None, None, None, None)]
         fake_cursor.fetchall.return_value = [(42,)]
         fake_conn = MagicMock()
         fake_conn.cursor.return_value = fake_cursor
@@ -1791,9 +1791,12 @@ class TestSparkThriftExecutor:
             supers=[SuperSnapshot("s", "t", 1, ["s3://bucket/f.parquet"], {"col"})],
         )
         captures = []
-        SparkThriftExecutor(storage=MagicMock()).execute(
-            reflection, parser, MagicMock(), lambda e: captures.append(e),
-        )
+        with patch("supertable.engine.spark_thrift._parquet_timestamp_units", return_value={}), \
+                patch("supertable.engine.spark_thrift._spark_description",
+                      side_effect=lambda cursor, _connection: cursor.description):
+            SparkThriftExecutor(storage=MagicMock()).execute(
+                reflection, parser, MagicMock(), lambda e: captures.append(e),
+            )
         assert "CONNECTING" in captures
         assert "CREATING_REFLECTION" in captures
         fake_cursor.close.assert_called_once()
@@ -1820,7 +1823,10 @@ class TestSparkThriftExecutor:
             storage_type="mock", reflection_bytes=100, total_reflections=1,
             supers=[SuperSnapshot("s", "t", 1, ["s3://bucket/key"], set())],
         )
-        SparkThriftExecutor().execute(reflection, parser, MagicMock(), lambda e: None)
+        with patch("supertable.engine.spark_thrift._parquet_timestamp_units", return_value={}), \
+                patch("supertable.engine.spark_thrift._spark_description",
+                      side_effect=lambda cursor, _connection: cursor.description):
+            SparkThriftExecutor().execute(reflection, parser, MagicMock(), lambda e: None)
         files_arg = mock_view.call_args[0][2]
         assert all(f.startswith("s3a://") for f in files_arg)
 
@@ -1940,7 +1946,8 @@ class TestSparkTimestampCast:
         assert _parquet_timestamp_units(None, p) == {"__timestamp__": "ns"}
 
     def test_read_schema_missing_local_returns_none(self, tmp_path):
-        assert _read_parquet_schema(None, str(tmp_path / "nope.parquet")) is None
+        with pytest.raises(RuntimeError, match="footer"):
+            _read_parquet_schema(None, str(tmp_path / "nope.parquet"))
 
     def test_read_schema_via_storage_strips_base_prefix(self, tmp_path):
         # Object-store path: bytes come through storage; base_prefix must be
@@ -1986,7 +1993,8 @@ class TestSparkTimestampCast:
             def read_bytes(self, key):
                 raise RuntimeError("network down")
 
-        assert _parquet_timestamp_units(_BoomStorage(), "s3://b/k.parquet") is None
+        with pytest.raises(RuntimeError, match="footer"):
+            _parquet_timestamp_units(_BoomStorage(), "s3://b/k.parquet")
 
     # ── end-to-end execute flow ────────────────────────────────────
 

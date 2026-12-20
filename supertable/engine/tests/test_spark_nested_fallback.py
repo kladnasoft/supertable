@@ -98,3 +98,23 @@ def test_streamed_read_retries_and_reports_duckdb(monkeypatch):
     )
     assert handle == "duck-stream"
     assert stats == [{"ENGINE": "duckdb"}]
+
+
+def test_thrift_array_entry_metadata_is_not_left_as_string():
+    ttypes = pytest.importorskip("TCLIService.ttypes")
+    entry = SimpleNamespace(primitiveEntry=None, arrayEntry=object(), mapEntry=None, structEntry=None)
+    reply = SimpleNamespace(
+        status=SimpleNamespace(statusCode=ttypes.TStatusCode.SUCCESS_STATUS),
+        schema=SimpleNamespace(columns=[SimpleNamespace(
+            typeDesc=SimpleNamespace(types=[entry]),
+        )]),
+    )
+    connection = SimpleNamespace(client=SimpleNamespace(GetResultSetMetadata=lambda _req: reply))
+    cursor = SimpleNamespace(
+        description=[("nested", "STRING_TYPE", None, None, None, None, None)],
+        _operationHandle=object(),
+    )
+    description = spark._spark_description(cursor, connection)
+    assert description[0][1] == "ARRAY_TYPE"
+    with pytest.raises(RuntimeError, match="cannot preserve"):
+        spark._spark_arrow_schema(description)
