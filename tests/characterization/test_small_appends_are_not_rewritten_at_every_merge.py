@@ -291,7 +291,15 @@ def test_explicit_compaction_still_merges_every_small_file(lake):
 # Export goes through the same merge
 # ---------------------------------------------------------------------------
 
-def test_an_export_holds_every_live_row_once(lake, tmp_path):
+def test_an_export_holds_every_live_row_once(lake, tmp_path, monkeypatch):
+    import dataclasses
+    import os
+    from supertable.config.settings import settings as configured
+    from supertable.storage import local_storage
+
+    roots = [configured.SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES, str(tmp_path)]
+    monkeypatch.setattr(local_storage, "settings", dataclasses.replace(
+        configured, SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES=os.pathsep.join(roots)))
     for i in range(1, 6):
         lake.write(_batch(3 * i))
     lake.write(pl.DataFrame({"id": [4, 10]}), overwrite_columns=["id"], delete_only=True)

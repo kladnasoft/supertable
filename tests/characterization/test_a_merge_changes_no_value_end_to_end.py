@@ -189,7 +189,15 @@ def test_writes_go_on_where_a_merge_used_to_raise(lake):
     assert sum(pl.read_parquet(path).height for path in lake.files()) == 8
 
 
-def test_a_copy_of_the_table_holds_what_the_table_holds(lake, tmp_path):
+def test_a_copy_of_the_table_holds_what_the_table_holds(lake, tmp_path, monkeypatch):
+    import dataclasses
+    import os
+    from supertable.config.settings import settings as configured
+    from supertable.storage import local_storage
+
+    roots = [configured.SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES, str(tmp_path)]
+    monkeypatch.setattr(local_storage, "settings", dataclasses.replace(
+        configured, SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES=os.pathsep.join(roots)))
     lake.put(1, pl.Decimal(10, 2), Decimal("1.99"))
     lake.put(2, pl.Int64, 5)
     lake.put(3, pl.Decimal(10, 2), Decimal("2.49"))

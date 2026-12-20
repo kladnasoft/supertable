@@ -361,7 +361,11 @@ def test_a_first_write_whose_commit_is_in_keeps_its_table(lake, monkeypatch):
     monkeypatch.setattr(MirrorFormats, "mirror_if_enabled",
                         staticmethod(lambda **k: (_ for _ in ()).throw(RuntimeError("mirror"))))
 
-    assert lake.write("committed", {"k": [1], "v": ["a"]})[2:] == (1, 0)
+    from supertable.errors import CommitOutcome, SecondaryOutputError
+    with pytest.raises(SecondaryOutputError) as raised:
+        lake.write("committed", {"k": [1], "v": ["a"]})
+    assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
+    assert raised.value.snapshot_path
 
     assert _catalog_entry(lake, "committed") is not None
     assert lake.read("SELECT k, v FROM committed").rows() == [(1, "a")]
