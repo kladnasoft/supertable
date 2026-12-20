@@ -143,21 +143,23 @@ def test_every_column_has_a_type_before_the_first_batch():
     desc = _desc(("arr", "ARRAY_TYPE"), ("m", "MAP_TYPE"), ("st", "STRUCT_TYPE"),
                  ("iv", "INTERVAL_DAY_TIME_TYPE"), ("ym", "INTERVAL_YEAR_MONTH_TYPE"),
                  ("u", "USER_DEFINED_TYPE"), ("n", "NULL_TYPE"), ("x", "SOMETHING_NEW"))
-    handle, _, _ = _handle(rows=[("[1,2]", '{"k":1}', '{"a":1}', "1 00:00:00.000000000",
-                                  "1-0", "u", None, "x")], desc=desc, batch_rows=10)
-    assert handle.schema == pa.schema(
-        [pa.field(n, pa.string()) for n in ("arr", "m", "st", "iv", "ym", "u")]
-        + [pa.field("n", pa.null()), pa.field("x", pa.string())])
+    for wire_type in ("ARRAY_TYPE", "MAP_TYPE", "STRUCT_TYPE", "INTERVAL_DAY_TIME_TYPE",
+                      "INTERVAL_YEAR_MONTH_TYPE", "USER_DEFINED_TYPE", "SOMETHING_NEW"):
+        with pytest.raises(spark.UnsupportedSparkResultType):
+            _handle(rows=[("value",)], desc=_desc(("value", wire_type)))
+
+    # A supported column still has its Arrow type before any row arrives.
+    handle, _, _ = _handle(rows=[(None, "x")], desc=_desc(
+        ("n", "NULL_TYPE"), ("x", "STRING_TYPE")), batch_rows=10)
+    assert handle.schema == pa.schema([pa.field("n", pa.null()), pa.field("x", pa.string())])
     table = pa.Table.from_batches(list(handle.batches()), schema=handle.schema)
-    assert table.to_pylist() == [{"arr": "[1,2]", "m": '{"k":1}', "st": '{"a":1}',
-                                  "iv": "1 00:00:00.000000000", "ym": "1-0",
-                                  "u": "u", "n": None, "x": "x"}]
+    assert table.to_pylist() == [{"n": None, "x": "x"}]
 
 
 def test_a_text_column_that_starts_all_null_keeps_its_type():
     """Inferring from the first batch typed this column null, and the next
     batch, with a value in it, then failed: ArrowInvalid, Invalid null value."""
-    desc = _desc(("s", "STRING_TYPE"), ("a", "ARRAY_TYPE"))
+    desc = _desc(("s", "STRING_TYPE"), ("a", "STRING_TYPE"))
     handle, _, _ = _handle(rows=[(None, None), ("x", "[2]")], desc=desc, batch_rows=1)
     batches = list(handle.batches())
     assert [b.schema for b in batches] == [handle.schema] * 2
@@ -432,10 +434,25 @@ def test_precision_and_scale_come_from_the_result_metadata(monkeypatch):
     assert spark._spark_arrow_schema(description).field("amount").type == pa.decimal128(10, 2)
 
 
-def test_result_metadata_is_not_read_again_without_a_decimal():
-    class _NoCalls:
-        def __getattr__(self, name):
-            raise AssertionError(f"unexpected call: {name}")
+def test_result_metadata_is_not_read_again_without_a_decimal(monkeypatch):
+    # The reply is also what distinguishes complex result types from strings.
+    ttypes = ModuleType("TCLIService.ttypes")
+    ttypes.TGetResultSetMetadataReq = lambda handle: ("req", handle)
+    ttypes.TStatusCode = SimpleNamespace(SUCCESS_STATUS=0)
+    package = ModuleType("TCLIService")
+    package.ttypes = ttypes
+    monkeypatch.setitem(sys.modules, "TCLIService", package)
+    monkeypatch.setitem(sys.modules, "TCLIService.ttypes", ttypes)
 
+    class _OneCall:
+        def __init__(self):
+            self.calls = 0
+
+        def GetResultSetMetadata(self, request):
+            self.calls += 1
+            return _ResultSetMetadata([{}, {}, {}])
+
+    client = _OneCall()
     cursor = SimpleNamespace(description=DESC, _operationHandle="op-1")
-    assert spark._spark_description(cursor, SimpleNamespace(client=_NoCalls())) == DESC
+    assert spark._spark_description(cursor, SimpleNamespace(client=client)) == DESC
+    assert client.calls == 1

@@ -111,7 +111,7 @@ def test_the_read_runs_on_the_engine_the_service_names(monkeypatch, named,
         return {"role_policy_fingerprint": "role",
                 "effective_policy_fingerprint": "effective"}
 
-    def _run(self, role_name, engine, fullscan, *, stream_request=None):
+    def _run(self, role_name, engine, fullscan, row_cap=None, *, stream_request=None):
         seen["read"] = engine
         stream_request["handle"] = _Handle()
         return None, Status.OK, None
