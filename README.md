@@ -98,7 +98,7 @@ df, status, message = dr.execute(role_name="superadmin", engine=engine.AUTO)
 
 ## Demos
 
-The package ships two runnable demos under `supertable.demo`:
+The package ships three runnable demos under `supertable.demo`:
 
 ```bash
 # Numbered tutorial — runs the full lifecycle end-to-end.
@@ -110,6 +110,9 @@ python -m supertable.demo.quickstart
 supertable-demo-webshop-generate    # build ~1.2M rows on disk
 supertable-demo-webshop-load        # load them into SuperTable
 supertable-demo-webshop-topup       # continuous incremental refresh
+
+# Seeded finance workflow
+supertable-demo-medcenter-run
 ```
 
 Both demos are also runnable as module steps. Examples:
