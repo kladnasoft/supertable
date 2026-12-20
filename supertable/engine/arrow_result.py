@@ -779,3 +779,110 @@ def materialize(handle):
                                  unsigned_inside=inside)
     finally:
         handle.close()
+
+
+class TableStreamHandle:
+    """A closeable stream over an Arrow table already produced by a command."""
+
+    def __init__(self, table: pa.Table):
+        self.schema = table.schema
+        self.schema_as_read = table.schema
+        self.unsigned = ()
+        self.unsigned_inside = ()
+        self._table = table
+        self._closed = False
+
+    def batches_as_read(self):
+        try:
+            yield from self._table.to_batches()
+        finally:
+            self.close()
+
+    def batches(self):
+        return self.batches_as_read()
+
+    def close(self):
+        self._closed = True
+
+
+def _response_table(handle) -> pa.Table:
+    """Consume a result stream into one normalized Arrow table.
+
+    This deliberately retains Arrow as the only full-column intermediate. The
+    old query_sql path made a Polars frame as well, then allocated a second set
+    of Python row containers. Whole-result decimal typing still sees all batches,
+    so an integer SUM that overflows late keeps the old exact Decimal semantics.
+    """
+    as_read = getattr(handle, "batches_as_read", None)
+    schema = getattr(handle, "schema_as_read", None)
+    unsigned = getattr(handle, "unsigned", ())
+    unsigned = tuple(unsigned) if isinstance(unsigned, (tuple, list, set, frozenset)) else ()
+    inside = getattr(handle, "unsigned_inside", ())
+    inside = tuple(inside) if isinstance(inside, (tuple, list)) else ()
+    if callable(as_read) and isinstance(schema, pa.Schema):
+        batches = list(as_read())
+    else:
+        schema = getattr(handle, "schema", None)
+        batches = list(handle.batches())
+    if batches:
+        table = pa.Table.from_batches(batches, schema=schema)
+    elif isinstance(schema, pa.Schema):
+        table = schema.empty_table()
+    else:
+        table = pa.table({})
+    _refuse_union_for_frame(table.schema)
+    refuse_wide_numbers_inside(table, inside)
+    table = normalize_arrow_types(table, for_pandas=False, unsigned=unsigned)
+    return deduplicate_column_names(table)
+
+
+def query_response(handle, transport):
+    """Build ``(columns, rows, metadata)`` directly from guarded Arrow values.
+
+    ``transport`` is the caller's recursive JSON-boundary policy. Values cross
+    natively through one Series per column; lazy zip avoids both a Polars result
+    frame and a retained second list of row dictionaries or tuples.
+    """
+    table = _maps_as_lists(_response_table(handle))
+    # These are the same refusals _as_frame applies before the old Polars path.
+    refuse_types_no_result_holds(table.schema)
+    _refuse_a_time_past_the_day(table)
+    _refuse_unrepresentable_temporal_values(table)
+
+    import polars as pl
+
+    columns = list(table.schema.names)
+    # Only the schema crosses into Polars, to keep its established public dtype
+    # spellings without allocating a single result cell in a Polars frame.
+    dtypes = pl.from_arrow(table.schema.empty_table()).schema
+    metadata = [
+        {"name": name, "type": str(dtypes[name]), "nullable": True}
+        for name in columns
+    ]
+    rows = []
+    # Bound the temporary Python column lists independently of result width or
+    # length. The response itself grows; the second full set of values does not.
+    for offset in range(0, table.num_rows, 8192):
+        length = min(8192, table.num_rows - offset)
+        values_by_column = []
+        for position, name in enumerate(columns):
+            try:
+                # A Series per Arrow column uses the same native conversion as
+                # the old frame.rows(), without constructing a full result frame.
+                values = pl.from_arrow(
+                    table.column(position).slice(offset, length)
+                ).to_list()
+            except BaseException as error:
+                if not _failed_python_conversion(error):
+                    raise
+                raise NoPythonValue(
+                    f"column {name!r} of the result contains a value Python cannot "
+                    "represent; cast it to an appropriate type in the query, such as VARCHAR"
+                ) from error
+            values_by_column.append(values)
+        # zip is lazy: no second list of row tuples is retained.
+        rows.extend(
+            [transport(value) for value in row]
+            for row in zip(*values_by_column)
+        )
+    return columns, rows, metadata

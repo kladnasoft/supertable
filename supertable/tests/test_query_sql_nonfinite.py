@@ -7,12 +7,13 @@ from unittest.mock import MagicMock, patch
 import polars as pl
 
 from supertable.data_reader import Status, query_sql
+from supertable.tests.query_stream_double import set_query_result
 
 
 def _query(frame):
     with patch("supertable.data_reader.DataReader") as reader_type:
         reader_type.return_value = MagicMock()
-        reader_type.return_value.execute.return_value = (frame, Status.OK, None)
+        set_query_result(reader_type.return_value, frame, Status.OK)
         return query_sql("org", "lake", "SELECT values", 100, MagicMock(), "reader")
 
 

@@ -31,7 +31,7 @@ import duckdb
 import polars as pl
 import pytest
 
-from supertable.data_reader import DataReader, engine, query_sql
+from supertable.data_reader import DataReader, _json_transport_value, engine, query_sql
 from supertable.data_writer import DataWriter
 from supertable.super_table import SuperTable
 from tests.characterization.raw_files_oracle import (
@@ -141,7 +141,10 @@ def test_implicit_subquery_projections_keep_names_and_binding_on_each_route(lake
     with DataReader(lake, ORG, sql).stream(ROLE, engine=engine.DUCKDB) as handle:
         assert handle.schema.names == columns
         assert [tuple(row.values()) for batch in handle.batches() for row in batch.to_pylist()] == rows
-    assert bounded(lake, sql, 1) == (columns, rows[:1])
+    transport_rows = [
+        tuple(_json_transport_value(value) for value in row) for row in rows[:1]
+    ]
+    assert bounded(lake, sql, 1) == (columns, transport_rows)
 
 
 def test_an_unbound_overflow_literal_keeps_its_name_or_refuses_the_rewrite(lake):
@@ -228,3 +231,13 @@ def test_explain_and_show_stats_take_no_bound(lake):
     assert rows and "LIMIT" not in " ".join(str(v) for row in rows for v in row).upper().replace("STREAMING_LIMIT", "")
     columns, rows = bounded(lake, f"SHOW STATS {lake}.ev", 1)
     assert "column_name" in columns and len(rows) > 1
+
+
+def test_show_stats_through_query_sql_is_not_row_capped(lake):
+    columns, rows, metadata = query_sql(
+        ORG, lake, "SHOW STATS ev", 1, engine.DUCKDB, ROLE,
+    )
+    assert "file_path" in columns
+    assert len(rows) > 1  # SHOW STATS is diagnostic, not a capped SELECT.
+    assert [item["name"] for item in metadata] == columns
+    assert all(item["nullable"] is True for item in metadata)

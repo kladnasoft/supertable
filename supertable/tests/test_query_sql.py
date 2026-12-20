@@ -19,6 +19,7 @@ import pytest
 
 from supertable.data_reader import _ensure_sql_limit, _top_level_row_bound
 from supertable.utils.sql_compat import parse_read_one
+from supertable.tests.query_stream_double import set_query_result
 
 
 def _bound(sql):
@@ -194,7 +195,7 @@ class TestQuerySqlNullSanitization:
         from supertable.data_reader import query_sql, Status
 
         instance = MagicMock()
-        instance.execute.return_value = (result_df, Status.OK, None)
+        set_query_result(instance, result_df, Status.OK)
         mock_reader.return_value = instance
 
         columns, rows, meta = query_sql(
@@ -278,7 +279,7 @@ class TestQuerySqlNullSanitization:
         from supertable.data_reader import query_sql, Status
 
         instance = MagicMock()
-        instance.execute.return_value = (pl.DataFrame({"a": [1]}), Status.OK, None)
+        set_query_result(instance, pl.DataFrame({"a": [1]}), Status.OK)
         mock_reader.return_value = instance
 
         query_sql(
@@ -293,4 +294,4 @@ class TestQuerySqlNullSanitization:
         call_kwargs = mock_reader.call_args
         constructed_query = call_kwargs[1]["query"] if "query" in (call_kwargs[1] or {}) else call_kwargs[0][2]
         assert constructed_query == "SELECT * FROM t"
-        assert instance.execute.call_args.kwargs["row_cap"] == 500
+        assert instance.stream.call_args.kwargs["row_cap"] == 500

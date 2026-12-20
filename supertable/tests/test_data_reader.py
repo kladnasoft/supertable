@@ -30,6 +30,8 @@ from datetime import datetime
 import polars as pl
 import pytest
 
+from supertable.tests.query_stream_double import set_query_result
+
 
 # ---------------------------------------------------------------------------
 # Paths to patch (as they appear in data_reader.py's import namespace)
@@ -1254,7 +1256,7 @@ class TestQuerySqlHappyPath:
         from supertable.data_reader import Status
         result_df = pl.DataFrame({"id": [1, 2], "name": ["a", "b"]})
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (result_df, Status.OK, None)
+        set_query_result(mock_reader, result_df, Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1285,14 +1287,14 @@ class TestQuerySqlHappyPath:
 
         from supertable.data_reader import Status
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
         query_sql("org", "sup", "SELECT * FROM t", 50, MagicMock(), "admin")
 
         mock_ensure.assert_not_called()
-        assert mock_reader.execute.call_args.kwargs["row_cap"] == 50
+        assert mock_reader.stream.call_args.kwargs["row_cap"] == 50
         assert MockDR.call_args.kwargs["query"] == "SELECT * FROM t"
 
 
@@ -1309,7 +1311,7 @@ class TestQuerySqlError:
 
         from supertable.data_reader import Status
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.ERROR, "something broke")
+        set_query_result(mock_reader, pl.DataFrame(), Status.ERROR, "something broke")
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1323,7 +1325,7 @@ class TestQuerySqlError:
 
         from supertable.data_reader import Status
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.ERROR, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.ERROR, None)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1351,7 +1353,7 @@ class TestQuerySqlNullSanitization:
         from supertable.data_reader import Status
         df = pl.DataFrame({"val": [1, None, 3]}, schema={"val": pl.Int64})
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (df, Status.OK, None)
+        set_query_result(mock_reader, df, Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1367,7 +1369,7 @@ class TestQuerySqlNullSanitization:
         from supertable.data_reader import Status
         df = pl.DataFrame({"val": [1.0, float("nan"), 3.0]})
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (df, Status.OK, None)
+        set_query_result(mock_reader, df, Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1384,7 +1386,7 @@ class TestQuerySqlNullSanitization:
         df = pl.DataFrame({"ts": [datetime(2024, 1, 1), None]},
                           schema={"ts": pl.Datetime("us")})
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (df, Status.OK, None)
+        set_query_result(mock_reader, df, Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1400,7 +1402,7 @@ class TestQuerySqlNullSanitization:
         from supertable.data_reader import Status
         df = pl.DataFrame({"a": [1, 2], "b": ["x", "y"]})
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (df, Status.OK, None)
+        set_query_result(mock_reader, df, Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1423,7 +1425,7 @@ class TestQuerySqlColumnMeta:
         from supertable.data_reader import Status
         df = pl.DataFrame({"int_col": [1], "str_col": ["a"], "float_col": [1.5]})
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (df, Status.OK, None)
+        set_query_result(mock_reader, df, Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1444,7 +1446,7 @@ class TestQuerySqlColumnMeta:
 
         from supertable.data_reader import Status
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1468,7 +1470,7 @@ class TestQuerySqlDataReaderConstruction:
 
         from supertable.data_reader import Status
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         MockDR.return_value = mock_reader
 
         from supertable.data_reader import query_sql
@@ -1490,17 +1492,17 @@ class TestQuerySqlDataReaderConstruction:
 
         from supertable.data_reader import Status
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         MockDR.return_value = mock_reader
 
         sentinel_engine = MagicMock()
         from supertable.data_reader import query_sql
         query_sql("o", "s", "SELECT * FROM t", 10, sentinel_engine, "my_role")
 
-        mock_reader.execute.assert_called_once_with(
+        mock_reader.stream.assert_called_once_with(
             role_name="my_role",
             engine=sentinel_engine,
-            with_scan=False,
+            fullscan=False,
             row_cap=10,
         )
 
@@ -1510,7 +1512,7 @@ class TestQuerySqlDataReaderConstruction:
         mock_ensure.return_value = "SELECT * FROM t"
         from supertable.data_reader import Status, query_sql
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         MockDR.return_value = mock_reader
 
         query_sql("o", "s", "SELECT * FROM t", 10, MagicMock(), "admin", source="mcp")
@@ -1526,7 +1528,7 @@ class TestQuerySqlDataReaderConstruction:
         from supertable.engine.plan_stats import PlanStats
 
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         mock_reader.query_plan_manager.query_id = "qid-123"
         mock_reader.query_plan_manager.query_hash = "qh-abc"
         mock_reader.plan_stats = PlanStats()
@@ -2086,21 +2088,21 @@ class TestQuerySqlLimitGuard:
         mock_ensure.return_value = "SELECT 1 LIMIT 10"
         from supertable.data_reader import Status, query_sql
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         MockDR.return_value = mock_reader
 
         query_sql("org", "sup", "SELECT 1", 10, MagicMock(), "admin")
         # Held to the limit by the reader, which bounds the statement the
         # engine runs; the text is not rewritten for it.
         mock_ensure.assert_not_called()
-        assert mock_reader.execute.call_args.kwargs["row_cap"] == 10
+        assert mock_reader.stream.call_args.kwargs["row_cap"] == 10
 
     @patch(f"{_MOD}.DataReader")
     @patch(f"{_MOD}._ensure_sql_limit")
     def test_limit_skipped_for_show_stats(self, mock_ensure, MockDR):
         from supertable.data_reader import Status, query_sql
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         MockDR.return_value = mock_reader
 
         query_sql("org", "sup", "SHOW STATS s.t", 10, MagicMock(), "admin")
@@ -2113,7 +2115,7 @@ class TestQuerySqlLimitGuard:
     def test_limit_skipped_for_explain(self, mock_ensure, MockDR):
         from supertable.data_reader import Status, query_sql
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.OK, None)
+        set_query_result(mock_reader, pl.DataFrame(), Status.OK)
         MockDR.return_value = mock_reader
 
         query_sql("org", "sup", "EXPLAIN SELECT 1", 10, MagicMock(), "admin")

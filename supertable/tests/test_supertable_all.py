@@ -33,6 +33,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from supertable.storage.tests.fake_object_store import FakeObjectStore
+from supertable.tests.query_stream_double import set_query_result
 
 
 # ---------------------------------------------------------------------------
@@ -1635,7 +1636,7 @@ class TestQuerySql:
 
         result_df = pl.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (result_df, Status.OK, None)
+        set_query_result(mock_reader, result_df, Status.OK)
         mock_reader_cls.return_value = mock_reader
 
         columns, rows, meta = query_sql(
@@ -1658,7 +1659,7 @@ class TestQuerySql:
         from supertable.data_reader import query_sql, Status
 
         mock_reader = MagicMock()
-        mock_reader.execute.return_value = (pl.DataFrame(), Status.ERROR, "bad query")
+        set_query_result(mock_reader, pl.DataFrame(), Status.ERROR, "bad query")
         mock_reader_cls.return_value = mock_reader
 
         with pytest.raises(RuntimeError, match="bad query"):

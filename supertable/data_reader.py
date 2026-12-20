@@ -577,9 +577,13 @@ class DataReader:
 
         # SHOW STATS applies policy to the stored statistics without an executor.
         if command.kind is CommandKind.SHOW_STATS:
-            if stream_request is not None:
-                return pl.DataFrame(), Status.ERROR, "SHOW STATS cannot be streamed; use execute()."
-            return self._execute_show_stats(command, role_name)
+            result, command_status, command_message = self._execute_show_stats(command, role_name)
+            if stream_request is not None and command_status is Status.OK:
+                from supertable.engine.arrow_result import TableStreamHandle
+
+                stream_request["handle"] = TableStreamHandle(result.to_arrow())
+                return pl.DataFrame(), Status.OK, ""
+            return result, command_status, command_message
 
         # Build the parser from the statement admission judged — the same one
         # for every engine. For EXPLAIN that is the inner SELECT, so
@@ -940,13 +944,13 @@ class DataReader:
             fullscan: bool = False,
             batch_rows: int = 0,
             expose_rowid: bool = False,
+            row_cap: Optional[int] = None,
     ):
         """Run the query and return an open Arrow stream.
 
-        No LIMIT is applied, ever. ``execute`` materialises through
-        ``fetchdf()``, which is why callers needed one; a stream hands back
-        batches as DuckDB produces them, so ``SELECT *`` over a large table is
-        bounded by the consumer's appetite rather than by memory.
+        *row_cap* applies the same optional statement-level LIMIT as execute.
+        Without it, a stream hands back batches as DuckDB produces them, so a
+        large result is bounded by the consumer's appetite rather than memory.
 
         The result is a ``StreamHandle``: iterate ``.batches()``, and close it
         (or use it as a context manager). It holds the per-query views open, so
@@ -965,6 +969,7 @@ class DataReader:
                 role_name=role_name,
                 engine=engine if engine is not None else _Engine.AUTO,
                 fullscan=fullscan,
+                row_cap=row_cap,
                 stream_request=stream_request,
             )
             if status is not Status.OK:
@@ -1141,58 +1146,37 @@ def query_sql(
         organization=organization, super_name=super_name, query=sql, source=source,
     )
 
-    # Execute the query
-    result_df, status, message = reader.execute(
-        role_name=role_name,
-        engine=engine,
-        with_scan=False,
-        row_cap=None if limit is None else int(limit),
-    )
-
-    # Expose the query identity so the caller (e.g. the MCP audit log) can
-    # link back to this read's monitoring entry. Populated even on error,
-    # since the QueryPlanManager is created before execution.
-    if out is not None:
-        qpm = reader.query_plan_manager
-        if qpm is not None:
-            out["query_id"] = qpm.query_id
-            out["query_hash"] = qpm.query_hash
-        # Report which backend actually ran the statement.  AUTO resolves at
-        # plan time, so a caller cannot infer it from the ``engine`` it passed
-        # in, and consumers key result provenance off this value.
-        out["requested_engine"] = getattr(engine, "value", None) or str(engine or "auto")
-        for _entry in getattr(getattr(reader, "plan_stats", None), "stats", None) or []:
-            if isinstance(_entry, dict) and "ENGINE" in _entry:
-                out["actual_engine"] = str(_entry["ENGINE"])
-                out.setdefault("selected_engine", out["actual_engine"])
-                break
-
-    if status == Status.ERROR:
-        raise RuntimeError(f"Query execution failed: {redact_text(message)}")
-
-    # Convert the frame to the expected format.
-    columns = list(result_df.columns)
-
-    # Python readers retain raw NaN/Infinity values. This MCP-facing response
-    # tags them recursively so strict JSON encoders never confuse them with NULL.
-    from supertable.engine.arrow_result import NoPythonValue, as_python
-
+    handle = None
     try:
-        rows = [
-            [_json_transport_value(value) for value in row]
-            for row in as_python(result_df)
-        ]
-    except NoPythonValue as error:
-        raise RuntimeError(f"Query execution failed: {error}") from error
+        handle = reader.stream(
+            role_name=role_name,
+            engine=engine,
+            fullscan=False,
+            row_cap=None if limit is None else int(limit),
+        )
+        from supertable.engine.arrow_result import query_response
 
-    # Create basic column metadata
-    columns_meta = [
-        {
-            "name": col,
-            "type": str(result_df[col].dtype),
-            "nullable": True
-        }
-        for col in columns
-    ]
-
-    return columns, rows, columns_meta
+        return query_response(handle, _json_transport_value)
+    except PermissionError:
+        raise
+    except Exception as error:
+        message = str(error)
+        if message.startswith("stream failed: "):
+            message = message[len("stream failed: "):]
+        raise RuntimeError(f"Query execution failed: {redact_text(message)}") from error
+    finally:
+        # Populate identity and actual engine even when execution/conversion
+        # failed, so the caller can correlate the same audit record as before.
+        if out is not None:
+            qpm = reader.query_plan_manager
+            if qpm is not None:
+                out["query_id"] = qpm.query_id
+                out["query_hash"] = qpm.query_hash
+            out["requested_engine"] = getattr(engine, "value", None) or str(engine or "auto")
+            for _entry in getattr(getattr(reader, "plan_stats", None), "stats", None) or []:
+                if isinstance(_entry, dict) and "ENGINE" in _entry:
+                    out["actual_engine"] = str(_entry["ENGINE"])
+                    out.setdefault("selected_engine", out["actual_engine"])
+                    break
+        if handle is not None:
+            handle.close()
