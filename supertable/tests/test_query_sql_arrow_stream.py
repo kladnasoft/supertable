@@ -98,3 +98,10 @@ def test_data_reader_stream_forwards_row_cap_to_the_same_query_pipeline():
 
     reader._run = run
     assert reader.stream(role_name="role", row_cap=19) is handle
+
+
+def test_direct_read_control_value_error_is_not_rewrapped():
+    reader = MagicMock()
+    reader.stream.side_effect = ValueError("The role record in Redis has an invalid type")
+    with pytest.raises(ValueError, match="role record"):
+        _run(reader)

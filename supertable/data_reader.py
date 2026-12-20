@@ -1148,22 +1148,28 @@ def query_sql(
 
     handle = None
     try:
-        handle = reader.stream(
-            role_name=role_name,
-            engine=engine,
-            fullscan=False,
-            row_cap=None if limit is None else int(limit),
-        )
+        try:
+            handle = reader.stream(
+                role_name=role_name,
+                engine=engine,
+                fullscan=False,
+                row_cap=None if limit is None else int(limit),
+            )
+        except Exception as error:
+            # Only DataReader's Status.ERROR translation is wrapped here. A
+            # direct RBAC/read-control exception kept its public type before
+            # query_sql used streams and must keep it now.
+            message = str(error)
+            if not message.startswith("stream failed: "):
+                raise
+            message = message[len("stream failed: "):]
+            raise RuntimeError(f"Query execution failed: {redact_text(message)}") from error
         from supertable.engine.arrow_result import query_response
 
-        return query_response(handle, _json_transport_value)
-    except PermissionError:
-        raise
-    except Exception as error:
-        message = str(error)
-        if message.startswith("stream failed: "):
-            message = message[len("stream failed: "):]
-        raise RuntimeError(f"Query execution failed: {redact_text(message)}") from error
+        try:
+            return query_response(handle, _json_transport_value)
+        except Exception as error:
+            raise RuntimeError(f"Query execution failed: {redact_text(error)}") from error
     finally:
         # Populate identity and actual engine even when execution/conversion
         # failed, so the caller can correlate the same audit record as before.
