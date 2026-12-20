@@ -77,6 +77,8 @@ A typical resource entry is:
 
 `columns` is a count in new resources written by `processing.py`. Some readers also accept older list-based representations. Resource rows are physical counts, including rows that remain in the file but have been tombstoned.
 
+A resource can also carry `float_statistics: "nan_safe_v2"` when the current writer has certified the file's floating-point bounds, and `verified_float_key_columns` for float key columns of an older file that a writer has actually read and proved free of NaN. Missing certification makes pruning and Spark routing conservative; it is not treated as proof that the file is empty or safe.
+
 `SimpleTable.update` merges retained and new resources, sets the predecessor path, writes a new JSON document, and returns `(snapshot_dict, snapshot_path)`. It does **not** publish the Redis pointer. `DataWriter` performs that later.
 
 Snapshots carry `written_by` with the writer version and the snapshot version it produced. `column_names_checked_at` covers physical-name checks for its own snapshot version. Any files listed in `files_with_unchecked_column_names` still need legacy name resolution. See [upgrading mixed-version lakes](17_releases_of_two_ages.md).
@@ -85,7 +87,7 @@ Source: [snapshot construction and update](../supertable/simple_table.py).
 
 ## Row identity and deletion
 
-For non-delete writes, Redis reserves an integer range before acquiring the table lock. The writer assigns these values to `__rowid__` as `Int64` and sets `__timestamp__` to the write's current UTC time. Supplying columns with those names does not preserve their incoming values, and a column that is one of those names in another case (`__ROWID__`) is refused ([data writer](06_data_writer.md#validation-and-permissions)). Failed or filtered writes can leave gaps in allocated IDs.
+For non-delete writes, the writer acquires the table lock before Redis reserves an integer range. It assigns these values to `__rowid__` as `Int64` and sets `__timestamp__` to the write's current UTC time. Supplying columns with those names does not preserve their incoming values, and a column that is one of those names in another case (`__ROWID__`) is refused ([data writer](06_data_writer.md#validation-and-permissions)). Failed or filtered writes can leave gaps in allocated IDs.
 
 Overwrite keys identify existing rows to retire. An overwrite produces new data files plus deletion-vector rows with columns `__file__` and `__rowid__`. Reads apply the deletion vector to hide retired rows. A table's logical row-count estimate is:
 
@@ -95,11 +97,13 @@ max(0, sum(resource.rows) - tombstone_rows)
 
 This is the formula used by the metadata summary and the row-identity helper. It is based on metadata, not a fresh count of visible rows.
 
-`rowid_high_watermark` is carried forward and raised to cover newly reserved ranges. It is also the floor for new row IDs: a write whose reserved range does not start above the mark of the snapshot it finds under the table lock gives the range up and reserves another; when that one does not start above the mark either the counter is behind it, and a range that reaches past the mark is reserved and its tail used, which leaves the counter above the mark (`DataWriter._reserve_rowids_above`, made of `reserve_rowids` alone). The deletion vector and every read know a row by its ID alone, so two rows with one ID are one row to a delete; a counter key that was lost, evicted, or restored from an older copy would otherwise hand out IDs the table's rows already have. A range can also be below the mark when another writer reserved later and committed first; it is given up the same way. A table whose snapshot has no watermark (written before the watermark existed) is not protected until its next insert records one. OData identity checks reject a missing or negative watermark and a live-row count larger than the watermark. This is a metadata consistency check; it does not scan all row IDs to prove uniqueness.
+`rowid_high_watermark` is carried forward and raised to cover newly reserved ranges. It is also the floor for new row IDs: a write whose reserved range does not start above the mark of the snapshot it finds under the table lock gives the range up and reserves another; when that one does not start above the mark either the counter is behind it, and a range that reaches past the mark is reserved and its tail used, which leaves the counter above the mark (`DataWriter._reserve_rowids_above`, made of `reserve_rowids` alone). The deletion vector and every read know a row by its ID alone, so two rows with one ID are one row to a delete; a counter key that was lost, evicted, or restored from an older copy would otherwise hand out IDs the table's rows already have. A range can also be below the mark when another writer reserved later and committed first; it is given up the same way. A table whose snapshot has no watermark (written before the watermark existed) uses the recovery pass described in the next paragraph before assigning new IDs, and records the recovered mark with that insert. OData identity checks reject a missing or negative watermark and a live-row count larger than the watermark. This is a metadata consistency check; it does not scan all row IDs to prove uniqueness.
 
 A snapshot that records no mark (it was written before the mark existed, or a delete has since recorded 0 for it) says nothing of the ids its rows have. A write that brings rows to such a table asks the table's files and its deletion vector for the greatest row id they hold, once (`DataWriter._greatest_rowid_held`), and numbers its rows above that; the mark it records covers them. The counter used to be believed as it was, and with the counter lost as well an append numbered its rows from 1 again.
 
 Watermark recovery requires all referenced data and deletion-vector objects. Only the exact physical spelling `__rowid__` counts as identity. Legacy user columns that collide with system names are exposed with a numeric suffix. If the counter is reset during allocation, the writer checks the next returned range again before assigning IDs.
+
+The snapshot's optional `tombstone_vouched` marker records whether the vector's file-name pairs are trusted. An absent or superseded marker makes reclamation verify the actual row IDs instead of dropping a file from a count alone.
 
 Sources: [row allocation and mutations](../supertable/data_writer.py), [deletion-vector format](../supertable/processing.py), [identity checks](../supertable/odata/row_identity.py).
 
@@ -147,15 +151,15 @@ When the statistics file a snapshot names is gone or cannot be read, a write des
 
 The column was added after 3.5.9. A row written before it holds nothing there, and a file described by such a row is read as before: it is taken to agree with the table's other files in what the two type names do not say. Nothing is migrated; a file gets its exact type when it is described again, which is when it is written. One thing is filled in for a file that stays: with `SUPERTABLE_DUCKDB_WRITE_PROBE` on, a keyed write asks the scan what the timestamp and DECIMAL key and version columns of its candidate files are where the statistics do not say, and puts the answer into the rows of those columns ([data writer](06_data_writer.md)). A library from before the column reads an artifact that has it (it asks for its own columns by name) and writes it on without the column, so the files it carries forward are again described as before.
 
-When the artifact a snapshot names cannot be read, the next write reads the statistics of the files that stay in the table again from their footers, up to 256 files and 512 MiB in one write (a footer is read with its file). A compaction also looks for files the artifact has no row for and describes them, within the same bound. Files left over are described by later compactions.
+When the artifact a snapshot names cannot be read, the next write reads the statistics of the files that stay in the table again from their footers, up to 256 files and 512 MiB in one write (a footer is read with its file). A compaction also looks for files the artifact has no row for and describes them, within the same bound. Files left over are described by later writes or compactions.
 
 Source: [`STATS_SCHEMA`, extraction, and pruning](../supertable/processing.py).
 
 ## Versions and historical files
 
-The Redis leaf document has its own version counter, separate from `snapshot_version`. The root has another counter updated after leaf publication. These counters describe different objects and should not be substituted for one another.
+The Redis leaf document has its own version counter, separate from `snapshot_version`. The root has another counter. The current writer's commit script updates the leaf and root atomically after checking the table lock and the base leaf version. These counters describe different objects and should not be substituted for one another.
 
-Snapshot predecessor links preserve a chain of table states. Removing a resource from the current snapshot does not delete its physical object. The normal write and compact paths retain those old files; they do not implement a general vacuum or a transactional rollback API. Deleting a SimpleTable removes its native `tables/<simple_name>/` tree and catalog entries, but does not remove its separately located mirrors. Deleting the containing SuperTable removes the entire `<organization>/<super_name>/` tree, including mirrors.
+Snapshot predecessor links preserve a chain of table states. Removing a resource from the current snapshot does not delete its physical object. The normal write and compact paths retain those old files; they do not implement a general vacuum or a transactional rollback API. Deleting a SimpleTable first removes its separately located mirrors, then removes its native `tables/<simple_name>/` tree and catalog metadata under the deletion fence. A failed mirror or native deletion stops the sequence for a retry. Deleting the containing SuperTable removes the entire `<organization>/<super_name>/` tree, including mirrors.
 
 See [catalog publication](05_redis_catalog.md), [writer commit sequence](06_data_writer.md), and [known implementation gaps](TODO.md).
 
@@ -168,8 +172,8 @@ See [catalog publication](05_redis_catalog.md), [writer commit sequence](06_data
 | `TableDefinition` | SuperTable, SimpleTable, SQL alias, referenced columns. |
 | `SuperSnapshot` | Table identity, leaf version, resolved file paths, referenced columns. |
 | `Reflection` | Storage type, estimated bytes, file count, snapshots, freshness, RBAC and tombstone view mappings. |
-| `RbacViewDef` | Allowed columns and SQL row predicate. |
-| `TombstoneDef` | Deletion-vector path(s) and cache key. |
+| `RbacViewDef` | Allowed columns, excluded columns, and SQL row predicate. |
+| `TombstoneDef` | Resolved deletion-vector paths, stable cache key, and stable part keys. |
 | `PredInterval` | Typed lower/upper predicate bounds and inclusivity. |
 
 These objects carry a query's resolved inputs; they are not the stored table snapshot format.
