@@ -15,8 +15,11 @@ import time).
 
 from __future__ import annotations
 
+import copy
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Optional
 
 from tests.characterization.harness import FIXED_NOW_MS, install_fake_redis
@@ -45,6 +48,37 @@ def load_catalog(catalog_path: str | Path) -> dict:
         return json.load(fh)
 
 
+@contextmanager
+def _current_spark_fixture(catalog: dict, catalog_dir: Path):
+    """Re-encode sealed data with the current writer for forced-Spark reads.
+
+    The sealed fixtures predate safe float-stat certificates and have no stats
+    artifact. Production correctly refuses to force Spark over that uncertain
+    layout. A disposable, value-preserving rewrite lets the cross-engine test
+    exercise Spark instead of turning that refusal into a skip or bypassing it.
+    """
+    import polars as pl
+
+    from supertable.config.settings import settings
+    from supertable.processing import _write_single_parquet_file
+
+    home = Path(settings.SUPERTABLE_HOME).expanduser()
+    home.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="spark-fixture-", dir=home) as temporary:
+        migrated = copy.deepcopy(catalog)
+        for simple_name, table in migrated["tables"].items():
+            resources = []
+            for position, resource in enumerate(table["resources"]):
+                source = catalog_dir / resource["file"]
+                target = Path(temporary) / simple_name / str(position)
+                _write_single_parquet_file(
+                    write_df=pl.read_parquet(source), overwrite_columns=[],
+                    target_dir=str(target), new_resources=resources,
+                )
+            table["resources"] = resources
+        yield migrated
+
+
 def inject_catalog(catalog: dict, catalog_dir: Path) -> None:
     """Bootstrap the supertable + write every table's config + leaf payload into
     the currently-patched (fake) Redis, exactly as the writer would shape it."""
@@ -69,6 +103,8 @@ def inject_catalog(catalog: dict, catalog_dir: Path) -> None:
         for r in t["resources"]:
             abs_file = str((catalog_dir / r["file"]).resolve())
             entry = {"file": abs_file, "rows": r.get("rows"), "columns": r.get("columns")}
+            if "float_statistics" in r:
+                entry["float_statistics"] = r["float_statistics"]
             try:
                 entry["file_size"] = Path(abs_file).stat().st_size
             except OSError:
@@ -161,27 +197,32 @@ def read_current_table(
     catalog_dir = catalog_path.parent
     catalog = load_catalog(catalog_path)
 
-    if fresh_redis:
-        # A clean catalog per call so repeated reads never see stale state.
-        install_fake_redis()
-
-    inject_catalog(catalog, catalog_dir)
-
-    if spark_cluster is not None:
-        register_spark_cluster(catalog, spark_cluster)
-
-    from supertable.data_reader import query_sql
-
-    statement = build_sql(table_name, projection, filters, sql)
-    columns, rows, columns_meta = query_sql(
-        organization=catalog["organization"],
-        super_name=catalog["super_name"],
-        sql=statement,
-        limit=limit,
-        engine=_engine(engine),
-        role_name="superadmin",
+    migration = (
+        _current_spark_fixture(catalog, catalog_dir)
+        if spark_cluster is not None else nullcontext(catalog)
     )
-    return TableResult.from_columns_rows(columns, rows)
+    with migration as active_catalog:
+        if fresh_redis:
+            # A clean catalog per call so repeated reads never see stale state.
+            install_fake_redis()
+
+        inject_catalog(active_catalog, catalog_dir)
+
+        if spark_cluster is not None:
+            register_spark_cluster(active_catalog, spark_cluster)
+
+        from supertable.data_reader import query_sql
+
+        statement = build_sql(table_name, projection, filters, sql)
+        columns, rows, columns_meta = query_sql(
+            organization=active_catalog["organization"],
+            super_name=active_catalog["super_name"],
+            sql=statement,
+            limit=limit,
+            engine=_engine(engine),
+            role_name="superadmin",
+        )
+        return TableResult.from_columns_rows(columns, rows)
 
 
 def read_scenario(
