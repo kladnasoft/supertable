@@ -96,6 +96,7 @@ def mock_catalog():
     cat.acquire_simple_lock.return_value = "lock-token-abc"
     cat.release_simple_lock.return_value = True
     cat.set_leaf_payload_cas.return_value = 1
+    cat.commit_leaf_and_bump_root.return_value = (2, 3)
     cat.bump_root.return_value = 1
     cat.root_exists.return_value = True
     cat.leaf_exists.return_value = True
@@ -382,6 +383,7 @@ class TestWriteHappyPath:
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.release_simple_lock.return_value = True
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         mock_cat.bump_root.return_value = 1
         MockCat.return_value = mock_cat
 
@@ -424,8 +426,8 @@ class TestWriteHappyPath:
         )
         mock_cat.acquire_simple_lock.assert_called_once()
         mock_cat.release_simple_lock.assert_called_once()
-        mock_cat.set_leaf_payload_cas.assert_called_once()
-        mock_cat.bump_root.assert_called_once()
+        mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        mock_cat.commit_leaf_and_bump_root.assert_called_once()
         mock_simple.update.assert_called_once()
         mock_mon.log_metric.assert_called_once()
         MockMirror.mirror_if_enabled.assert_called_once()
@@ -452,6 +454,7 @@ class TestWriteHappyPath:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"x": [1]})
@@ -503,6 +506,7 @@ class TestWriteDeleteOnly:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1], "val": ["x"]})
@@ -551,6 +555,7 @@ class TestWriteDeleteOnly:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -655,6 +660,7 @@ class TestWriteNewerThan:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1, 2], "ts": [100, 200]})
@@ -703,6 +709,7 @@ class TestWriteNewerThan:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         # Pass newer_than but empty overwrite_columns → validation will fail
@@ -779,6 +786,7 @@ class TestWriteLockLifecycle:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -895,6 +903,7 @@ class TestWriteLockLifecycle:
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.release_simple_lock.side_effect = RuntimeError("release boom")
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -943,6 +952,7 @@ class TestWriteCASFallback:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.set_leaf_payload_cas.side_effect = Exception("no payload support")
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         mock_cat.set_leaf_path_cas.return_value = 1
         mock_cat.bump_root.return_value = 1
         MockCat.return_value = mock_cat
@@ -962,8 +972,9 @@ class TestWriteCASFallback:
         dw = DataWriter("s", "o")
         result = dw.write("admin", "tbl", _arrow_table({"id": [1]}), ["id"])
 
-        mock_cat.set_leaf_payload_cas.assert_called_once()
-        mock_cat.set_leaf_path_cas.assert_called_once()
+        mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        mock_cat.set_leaf_payload_cas.assert_not_called()
+        mock_cat.set_leaf_path_cas.assert_not_called()
         assert result is not None
 
 
@@ -995,6 +1006,7 @@ class TestWriteMirroring:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -1010,11 +1022,13 @@ class TestWriteMirroring:
         mock_get_mon.return_value = MagicMock()
 
         from supertable.data_writer import DataWriter
+        from supertable.errors import CommitOutcome, SecondaryOutputError
         dw = DataWriter("s", "o")
-        result = dw.write("admin", "tbl", _arrow_table({"id": [1]}), ["id"])
+        with pytest.raises(SecondaryOutputError) as raised:
+            dw.write("admin", "tbl", _arrow_table({"id": [1]}), ["id"])
 
-        # Should succeed despite mirror failure
-        assert result is not None
+        assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
+        assert raised.value.snapshot_path == "/np"
         MockMirror.mirror_if_enabled.assert_called_once()
 
 
@@ -1046,6 +1060,7 @@ class TestWriteMonitoring:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -1101,6 +1116,7 @@ class TestWriteMonitoring:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -1221,6 +1237,7 @@ class TestWriteAccessControl:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -1360,6 +1377,7 @@ class TestWriteMonitoringPayload:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1, 2], "val": ["a", "b"]})
@@ -1547,6 +1565,7 @@ class TestWriteUpdateIntegration:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -1614,6 +1633,7 @@ class TestWriteBumpRoot:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"a": [1]})
@@ -1631,8 +1651,8 @@ class TestWriteBumpRoot:
         dw = DataWriter("mysup", "myorg")
         dw.write("admin", "tbl", _arrow_table({"a": [1]}), ["a"])
 
-        mock_cat.bump_root.assert_called_once()
-        call_kwargs = mock_cat.bump_root.call_args
+        mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        call_kwargs = mock_cat.commit_leaf_and_bump_root.call_args
         assert call_kwargs[0][0] == "myorg"
         assert call_kwargs[0][1] == "mysup"
 
@@ -1665,6 +1685,7 @@ class TestWriteEmptyDataFrame:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": []}).cast({"id": pl.Int64})
@@ -1736,6 +1757,7 @@ class TestWriteReturnValue:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         # delete_only: total_columns == dataframe.width (2 here), inserted == 0,
@@ -1800,6 +1822,7 @@ class TestWriteOverwriteResolution:
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1], "ts": [100]})
@@ -1853,6 +1876,7 @@ def _mk_compaction_catalog():
     cat.acquire_simple_lock.return_value = "t"
     cat.release_simple_lock.return_value = True
     cat.set_leaf_payload_cas.return_value = 1
+    cat.commit_leaf_and_bump_root.return_value = (2, 3)
     cat.bump_root.return_value = 1
     return cat
 
@@ -2144,6 +2168,7 @@ class TestLockFenceBeforeCommit:
         mock_cat.acquire_simple_lock.return_value = "tok"
         mock_cat.release_simple_lock.return_value = True
         mock_cat.set_leaf_payload_cas.return_value = 1
+        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
         mock_cat.bump_root.return_value = 1
         mock_cat.verify_simple_lock.return_value = verify_result
         MockCat.return_value = mock_cat
@@ -2187,6 +2212,7 @@ class TestLockFenceBeforeCommit:
         mock_cat, mock_simple = self._wire(
             MockST, MockCat, MockSimple, mock_from_arrow, verify_result=False,
         )
+        mock_cat.commit_leaf_and_bump_root.side_effect = LockLostError("o1", "s1", "my_tbl")
 
         dw = DataWriter("s1", "o1")
         with pytest.raises(LockLostError):
@@ -2222,9 +2248,9 @@ class TestLockFenceBeforeCommit:
         result = dw.write("admin", "my_tbl", _arrow_table({"id": [1, 2]}), ["id"])
 
         assert result is not None
-        mock_cat.verify_simple_lock.assert_called_once_with("o1", "s1", "my_tbl", "tok")
-        mock_cat.set_leaf_payload_cas.assert_called_once()
-        mock_cat.bump_root.assert_called_once()
+        mock_cat.verify_simple_lock.assert_not_called()
+        mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        mock_cat.commit_leaf_and_bump_root.assert_called_once()
 
     @patch(_PATCH_GET_MON_LOGGER)
     @patch(_PATCH_MIRROR)
@@ -2251,4 +2277,4 @@ class TestLockFenceBeforeCommit:
         result = dw.write("admin", "my_tbl", _arrow_table({"id": [1, 2]}), ["id"])
 
         assert result is not None
-        mock_cat.set_leaf_payload_cas.assert_called_once()
+        mock_cat.commit_leaf_and_bump_root.assert_called_once()

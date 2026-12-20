@@ -114,9 +114,11 @@ class FakeCatalog:
         self._table_configs: Dict[str, Dict] = {}
         self._simple_tables: set = set()
         self._rowid_counter: int = 0
+        self.r = MagicMock(name="catalog_redis")
 
         # Tracking
         self.bump_root_calls: list = []
+        self.commit_calls: list = []
         self.set_leaf_payload_cas_calls: list = []
         self.set_leaf_path_cas_calls: list = []
         self.release_calls: list = []
@@ -164,6 +166,17 @@ class FakeCatalog:
         ver = (self._leaves.get(key, {}).get("version", -1)) + 1
         self._leaves[key] = {"version": ver, "path": path}
         return ver
+
+    def commit_leaf_and_bump_root(self, org, sup, simple, payload, path, **options):
+        """Test-double form of the catalog's atomic leaf/root publication."""
+        self.commit_calls.append((org, sup, simple, payload, path, options))
+        key = f"{org}:{sup}:{simple}"
+        version = self._leaves.get(key, {}).get("version", 0) + 1
+        self._leaves[key] = {"version": version, "path": path, "payload": payload}
+        root_key = f"{org}:{sup}"
+        root_version = self._roots.get(root_key, {}).get("version", 0) + 1
+        self._roots[root_key] = {"version": root_version}
+        return version, root_version
 
     def bump_root(self, org, sup, now_ms=None):
         self.bump_root_calls.append((org, sup, now_ms))
@@ -590,12 +603,12 @@ class TestWriteAppend:
     def test_append_bumps_root(self, writer, fake_catalog):
         data = _simple_arrow(3)
         writer.write("admin", "t1", data, overwrite_columns=[])
-        assert len(fake_catalog.bump_root_calls) == 1
+        assert len(fake_catalog.commit_calls) == 1
 
     def test_append_sets_leaf_payload(self, writer, fake_catalog):
         data = _simple_arrow(3)
         writer.write("admin", "t1", data, overwrite_columns=[])
-        assert len(fake_catalog.set_leaf_payload_cas_calls) == 1
+        assert len(fake_catalog.commit_calls) == 1
 
     def test_monitoring_enqueued(self, writer):
         data = _simple_arrow(3)
@@ -774,14 +787,16 @@ class TestWriteCASFallback:
         data = _simple_arrow(3)
         result = writer.write("admin", "t1", data, overwrite_columns=[])
         assert result is not None
-        assert len(fake_catalog.set_leaf_path_cas_calls) == 1
+        assert len(fake_catalog.commit_calls) == 1
+        assert len(fake_catalog.set_leaf_payload_cas_calls) == 0
+        assert len(fake_catalog.set_leaf_path_cas_calls) == 0
 
     def test_payload_cas_success_no_fallback(self, writer, fake_catalog):
         fake_catalog.leaf_payload_cas_should_fail = False
 
         data = _simple_arrow(3)
         writer.write("admin", "t1", data, overwrite_columns=[])
-        assert len(fake_catalog.set_leaf_payload_cas_calls) == 1
+        assert len(fake_catalog.commit_calls) == 1
         assert len(fake_catalog.set_leaf_path_cas_calls) == 0
 
 
@@ -798,9 +813,11 @@ class TestWriteMirroring:
 
         with patch("supertable.data_writer.MirrorFormats", mock_mirror):
             data = _simple_arrow(3)
-            result = writer.write("admin", "t1", data, overwrite_columns=[])
-            # Write should still succeed
-            assert result is not None
+            from supertable.errors import CommitOutcome, SecondaryOutputError
+            with pytest.raises(SecondaryOutputError) as raised:
+                writer.write("admin", "t1", data, overwrite_columns=[])
+            assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
+            assert raised.value.failed_outputs
 
     def test_mirror_called_with_correct_args(self, writer):
         mock_mirror = writer._mocks["mirror"]
@@ -980,7 +997,7 @@ class TestWriteSequential:
 
         assert result1 is not None
         assert result2 is not None
-        assert len(fake_catalog.bump_root_calls) == 2
+        assert len(fake_catalog.commit_calls) == 2
 
     def test_write_to_different_tables(self, writer, fake_catalog):
         """Writes to different simple tables should each get their own lock."""
