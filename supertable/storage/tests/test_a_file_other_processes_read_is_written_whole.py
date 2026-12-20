@@ -26,8 +26,8 @@ from supertable.storage.local_storage import LocalStorage
 
 
 @pytest.fixture
-def storage():
-    return LocalStorage()
+def storage(tmp_path):
+    return LocalStorage(root=tmp_path)
 
 
 def test_the_bytes_are_written_and_the_folders_made(storage, tmp_path):

@@ -3,6 +3,7 @@ import errno
 import hashlib
 import json
 import os
+import ntpath
 import glob
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -13,7 +14,10 @@ import time
 from typing import Any, Dict, List, Optional
 
 from supertable.config.homedir import get_app_home, unwritable_app_home
-from supertable.storage.storage_interface import StorageInterface, ask_before_change, before_change, json_text
+from supertable.config.settings import settings
+from supertable.storage.storage_interface import (
+    StorageInterface, _has_parent_segment, ask_before_change, before_change, json_text,
+)
 
 
 def _stage_prefix(path: str) -> str:
@@ -58,20 +62,48 @@ class LocalStorage(StorageInterface):
     A local disk-based implementation of StorageInterface.
     """
 
-    def __init__(self, root: Optional[str] = None):
-        self._root = os.path.abspath(os.path.expanduser(root)) if root else None
+    def __init__(self, root: Optional[str] = None, allowed_roots=None):
+        self._root = os.path.abspath(os.path.expanduser(os.fspath(root))) if root else None
+        self._allowed_roots = tuple(
+            os.path.realpath(os.path.abspath(os.path.expanduser(os.fspath(item))))
+            for item in (allowed_roots or ())
+        )
 
     @property
     def root(self) -> str:
         return self._root or get_app_home()
 
     def absolute_path(self, path: str) -> str:
-        """Resolve a LOCAL key beneath the selected application home."""
-        key = os.fspath(path)
-        if os.path.isabs(key):
-            return key
-        root = self.root
-        return os.path.join(os.fsencode(root) if isinstance(key, bytes) else root, key)
+        """Resolve a key beneath the lake root or an explicitly allowed root."""
+        key = os.fsdecode(os.fspath(path))
+        if "\0" in key:
+            raise ValueError("Local storage path contains a NUL character")
+        if "://" in key:
+            raise ValueError("Local storage raw paths must not be URIs")
+        if _has_parent_segment(key):
+            raise ValueError("Local storage path contains path traversal")
+        if os.name != "nt" and ntpath.splitdrive(key)[0]:
+            raise ValueError("Local storage path has an unexpected drive qualification")
+        if os.path.splitdrive(key)[0] and not os.path.isabs(key):
+            raise ValueError("Local storage path has a drive but no absolute root")
+
+        physical = os.path.abspath(
+            key if os.path.isabs(key) else os.path.join(self.root, key)
+        )
+        candidate = os.path.realpath(physical)
+        allowed = [os.path.realpath(self.root), *self._allowed_roots]
+        configured = settings.SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES
+        allowed.extend(
+            os.path.realpath(os.path.abspath(os.path.expanduser(item)))
+            for item in configured.split(os.pathsep) if item.strip()
+        )
+        for root in allowed:
+            try:
+                if os.path.normcase(os.path.commonpath([candidate, root])) == os.path.normcase(root):
+                    return physical
+            except ValueError:
+                continue
+        raise ValueError(f"Local storage path resolves outside every allowed root: {key!r}")
 
     def _mutation_path(self, path: str) -> str:
         if self._root is None and not os.path.isabs(path):

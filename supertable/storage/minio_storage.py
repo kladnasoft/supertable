@@ -18,7 +18,7 @@ from minio.commonconfig import CopySource
 from minio.deleteobjects import DeleteObject
 from minio.error import S3Error
 
-from supertable.storage.storage_interface import StorageInterface, json_text
+from supertable.storage.storage_interface import StorageInterface, _logical_object_key, json_text
 
 
 class MinioStorage(StorageInterface):
@@ -30,7 +30,7 @@ class MinioStorage(StorageInterface):
     def __init__(self, bucket_name: str, client: Minio, base_prefix: str = ""):
         self.bucket_name = bucket_name
         self.client = client
-        self.base_prefix = base_prefix.strip("/") if base_prefix else ""
+        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
         self.endpoint_url: Optional[str] = None
         self.region: Optional[str] = None
         self.url_style: str = "path"  # DuckDB: 'path' | 'vhost'
@@ -144,8 +144,7 @@ class MinioStorage(StorageInterface):
             prefer_httpfs if prefer_httpfs is not None
             else settings.SUPERTABLE_DUCKDB_USE_HTTPFS
         )
-        key = (key or "").lstrip("/")
-        full_key = f"{self.base_prefix}/{key}" if self.base_prefix else key
+        full_key = self._with_base(key or "")
         if prefer_httpfs:
             parsed = urlparse(self.endpoint_url or "")
             host = parsed.netloc or parsed.path or ""
@@ -155,7 +154,7 @@ class MinioStorage(StorageInterface):
 
     def presign(self, key: str, expiry_seconds: int = 3600) -> str:
         """Return a presigned GET URL: http(s)://host/bucket/key?...X-Amz-..."""
-        full_key = self._with_base(key.lstrip("/"))
+        full_key = self._with_base(key)
         return self.client.presigned_get_object(
             self.bucket_name,
             full_key,

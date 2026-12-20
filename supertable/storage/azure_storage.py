@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient, ContentSettings
 
-from supertable.storage.storage_interface import StorageInterface, json_text
+from supertable.storage.storage_interface import StorageInterface, _logical_object_key, json_text
 
 
 def _parse_abfss(uri: str) -> Tuple[str, str, str, str]:
@@ -54,7 +54,7 @@ class AzureBlobStorage(StorageInterface):
         self.container_name = container_name
         self.svc = blob_service_client
         self.container = self.svc.get_container_client(container_name)
-        self.base_prefix = base_prefix.strip("/")
+        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
 
     # -------------------------
     # Factory
@@ -149,8 +149,7 @@ class AzureBlobStorage(StorageInterface):
     # -------------------------
     def to_duckdb_path(self, key: str, prefer_httpfs: Optional[bool] = None) -> str:
         """Return an Azure path usable by DuckDB (azure:// or https:// form)."""
-        key = (key or "").lstrip("/")
-        full_key = f"{self.base_prefix}/{key}" if self.base_prefix else key
+        full_key = self._with_base(key or "")
         prefer_httpfs = (
             prefer_httpfs if prefer_httpfs is not None
             else settings.SUPERTABLE_DUCKDB_USE_HTTPFS
@@ -204,10 +203,7 @@ class AzureBlobStorage(StorageInterface):
     # Helpers
     # -------------------------
     def _with_base(self, path: str) -> str:
-        path = path.strip("/")
-        if self.base_prefix:
-            return f"{self.base_prefix}/{path}" if path else self.base_prefix
-        return path
+        return super()._with_base(path)
 
     # A user delegation key costs a round trip to Azure and signs any number
     # of SAS URLs until it expires, so one is fetched and reused rather than

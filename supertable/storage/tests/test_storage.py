@@ -252,7 +252,7 @@ class TestLocalStorage(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="test_local_storage_")
-        self.storage = LocalStorage()
+        self.storage = LocalStorage(root=self.tmpdir)
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -892,8 +892,8 @@ class TestMinioStorage(unittest.TestCase):
 
     def test_to_duckdb_path_s3_strips_leading_slash(self):
         s, _ = self._make_storage()
-        result = s.to_duckdb_path("/some/key.parquet", prefer_httpfs=False)
-        self.assertEqual(result, "s3://test-bucket/some/key.parquet")
+        with self.assertRaises(ValueError):
+            s.to_duckdb_path("/some/key.parquet", prefer_httpfs=False)
 
     def test_to_duckdb_path_httpfs(self):
         s, _ = self._make_storage()
@@ -938,10 +938,9 @@ class TestMinioStorage(unittest.TestCase):
 
     def test_presign_strips_leading_slash(self):
         s, client = self._make_storage()
-        client.presigned_get_object.return_value = "url"
-        s.presign("/leading/slash/key")
-        args = client.presigned_get_object.call_args
-        self.assertEqual(args[0][1], "leading/slash/key")
+        with self.assertRaises(ValueError):
+            s.presign("/leading/slash/key")
+        client.presigned_get_object.assert_not_called()
 
     # ---- _get_object_safe ----
 
@@ -1422,8 +1421,8 @@ class TestS3Storage(unittest.TestCase):
 
     def test_to_duckdb_path_strips_leading_slash(self):
         s, _ = self._make_storage()
-        result = s.to_duckdb_path("/key.parquet", prefer_httpfs=False)
-        self.assertEqual(result, "s3://test-bucket/key.parquet")
+        with self.assertRaises(ValueError):
+            s.to_duckdb_path("/key.parquet", prefer_httpfs=False)
 
     def test_to_duckdb_path_env_fallback(self):
         # to_duckdb_path consults settings.SUPERTABLE_DUCKDB_USE_HTTPFS.
@@ -1444,10 +1443,9 @@ class TestS3Storage(unittest.TestCase):
 
     def test_presign_strips_leading_slash(self):
         s, client = self._make_storage()
-        client.generate_presigned_url.return_value = "url"
-        s.presign("/leading/key")
-        params = client.generate_presigned_url.call_args[1]["Params"]
-        self.assertEqual(params["Key"], "leading/key")
+        with self.assertRaises(ValueError):
+            s.presign("/leading/key")
+        client.generate_presigned_url.assert_not_called()
 
     # ---- _normalize_bucket_region ----
 

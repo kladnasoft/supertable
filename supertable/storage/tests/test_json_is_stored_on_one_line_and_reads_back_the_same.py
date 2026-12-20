@@ -132,7 +132,7 @@ class TestWhatIsKeptAsItWas:
 
 @pytest.fixture
 def local(tmp_path):
-    return LocalStorage(), tmp_path
+    return LocalStorage(root=tmp_path), tmp_path
 
 
 @pytest.mark.parametrize("name", sorted(DOCUMENTS))

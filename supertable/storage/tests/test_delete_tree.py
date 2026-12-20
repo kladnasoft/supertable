@@ -185,7 +185,7 @@ class TestDeleteTreeLocalParity:
 
     def setup_method(self):
         self.tmp = tempfile.mkdtemp()
-        self.storage = LocalStorage()
+        self.storage = LocalStorage(root=self.tmp)
         for rel in (
             "org/sup/tables/t/snapshots/v0.json",
             "org/sup/tables/t/data/year=2026/part-0.parquet",

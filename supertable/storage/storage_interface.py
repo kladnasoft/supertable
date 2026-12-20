@@ -1,11 +1,36 @@
 # route: supertable.storage.storage_interface
 import abc
 import json
+import os
+import posixpath
+import re
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional
 import pyarrow as pa
 
 from supertable.utils.helper import fold_column_name
+
+
+def _has_parent_segment(path: str) -> bool:
+    """Recognize traversal on either separator, independent of the host OS."""
+    return ".." in str(path).replace("\\", "/").split("/")
+
+
+def _logical_object_key(path, *, label: str = "path") -> str:
+    """Validate and normalize one bucket-relative logical key before any I/O."""
+    key = os.fsdecode(os.fspath(path))
+    if "\0" in key:
+        raise ValueError(f"Storage {label} contains a NUL character")
+    if key.startswith(("/", "\\")):
+        raise ValueError(f"Storage {label} must be relative to its configured prefix")
+    if "://" in key or re.match(r"^[A-Za-z]:", key):
+        raise ValueError(f"Storage {label} must not be a URI or drive-qualified path")
+    if _has_parent_segment(key):
+        raise ValueError(f"Storage {label} contains path traversal")
+    if not key:
+        return ""
+    normalized = posixpath.normpath(key)
+    return "" if normalized == "." else normalized
 
 
 def json_text(data: Any) -> str:
@@ -45,11 +70,12 @@ class StorageInterface(abc.ABC):
     base_prefix: str = ""
 
     def _with_base(self, path: str) -> str:
-        """Prepend base_prefix to path if set. No-op when base_prefix is empty."""
-        path = path.strip("/")
-        if self.base_prefix:
-            return f"{self.base_prefix}/{path}" if path else self.base_prefix
-        return path
+        """Return a validated physical key beneath exactly ``base_prefix``."""
+        base = _logical_object_key(self.base_prefix or "", label="base_prefix")
+        key = _logical_object_key(path)
+        if base:
+            return f"{base}/{key}" if key else base
+        return key
 
 
     @abc.abstractmethod

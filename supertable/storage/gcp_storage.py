@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 from google.cloud import storage
 from google.api_core.exceptions import NotFound
 
-from supertable.storage.storage_interface import StorageInterface, json_text
+from supertable.storage.storage_interface import StorageInterface, _logical_object_key, json_text
 
 
 class GCSStorage(StorageInterface):
@@ -58,7 +58,7 @@ class GCSStorage(StorageInterface):
 
         self.bucket_name = bucket
         self.bucket = self.client.bucket(bucket)
-        self.base_prefix = base_prefix.strip("/") if base_prefix else ""
+        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
 
     # -------------------------
     # Factory
@@ -100,8 +100,7 @@ class GCSStorage(StorageInterface):
     # -------------------------
     def to_duckdb_path(self, key: str, prefer_httpfs: Optional[bool] = None) -> str:
         """Return a GCS path usable by DuckDB (gcs:// or https:// form)."""
-        key = (key or "").lstrip("/")
-        full_key = f"{self.base_prefix}/{key}" if self.base_prefix else key
+        full_key = self._with_base(key or "")
         prefer_httpfs = (
             prefer_httpfs if prefer_httpfs is not None
             else settings.SUPERTABLE_DUCKDB_USE_HTTPFS
@@ -113,7 +112,7 @@ class GCSStorage(StorageInterface):
     def presign(self, key: str, expiry_seconds: int = 3600) -> str:
         """Return a presigned (signed) GET URL for the object."""
         from datetime import timedelta
-        full_key = self._with_base(key.lstrip("/"))
+        full_key = self._with_base(key)
         blob = self.bucket.blob(full_key)
         return blob.generate_signed_url(
             version="v4",

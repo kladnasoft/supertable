@@ -15,7 +15,7 @@ from botocore.exceptions import ClientError
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from supertable.storage.storage_interface import StorageInterface, json_text
+from supertable.storage.storage_interface import StorageInterface, _logical_object_key, json_text
 
 
 class S3Storage(StorageInterface):
@@ -40,7 +40,7 @@ class S3Storage(StorageInterface):
             **_: Any,
     ):
         self.bucket_name = bucket_name
-        self.base_prefix = base_prefix.strip("/") if base_prefix else ""
+        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
         if endpoint_url and "://" not in endpoint_url:
             endpoint_url = "https://" + endpoint_url
         if endpoint_url:
@@ -112,8 +112,7 @@ class S3Storage(StorageInterface):
             prefer_httpfs if prefer_httpfs is not None
             else settings.SUPERTABLE_DUCKDB_USE_HTTPFS
         )
-        key = (key or "").lstrip("/")
-        full_key = f"{self.base_prefix}/{key}" if self.base_prefix else key
+        full_key = self._with_base(key or "")
         if prefer_httpfs:
             parsed = urlparse(self.endpoint_url or "")
             host = parsed.netloc or parsed.path or ""
@@ -125,7 +124,7 @@ class S3Storage(StorageInterface):
 
     def presign(self, key: str, expiry_seconds: int = 3600) -> str:
         self._ensure_bucket_region()
-        full_key = self._with_base(key.lstrip("/"))
+        full_key = self._with_base(key)
         return self.client.generate_presigned_url(
             ClientMethod="get_object",
             Params={"Bucket": self.bucket_name, "Key": full_key},

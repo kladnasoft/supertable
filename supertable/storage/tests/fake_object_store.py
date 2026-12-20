@@ -43,7 +43,7 @@ from typing import Any, Dict, List, Optional
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from supertable.storage.storage_interface import StorageInterface
+from supertable.storage.storage_interface import StorageInterface, _logical_object_key
 
 
 class FakeObjectStore(StorageInterface):
@@ -61,7 +61,7 @@ class FakeObjectStore(StorageInterface):
         base_prefix: str = "",
         objects: Optional[Dict[str, bytes]] = None,
     ):
-        self.base_prefix = base_prefix.strip("/")
+        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
         # Keyed by the FULL key (base_prefix included), like the real bucket.
         self._objects: Dict[str, bytes] = {}
         # Test-visible bookkeeping.
