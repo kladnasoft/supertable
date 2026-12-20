@@ -1,13 +1,17 @@
-# CURRENT_BEHAVIOR.md — sealed read semantics of the pre-`__rowid` engine
+# Historical read semantics of the pre-`__rowid` engine
 
-> Derived from the **actual code and generated SQL**, not from intended/assumed
-> behavior. Every claim cites the source it was read from. This document is the
-> human-readable companion to the sealed golden corpus under `tests/golden/`.
+> **Historical record, not current behavior.** This describes the engine as it
+> was before the internal-row-ID and deletion-vector migration. Paths such as
+> `supertable/engine/duckdb_lite.py`, key-based tombstones, and the output
+> coercions below are not the current implementation. For current behavior, see
+> [the golden-suite guide](TESTING.md), [the data model](../docs/03_data_model.md),
+> and [the reader guide](../docs/10_data_reader.md).
 >
-> **The current implementation is the sole compatibility oracle.** Nothing here
-> is a recommendation to change; it is a description of what the code does *now*,
-> frozen before the internal-row-identifier + hybrid-deletion-vector + compaction
-> migration.
+> The claims below were derived from that older implementation and its generated
+> SQL, with source references retained as historical evidence. It was originally
+> the human-readable companion to the sealed golden corpus under `tests/golden/`;
+> the corpus has since been migrated to row-ID deletion vectors. Nothing here is
+> a recommendation to restore the older behavior.
 
 The read path builds a stack of per-query DuckDB views and executes the user SQL
 on top of them. Chain order (`supertable/engine/duckdb_lite.py:160-247`):
