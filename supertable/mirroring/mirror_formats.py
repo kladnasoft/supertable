@@ -17,7 +17,7 @@ from supertable.mirroring.mirror_parquet import write_parquet_table  # Parquet m
 from supertable.mirroring.mirror_live import forget_live_files, has_live_files, live_snapshot
 from supertable.mirroring.mirror_common import HANDED
 from supertable.mirroring import mirror_manifest
-from supertable.storage.storage_interface import ask_before_change
+from supertable.storage.storage_interface import ask_before_change, before_change
 
 
 class FormatMirror(str, Enum):
@@ -249,8 +249,15 @@ class MirrorFormats:
             except Exception:   # noqa: BLE001
                 pass
         catalog, token, _ = publication
-        with catalog.mirror_storage_write(org, sup, table_name, token):
-            MirrorFormats._write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication)
+        previous_guard = before_change.get()
+        try:
+            with catalog.mirror_storage_write(org, sup, table_name, token):
+                MirrorFormats._write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication)
+        finally:
+            try:
+                before_change.set(previous_guard)
+            finally:
+                before_change.set(previous_guard)
 
     @staticmethod
     def _write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication):

@@ -14,7 +14,7 @@ from supertable.rbac.role_manager import RoleManager
 from supertable.rbac.user_manager import UserManager
 from supertable.errors import SuperTableNotFoundError
 from supertable.storage.storage_factory import get_storage
-from supertable.storage.storage_interface import StorageInterface
+from supertable.storage.storage_interface import StorageInterface, before_change
 from supertable.redis_catalog import RedisCatalog
 from supertable.redis_keys import is_reserved_super_name, RESERVED_SUPER_NAMES
 
@@ -172,13 +172,20 @@ class SuperTable:
         # cannot remove raises, so reaching the next line means the data is
         # gone and the pointer to it may safely go too.
         token = uuid.uuid4().hex
+        previous_guard = before_change.get()
         try:
             intent_id = self.catalog.begin_namespace_deletion(self.organization, self.super_name, token)
             with self.catalog.storage_claim(self.organization, self.super_name, None, token):
                 removed = self.storage.delete_tree(base_dir)
                 self.catalog.delete_super_table(self.organization, self.super_name, deletion_token=token)
         finally:
-            self.catalog.release_storage_worker(self.organization, self.super_name, None, token)
+            try:
+                self.catalog.release_storage_worker(self.organization, self.super_name, None, token)
+            finally:
+                try:
+                    before_change.set(previous_guard)
+                finally:
+                    before_change.set(previous_guard)
 
         logger.info(
             f"Deleted SuperTable (storage): {base_dir} ({removed} object(s) removed, "

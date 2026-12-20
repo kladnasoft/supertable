@@ -44,11 +44,13 @@ import redis
 
 from supertable import redis_keys as RK
 from supertable.data_writer import DataWriter
+from supertable.errors import SecondaryOutputError
 from supertable.mirroring.mirror_formats import MirrorFormats
 from supertable.rbac.role_manager import RoleManager
 from supertable.redis_catalog import RedisCatalog
 from supertable.simple_table import SimpleTable
 from supertable.super_table import SuperTable
+from supertable.storage.storage_interface import before_change
 from tests.characterization.raw_files_oracle import ORG
 
 ROLE = "superadmin"
@@ -283,13 +285,14 @@ def test_the_lock_is_free_and_no_longer_renewed(holder, how, monkeypatch, hermet
     for catalog, token in released:
         assert key not in catalog._locker._held                 # nothing lists it: nothing renews it
         assert catalog._locker._hb_thread is None               # and the heartbeat has stopped
+    assert before_change.get() is None, "an interrupted operation leaked its storage guard"
 
 
 # What an ``Exception`` of the release did before, holder by holder: write and
 # compact go on without it (the output recovery runs inside a write), the
 # others raise it.
 AFTER_AN_ERROR = {
-    "write": "returned", "compact": "returned", "output recovery": "returned",
+    "write": "returned", "compact": "returned", "output recovery": "SecondaryOutputError",
     "manifest refresh": "RuntimeError", "drop": "RuntimeError", "resumed drop": "RuntimeError",
     "role set-up": "RuntimeError",
 }
@@ -314,6 +317,9 @@ def test_an_ordinary_error_of_the_release_is_not_answered_with_another_try(holde
         try:
             operation()
             outcome = "returned"
+        except SecondaryOutputError as error:
+            assert error.supertable_commit.value == "published"
+            outcome = "SecondaryOutputError"
         except RuntimeError as error:
             assert str(error) == "the release failed"
             outcome = "RuntimeError"

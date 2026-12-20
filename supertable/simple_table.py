@@ -13,6 +13,7 @@ from supertable.super_table import SuperTable
 from supertable.utils.helper import collect_schema, fold_column_name, generate_filename
 from supertable.legacy_columns import NAMES_CHECKED_KEY, UNCHECKED_FILES_KEY
 from supertable.utils.profiler import Profiler, get_null_profiler
+from supertable.storage.storage_interface import before_change
 import json
 from typing import Any, Dict, List, Optional
 
@@ -599,6 +600,7 @@ class SimpleTable:
         token = uuid.uuid4().hex
         released = False
         lease = token
+        previous_guard = before_change.get()
         try:
             lease = self.catalog.acquire_simple_lock(
                 org, sup, self.simple_name, ttl_s=30, timeout_s=60, token=token,
@@ -653,6 +655,11 @@ class SimpleTable:
                             self.catalog.release_simple_lock(org, sup, self.simple_name, lease or token)
                     except Exception:
                         pass
+                    finally:
+                        # A pending interruption can reach the with machinery
+                        # between entry and body and skip the inner __exit__.
+                        # Restore the caller's guard at this outer boundary too.
+                        before_change.set(previous_guard)
 
         logger.info(
             f"Deleted Table (storage): {simple_table_folder} ({removed} object(s) removed)"

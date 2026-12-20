@@ -87,6 +87,53 @@ class _StorageClaim:
         self.over = False
 
 
+class _StorageWork:
+    """Direct context manager whose own __exit__ restores the mutation guard."""
+
+    def __init__(self, catalog, key, lost):
+        self.catalog = catalog
+        self.key = key
+        self.lost = lost
+        self.ask = None
+        self.asked = None
+
+    def __enter__(self):
+        key = self.key
+        held = self.catalog.__dict__.setdefault("_storage_claims", {}).setdefault(key, _StorageClaim())
+        self.held = held
+        held.stop = threading.Event()
+        held.keeper = None
+        if held.sure_until and not held.over:
+            self.catalog._keep_storage_claim(key, held)
+
+        def ask():
+            if not self.catalog._storage_claim_is_sure(key):
+                raise self.lost()
+
+        self.ask = ask
+        self.asked = before_change.set(ask)
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        # Do not route this through generator/contextlib exception delivery:
+        # a pending KeyboardInterrupt must not skip restoration of the guard.
+        try:
+            if before_change.get() is self.ask:
+                before_change.reset(self.asked)
+        finally:
+            try:
+                if before_change.get() is self.ask:
+                    before_change.reset(self.asked)
+            finally:
+                try:
+                    if before_change.get() is self.ask:
+                        before_change.reset(self.asked)
+                finally:
+                    self.held.stop.set()
+                    self.held.stop = self.held.keeper = None
+        return False
+
+
 #: The clock ``_runs_read_only_scripts`` reads, so that a test can move it.
 _monotonic = time.monotonic
 
@@ -3616,29 +3663,9 @@ return 0
             logger.warning(f"[redis-catalog] storage claim of {key[:3]} could not be checked: {e}")
             return False
 
-    @contextmanager
     def _storage_work(self, key, lost: Callable[[], Exception]):
-        """Do the work of the block under the claim *key*: it is renewed for
-        that long, and every change to the storage the work asks about
-        (``storage_interface.before_change``) raises what *lost* returns once
-        the claim is not surely the worker's any more."""
-        held = self.__dict__.setdefault("_storage_claims", {}).setdefault(key, _StorageClaim())
-        held.stop = threading.Event()
-        held.keeper = None
-        if held.sure_until and not held.over:
-            self._keep_storage_claim(key, held)
-
-        def ask():
-            if not self._storage_claim_is_sure(key):
-                raise lost()
-
-        asked = before_change.set(ask)
-        try:
-            yield
-        finally:
-            before_change.reset(asked)
-            held.stop.set()
-            held.stop = held.keeper = None
+        """Return direct storage-work context; cleanup lives in its __exit__."""
+        return _StorageWork(self, key, lost)
 
     def storage_claim(self, org: str, sup: str, simple: Optional[str], token: str):
         """The block in which a drop removes what it claimed: *simple*'s
