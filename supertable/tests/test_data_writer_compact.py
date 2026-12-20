@@ -126,6 +126,7 @@ def _build_writer():
     dw.catalog = MagicMock()
     dw.catalog.acquire_simple_lock.return_value = "tok"
     dw.catalog.release_simple_lock.return_value = True
+    dw.catalog.commit_leaf_and_bump_root.return_value = (1, 1)
     dw.catalog.set_leaf_payload_cas.return_value = 1
     dw.catalog.bump_root.return_value = 1
     dw._table_config_cache = {}
@@ -653,8 +654,9 @@ class TestSnapshotCommit:
 
         dw.compact("admin", "tbl")
 
-        dw.catalog.set_leaf_payload_cas.assert_called_once()
-        dw.catalog.bump_root.assert_called_once()
+        dw.catalog.commit_leaf_and_bump_root.assert_called_once()
+        dw.catalog.set_leaf_payload_cas.assert_not_called()
+        dw.catalog.bump_root.assert_not_called()
 
 
 # ===========================================================================
