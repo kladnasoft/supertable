@@ -56,6 +56,16 @@ def test_thrift_hostile_identifier_returns_its_original_value(tmp_path):
     assert frame.rows() == [(17,)]
 
 
+def test_thrift_dotted_identifier_preserves_its_result_name(tmp_path):
+    path = str(tmp_path / "dotted.parquet")
+    _write(path, {"a.b": [17], "__rowid__": [1], "__timestamp__": [0]})
+
+    frame = _execute([path], 'SELECT "a.b" FROM t')
+
+    assert frame.columns == ["a.b"]
+    assert frame.rows() == [(17,)]
+
+
 def test_thrift_schema_evolution_and_tombstone_keep_columns_aligned(tmp_path):
     first = str(tmp_path / "first.parquet")
     second = str(tmp_path / "second.parquet")

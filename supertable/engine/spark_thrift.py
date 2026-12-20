@@ -14,6 +14,7 @@ from typing import Dict, List, Optional
 import polars as pl
 import pyarrow as pa
 import sqlglot
+from sqlglot import exp
 
 from supertable.config.defaults import logger
 from supertable.config.settings import settings
@@ -1223,6 +1224,7 @@ class SparkThriftExecutor:
                     cursor=cursor, connection=conn, views=created_views,
                     tables=created_tables, batch_rows=stream_batch_rows,
                     log_prefix=log_prefix, fetch_timeout=stmt_timeout,
+                    preserve_names=_quoted_dotted_result_names(parser),
                 )
                 # Ownership of the cursor, connection and temp views passes to
                 # the handle; the finally block below must not tear down what
@@ -1238,7 +1240,10 @@ class SparkThriftExecutor:
 
             # Buffered fallback. Executor always streams, but execute() is
             # called directly too, so it uses the same fail-closed type check.
-            schema = _spark_arrow_schema(_spark_description(cursor, conn))
+            schema = _spark_arrow_schema(
+                _spark_description(cursor, conn),
+                preserve_names=_quoted_dotted_result_names(parser),
+            )
             columns = schema.names if schema else []
             rows = cursor.fetchall()
             result = (pl.DataFrame(rows, schema=columns, orient="row")
@@ -1384,7 +1389,17 @@ def _spark_description(cursor, connection):
     return filled
 
 
-def _spark_arrow_schema(description) -> Optional[pa.Schema]:
+def _quoted_dotted_result_names(parser) -> set:
+    parsed = getattr(parser, "_parsed", None)
+    if parsed is None:
+        return set()
+    return {
+        node.name for node in parsed.find_all(exp.Identifier)
+        if node.args.get("quoted") and "." in node.name
+    }
+
+
+def _spark_arrow_schema(description, preserve_names=()) -> Optional[pa.Schema]:
     """Arrow schema from a cursor description, or None without a result set.
 
     Every column gets a type (see ``_HIVE_TO_ARROW``). A DECIMAL is
@@ -1412,7 +1427,8 @@ def _spark_arrow_schema(description) -> Optional[pa.Schema]:
                     f"Spark cannot preserve result column {name!r} of wire type "
                     f"{type_name or 'unknown'}; use DuckDB"
                 ) from None
-        fields.append(pa.field(name.split(".")[-1], arrow_type))
+        output_name = name if name in preserve_names else name.split(".")[-1]
+        fields.append(pa.field(output_name, arrow_type))
     return pa.schema(fields)
 
 
@@ -1447,7 +1463,7 @@ class SparkStreamHandle:
     """
 
     def __init__(self, cursor, connection, views, tables, batch_rows,
-                 log_prefix="", schema=None, fetch_timeout=None):
+                 log_prefix="", schema=None, fetch_timeout=None, preserve_names=()):
         self._cursor = cursor
         self._con = connection
         self._socket = _thrift_socket(connection)
@@ -1467,7 +1483,7 @@ class SparkStreamHandle:
         self.rows_streamed = 0
         self.on_close = None
         self.schema = schema or _spark_arrow_schema(
-            _spark_description(cursor, connection))
+            _spark_description(cursor, connection), preserve_names=preserve_names)
 
     def _to_batch(self, rows) -> pa.RecordBatch:
         # Rows arrive as tuples; Arrow wants columns, built as the schema says.
