@@ -61,7 +61,7 @@ A WHERE condition can rule a file out only when DuckDB confirms the condition in
 - A `SuperSnapshot` for each selected table, including its version, files, and schema columns.
 - Separate dictionaries to which the reader attaches RBAC and deletion-vector definitions.
 
-Missing requested columns, no selected snapshots, or a selected table without Parquet files raise an execution error. An existing but resource-free table is therefore different from a populated table whose SQL predicate returns zero rows.
+Missing requested columns, no selected snapshots, or a selected table with neither Parquet files nor a declared schema raise an execution error. An existing resource-free table with a declared schema is readable as a typed empty relation, so `SELECT COUNT(*)` can return zero. Predicate pruning retains a schema-covering subset rather than creating this state by removing every file.
 
 A query whose table name matches the SuperTable name addresses that table's own snapshot. To query several tables, name them in the SQL statement.
 
@@ -132,6 +132,14 @@ Spark's subsequent cluster selection also enforces each cluster's `max_bytes` wh
 Explicit `Engine.DUCKDB` bypasses routing. Explicit `Engine.SPARK_SQL` requests a cluster with `force=True` in both the materialized and the streaming executor, bypassing cluster byte ranges while still requiring an active cluster.
 
 `engine_lite_max_bytes` and `engine_freshness_sec` are present in configuration but do not participate in `Executor._auto_pick()`. The current executor always uses the `lite` DuckDB configuration; it does not select a separate `pro` execution implementation.
+
+`Executor._choose_engine()` applies correctness restrictions around that byte-based decision:
+
+- A row filter or excluded columns force AUTO to DuckDB. Explicit `Engine.SPARK_SQL` raises `PermissionError` for these policies instead of running without them.
+- `spark_fallback_required()` selects DuckDB for typed resource-free snapshots, declared nested/interval types, and syntactically nested or interval results. This applies to AUTO and an explicit Spark request.
+- If byte routing selected Spark but legacy floating-point statistics require materialization, AUTO switches to DuckDB; explicit Spark raises `ValueError` and asks for DuckDB or re-encoded files.
+
+These are execution eligibility rules, not a promise that Spark can run any query whose estimate exceeds its threshold.
 
 ## 4. DuckDB execution
 
@@ -270,9 +278,9 @@ Every form the read path hands DuckDB falls under one entry:
 | Azure with `SUPERTABLE_DUCKDB_USE_HTTPFS` | the blob URL without a signature | `https://` |
 | GCS | `gcs://bucket/key` | `gcs://` |
 | GCS with `SUPERTABLE_DUCKDB_USE_HTTPFS`, or presigned | `https://storage.googleapis.com/bucket/key`, with `X-Goog-*` parameters when signed | `https://` |
-| any | a key that is already a URL is passed on as it is | its scheme, if listed |
+| LOCAL | a key already containing `://` is returned unchanged by `to_duckdb_path()` | its scheme, if listed |
 
-The presigned forms come from `SUPERTABLE_DUCKDB_PRESIGNED` or from the retry a 301 or 403 on the first read takes. The parts of a deletion vector are resolved as data files are and fall under the same entries. `azure://container/key`, which the Azure storage returns when presigning is off, is not listed: DuckDB reads it only with its `azure` extension, which the package neither loads nor gives credentials, so that form is not readable with or without the lock.
+Object-storage adapters reject URI-qualified logical keys rather than passing them through this way. The presigned forms come from `SUPERTABLE_DUCKDB_PRESIGNED` or from the retry a 301 or 403 on the first read takes. The parts of a deletion vector are resolved as data files are and fall under the same entries. `azure://container/key`, which the Azure storage returns when presigning is off, is not listed: DuckDB reads it only with its `azure` extension, which the package neither loads nor gives credentials, so that form is not readable with or without the lock.
 
 URLs are allowed by scheme, not by bucket or host. DuckDB compares a URL prefix as text and does not resolve `..` in a URL, so `http://host/lake/../other/x` passes a `http://host/lake/` prefix and the server answers for `/other/`. A narrower entry would look like a boundary without being one, and a presigned URL of a form the list did not foresee would fail every read on the connection. Local paths are different: DuckDB resolves both the entries and each path it checks through `..` and symbolic links.
 
@@ -310,7 +318,7 @@ Organization engine configuration is resolved from Redis first, then environment
 | `SUPERTABLE_DUCKDB_USE_HTTPFS` | `false` | Use constructed HTTP URLs instead of S3 URLs when resolving object-store keys |
 | `SUPERTABLE_DUCKDB_ALLOW_EXTENSION_DOWNLOAD` | `false` | Permit installing `httpfs` if it is not already available |
 | `SUPERTABLE_DUCKDB_FILE_ACCESS_LOCK` | `true` | Lock the read connection's file access after its first query has loaded what it needs |
-| `SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES` | empty | Directories the locked connection may open beside the application home, separated by `:` |
+| `SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES` | empty | Directories the locked connection may open beside the application home, separated by `os.pathsep` (`:` on POSIX, `;` on Windows) |
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_MAX` | `64` | Views over local files a read connection keeps between queries; `0` keeps none |
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS` | `4194304` | Length of the kept views' SELECT texts together; a view takes about six times its text in memory |
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC` | `300` | Seconds without a read after which a kept view may be dropped |
@@ -335,13 +343,17 @@ The executor builds temporary Parquet views, combines multiple files with `UNION
 
 Both the materialized and the streaming executor ask Spark for a stream. `SparkThriftExecutor.execute()` then returns a `SparkStreamHandle`, which pulls rows with `fetchmany`, in batches of `SUPERTABLE_STREAM_BATCH_ROWS` or the `batch_rows` a stream asks for, and converts each batch to Arrow. The handle owns the query's cursor, Thrift session and temporary views, and drops and closes them once it is drained or closed. Called directly without a batch size, `execute()` fetches every row into a Polars DataFrame and tears down before it returns.
 
-The handle fixes its Arrow schema from the result's metadata before the first batch, so a stream has a schema before any row arrives and every batch shares it. BOOLEAN, the integer types, FLOAT, DOUBLE, BINARY and TIMESTAMP keep their types, a TIMESTAMP as microseconds without a time zone; STRING, VARCHAR and CHAR are strings. Spark sends a DATE as text, which the handle parses into a date. A DECIMAL keeps the precision and scale the server reports for its column. PyHive leaves those out of the cursor description, so when the result has a DECIMAL the handle reads the result metadata again, and a DECIMAL column without them fails the read. A NULL-typed column, such as `SELECT NULL`, is an Arrow null column. Every other type is a string: Spark sends ARRAY, MAP and STRUCT values as JSON text and intervals as text such as `1 00:00:00.000000000`, where DuckDB returns nested and interval types.
+The handle fixes its Arrow schema from the result's metadata before the first batch, so a stream has a schema before any row arrives and every batch shares it. BOOLEAN, the integer types, FLOAT, DOUBLE, BINARY and TIMESTAMP keep their types, a TIMESTAMP as microseconds without a time zone; STRING, VARCHAR and CHAR are strings. Spark sends a DATE as text, which the handle parses into a date. A DECIMAL keeps the precision and scale the server reports for its column. PyHive leaves those out of the cursor description, so when the result has a DECIMAL the handle reads the result metadata again, and a DECIMAL column without them fails the read. A NULL-typed column, such as `SELECT NULL`, is an Arrow null column.
+
+Spark transmits other types, including ARRAY, MAP, STRUCT, and intervals, as text. Returning those values as strings would change the result's type, so schema construction instead raises `UnsupportedSparkResultType`. Both materialized and streaming `Executor` calls catch that exception and retry on DuckDB, including after an explicit Spark request; plan statistics report DuckDB as the engine actually used. A direct `SparkThriftExecutor` call exposes the exception.
 
 `SUPERTABLE_SPARK_QUERY_TIMEOUT` (default 300 seconds) bounds a query once its session is open: the setup statements, the views, the `EXPLAIN`, the statement and the handle's read of the result metadata. `SUPERTABLE_SPARK_STATEMENT_TIMEOUT` (default 120 seconds) bounds the `EXPLAIN` and the user statement, each on its own, and each batch a stream handle fetches. A stream's rows are fetched after `execute()` returns, at the consumer's pace, so only that per-batch bound applies to them; called without a batch size, `execute()` fetches inside the query timeout. When a timeout fires, the connection's socket is shut down, which fails the call in flight at once; PyHive's socket has no timeout of its own. `SUPERTABLE_SPARK_CONNECT_TIMEOUT` (default 30 seconds) is sent as the session's `hive.server2.session.check.interval`; it does not limit the client's socket.
 
 `cancel()` is safe to call from another thread and makes no Thrift call. PyHive's client has no lock and the server answers one connection's requests in order, so a second call would wait behind the fetch in flight while both threads read the same socket. `cancel()` shuts the socket down instead: the fetch in flight, or the next one, raises a `RuntimeError` saying the stream was interrupted, which lets the stream-job runner record a cancelled or expired job as such. The server drops the session, and its temporary views with it, when the connection closes, so closing a cancelled or timed-out handle only closes its socket.
 
 ## 6. Results and monitoring
+
+`SHOW STATS` is handled by `DataReader` directly over the current snapshot's statistics, without a DuckDB or Spark executor. Role and share policy restrict the statistics rows to readable columns. When a row filter is present or the snapshot has any deletion-vector parts, all minimum/maximum value fields are nulled rather than recomputed, because file statistics can describe hidden rows; file, row-group, type, count, and size metadata remain available. See [Data reader](10_data_reader.md).
 
 Materialization consumes Arrow batches into a Polars DataFrame and always closes the handle. Duplicate column names gain numeric suffixes. Decimal values with scale zero are normalized toward integers. A column holding a value past the range of a 64-bit integer (a `SUM` over large whole numbers) stays the exact `DECIMAL(38,0)` DuckDB computed; it used to be turned into floating point, which lost its last digits.
 
