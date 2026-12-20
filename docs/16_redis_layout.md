@@ -45,6 +45,8 @@ The sentinel pattern `^_[a-z0-9][a-z0-9_-]*_$` is reserved. `is_reserved_org_nam
 | `meta_parquet_generation_index` | `L:meta:mirrors:parquet:<simple>:generation_index` | Sorted set of acknowledgement keys scored by expiry. Table drop removes indexed acknowledgements in batches. |
 | `meta_operation_generation` | `L:meta:root:operations:<simple>:generation` | Table incarnation for prepared operation IDs |
 | `meta_operation_receipt` | `L:meta:root:operations:<simple>:receipt:<operation_id>` | Expiring record of the role, request, attempt and result |
+| `meta_output_repair_prefix` | `L:meta:root:operations:<simple>:output-repair:` | Prefix for secondary-output repair state |
+| `meta_output_repair_current`, `meta_output_repair` | `L:meta:root:operations:<simple>:output-repair:current` | JSON string recording the current published snapshot's failed secondary outputs. Both builders return this same current-record key |
 | `meta_table_names` | `L:meta:table_names` | Set of simple-table names, populated by writer acceleration updates |
 | `meta_leaf` | `L:meta:leaf:doc:<simple>` | JSON string: version, timestamp, snapshot path, optional inline payload |
 | `meta_rowid_seq` | `L:meta:rowid_seq:doc:<simple>` | Integer string incremented with `INCRBY` |
@@ -103,6 +105,8 @@ The stage's data-file index is a storage JSON file, `<org>/<sup>/staging/<stage>
 | `share_doc` | `S:shares:doc:<share_id>` | JSON string: supplied share metadata |
 | `share_index` | `S:shares:index` | Set of share IDs |
 | `share_manifest_generation` | `S:shares:doc:<share_id>:manifest_generation:<incarnation>` | Integer string: last manifest generation issued under one share token, without TTL |
+| `unpublished_first_write` | `S:unpublished_first_write:<sha256(leaf + NUL + token)>` | Expiring string `1`: evidence of a first writer that has not published, retained for five minutes |
+| `retired_leaf` | `S:retired_leaf:<sha256(leaf)>` | Expiring string containing the removed leaf's last snapshot path, retained for five minutes to settle an unanswered commit |
 | `engine_thrifts` | `S:engine:thrifts` | Hash: Spark cluster ID → JSON configuration |
 | `engine_plugs` | `S:engine:plugs` | Hash: Spark plug ID → JSON configuration |
 | `engine_duckdb` | `S:engine:duckdb` | JSON string: engine configuration sections and modification time |
@@ -185,6 +189,7 @@ These builders do not choose a Redis type, expiry, heartbeat interval, or payloa
 | `meta_root_pattern_for_org(org)` | `supertable:<org>:lakes:*:meta:root` |
 | `meta_root_pattern_all_orgs()` | `supertable:*:lakes:*:meta:root` |
 | `meta_leaf_pattern(org, sup)` | `L:meta:leaf:doc:*` |
+| `meta_parquet_generation_pattern(org, sup, simple)` | `L:meta:mirrors:parquet:<simple>:generation:*` |
 | `lock_leaf_pattern(org, sup)` | `L:lock:leaf:doc:*` |
 | `staging_pattern(org, sup)` | `L:meta:staging:doc:*:meta` |
 | `staging_subkey_pattern(org, sup, stage)` | `L:meta:staging:doc:<stage>:*` |
