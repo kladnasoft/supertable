@@ -401,11 +401,14 @@ def test_delete_removes_keys_and_spilled_chunks():
     paths = [c.path for c in store.chunks(D.ORG, rec.job_id)]
     assert paths, "job produced no chunks"
 
+    sibling = store.create(D.ORG, D.SUPER, "SELECT 2", D.ROLE)
     store.delete(D.ORG, rec.job_id, storage=storage)
     assert store.get(D.ORG, rec.job_id) is None
     assert rec.job_id not in store.list_jobs(D.ORG)
+    assert sibling.job_id in store.list_jobs(D.ORG), "job cleanup deleted the registry itself"
     for p in paths:
         assert not storage.exists(p), f"chunk survived delete: {p}"
+    store.delete(D.ORG, sibling.job_id)
 
 
 def test_reap_drops_index_entries_whose_job_expired():
@@ -664,3 +667,21 @@ def test_a_suffix_that_would_collide_is_skipped():
     out = deduplicate_column_names(table)
     assert len(set(out.schema.names)) == 3
     assert out.schema.names[1] == "id_1", "the pre-existing column keeps its name"
+
+
+def test_progress_refreshes_the_document_ttl_and_live_job_is_not_reaped():
+    from supertable import redis_keys as RK
+    from supertable.streaming import JobStore
+
+    store = JobStore()
+    rec = store.create(D.ORG, D.SUPER, "SELECT 1", D.ROLE)
+    key = RK.query_job_doc(D.ORG, rec.job_id)
+    assert store._r.pexpire(key, 1000)
+    assert 0 < store._r.pttl(key) <= 1000
+
+    store.update(rec, rows=1)  # any progress update is a liveness signal
+
+    assert store._r.pttl(key) > 1000
+    assert store.reap(D.ORG) == 0
+    assert store.get(D.ORG, rec.job_id).rows == 1
+    store.delete(D.ORG, rec.job_id)

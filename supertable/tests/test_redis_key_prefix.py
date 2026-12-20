@@ -24,6 +24,7 @@ Rules (see ``docs/16_redis_layout.md``):
 """
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 from pathlib import Path
@@ -807,3 +808,12 @@ def test_lake_scoped_keys_name_their_supertable():
         "lake-scoped key that does not name its supertable at position 3:\n"
         + "\n".join(offenders)
     )
+
+
+def test_job_cleanup_pattern_never_matches_the_job_index():
+    from supertable import redis_keys as RK
+
+    pattern = RK.query_job_pattern(ORG)
+    assert fnmatch.fnmatchcase(RK.query_job_doc(ORG, "job_1"), pattern)
+    assert fnmatch.fnmatchcase(RK.query_job_chunks(ORG, "job_1"), pattern)
+    assert not fnmatch.fnmatchcase(RK.query_job_index(ORG), pattern)
