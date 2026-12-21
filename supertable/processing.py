@@ -1813,9 +1813,11 @@ def compact_resources(
         done."""
         nonlocal total_rows
         if (len(chunk.files) == 1 and not chunk.changed and not must_read
-                and (disagreed or chunk.files[0] in only_for_names)):
-            # A file that found no other of its like among the candidates.
-            # Written again by itself it would be the file it is.
+                and (small_only or disagreed or chunk.files[0] in only_for_names)):
+            # A small-file merge of one unchanged file cannot reduce the file
+            # count.  Do not rewrite it merely because it is the only candidate.
+            # Full re-encode (small_only=False), export (must_read=True), and a
+            # frame changed by deleted rows or legacy names still write.
             p.add("compact_files_left_alone", 1)
             return
         try:

@@ -68,10 +68,26 @@ class LocalStorage(StorageInterface):
             os.path.realpath(os.path.abspath(os.path.expanduser(os.fspath(item))))
             for item in (allowed_roots or ())
         )
+        self._resolved_roots_key = None
+        self._resolved_roots = ()
 
     @property
     def root(self) -> str:
         return self._root or get_app_home()
+
+    def _roots_for_validation(self, root: str) -> tuple:
+        """Resolve configured roots once; data paths remain live-resolved."""
+        configured = settings.SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES
+        key = (root, configured)
+        if self._resolved_roots_key != key:
+            resolved = [os.path.realpath(root), *self._allowed_roots]
+            resolved.extend(
+                os.path.realpath(os.path.abspath(os.path.expanduser(item)))
+                for item in configured.split(os.pathsep) if item.strip()
+            )
+            self._resolved_roots = tuple(resolved)
+            self._resolved_roots_key = key
+        return self._resolved_roots
 
     def absolute_path(self, path: str) -> str:
         """Resolve a key beneath the lake root or an explicitly allowed root."""
@@ -87,19 +103,14 @@ class LocalStorage(StorageInterface):
         if os.path.splitdrive(key)[0] and not os.path.isabs(key):
             raise ValueError("Local storage path has a drive but no absolute root")
 
+        root = self.root
         physical = os.path.abspath(
-            key if os.path.isabs(key) else os.path.join(self.root, key)
+            key if os.path.isabs(key) else os.path.join(root, key)
         )
         candidate = os.path.realpath(physical)
-        allowed = [os.path.realpath(self.root), *self._allowed_roots]
-        configured = settings.SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES
-        allowed.extend(
-            os.path.realpath(os.path.abspath(os.path.expanduser(item)))
-            for item in configured.split(os.pathsep) if item.strip()
-        )
-        for root in allowed:
+        for allowed_root in self._roots_for_validation(root):
             try:
-                if os.path.normcase(os.path.commonpath([candidate, root])) == os.path.normcase(root):
+                if os.path.normcase(os.path.commonpath([candidate, allowed_root])) == os.path.normcase(allowed_root):
                     return physical
             except ValueError:
                 continue
