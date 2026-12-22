@@ -8,6 +8,7 @@ import logging
 import os
 import socket
 import threading
+import time
 import uuid
 from typing import Dict, List, Optional
 
@@ -216,6 +217,24 @@ def _to_spark_predicate(clause: str) -> str:
         ) from e
 
 
+def _spark_glob_pattern(files: List[str]) -> Optional[str]:
+    """One exact-file Hadoop glob for paths that contain no glob metacharacters.
+
+    The scheme and shared directory stay outside the brace expression; putting
+    complete URLs inside braces makes Hadoop reject the URI before globbing.
+    """
+    if any(any(char in path for char in "*?{}[],\\") for path in files):
+        return None
+    common = os.path.commonprefix(files)
+    prefix = common[:common.rfind("/") + 1]
+    if not prefix:
+        return None
+    relative = [path[len(prefix):] for path in files]
+    if any(not part for part in relative):
+        return None
+    return prefix + "{" + ",".join(relative) + "}"
+
+
 def _spark_create_parquet_view(cursor, table_name: str, files: List[str]) -> List[str]:
     """Register parquet files as a Spark temp view via Thrift.
 
@@ -242,6 +261,18 @@ def _spark_create_parquet_view(cursor, table_name: str, files: List[str]) -> Lis
         )
         cursor.execute(sql)
         return intermediate_views
+
+    if os.environ.get("SUPERTABLE_SPARK_GLOB_VIEW", "").lower() in ("1", "true", "yes"):
+        pattern = _spark_glob_pattern(files)
+        if pattern is not None:
+            # One exact-file relation replaces the per-file views and unions.
+            # Opt-in because the legacy path explicitly unions files with
+            # different/missing columns; a glob is only for a compatible layout.
+            cursor.execute(
+                f"CREATE OR REPLACE TEMPORARY VIEW {table_name} "
+                f"USING parquet OPTIONS (path '{escape_parquet_path(pattern)}')"
+            )
+            return intermediate_views
 
     batch_size = settings.SUPERTABLE_SPARK_BATCH_SIZE
     batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)]
@@ -805,6 +836,143 @@ def _execute_with_stmt_timeout(
 
 
 # =========================================================
+# Snapshot-scoped session reuse
+# =========================================================
+#
+# A temporary view belongs to its Thrift session.  Keeping that session is what
+# makes the immutable file views reusable; a process-wide/global Spark view would
+# leak another role's or organization's read into a different session.  The key
+# below covers the complete cluster configuration, every table's version and
+# ordered files, the stable deletion-vector identity, and every RBAC view rule.
+# A changed snapshot or deletion vector therefore selects a different session.
+
+
+class _SparkSession:
+    __slots__ = ("connection", "cursor", "table_map", "query_map", "original_files", "views", "tables", "last_used")
+
+    def __init__(self, connection, cursor):
+        self.connection = connection
+        self.cursor = cursor
+        self.table_map = {}
+        self.query_map = {}
+        self.original_files = {}
+        self.views = []
+        self.tables = []
+        self.last_used = time.monotonic_ns()
+
+
+_SPARK_SESSIONS: Dict[tuple, List[_SparkSession]] = {}
+_SPARK_SESSIONS_LOCK = threading.Lock()
+
+
+def _spark_session_key(cluster, organization, reflection, parser):
+    snapshots = []
+    for sup in reflection.supers:
+        snapshots.append((
+            sup.super_name, sup.simple_name, sup.simple_version,
+            # Presigned URLs rotate their signature for the same immutable
+            # object.  Key by the object, never by its temporary signature.
+            [_to_s3a_path(file) for file in (sup.files or [])],
+        ))
+    aliases = []
+    for td in parser.get_table_tuples():
+        aliases.append((td.alias, td.super_name, td.simple_name))
+    vectors = []
+    for alias, definition in (getattr(reflection, "tombstone_views", None) or {}).items():
+        vectors.append((
+            alias,
+            getattr(definition, "cache_key", None),
+            tuple(getattr(definition, "parts_key", None) or ()),
+            # A legacy vector without a stable key must not be reused across
+            # changing paths.  A keyed vector's parts are immutable.
+            None if getattr(definition, "cache_key", None) else repr(getattr(definition, "tombstone_path", None)),
+        ))
+    policies = []
+    for alias, definition in (getattr(reflection, "rbac_views", None) or {}).items():
+        policies.append((
+            alias,
+            list(getattr(definition, "allowed_columns", None) or []),
+            getattr(definition, "where_clause", ""),
+            list(getattr(definition, "excluded_columns", None) or []),
+        ))
+    payload = {
+        "cluster": cluster,
+        "organization": organization,
+        "snapshots": snapshots,
+        "aliases": aliases,
+        "vectors": vectors,
+        "policies": policies,
+    }
+    # The group deliberately omits snapshot/vector versions: it identifies the
+    # table(s), cluster, and access policy whose cached versions share one cap.
+    group = {
+        "cluster": cluster,
+        "organization": organization,
+        "tables": sorted({(name, simple) for name, simple, _version, _files in snapshots}),
+        "aliases": aliases,
+        "policies": policies,
+    }
+    state_digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).digest()
+    group_digest = hashlib.sha256(json.dumps(group, sort_keys=True, default=str).encode()).digest()
+    return state_digest, group_digest
+
+
+def _take_spark_session(key):
+    with _SPARK_SESSIONS_LOCK:
+        idle = _SPARK_SESSIONS.get(key)
+        if not idle:
+            return None
+        session = idle.pop()
+        session.last_used = time.monotonic_ns()
+        return session
+
+
+def _close_spark_session(session):
+    if session is None:
+        return
+    for obj in (session.cursor, session.connection):
+        try:
+            obj.close()
+        except Exception:
+            pass
+    _close_socket(_thrift_socket(session.connection))
+
+
+def _offer_spark_session(key, session):
+    def evict_oldest(candidates):
+        oldest = min(candidates, key=lambda candidate: candidate.last_used)
+        _close_spark_session(oldest)
+        for cached_key, sessions in list(_SPARK_SESSIONS.items()):
+            if oldest in sessions:
+                sessions.remove(oldest)
+                if not sessions:
+                    _SPARK_SESSIONS.pop(cached_key, None)
+                return
+
+    with _SPARK_SESSIONS_LOCK:
+        session.last_used = time.monotonic_ns()
+        _SPARK_SESSIONS.setdefault(key, []).append(session)
+        # At most five idle versions of the same table/group.  A newer snapshot
+        # does not delete the old one immediately, but the least-recently-used
+        # idle version is closed once the cap is exceeded.
+        same_group = [
+            cached for cached_key, sessions in _SPARK_SESSIONS.items()
+            if cached_key[1] == key[1] for cached in sessions
+        ]
+        while len(same_group) > int(os.environ.get("SUPERTABLE_SPARK_SESSION_VERSIONS_MAX", "5")):
+            evict_oldest(same_group)
+            same_group = [
+                cached for cached_key, sessions in _SPARK_SESSIONS.items()
+                if cached_key[1] == key[1] for cached in sessions
+            ]
+        # Also bound total idle memory across all tables and organizations.
+        idle = [cached for sessions in _SPARK_SESSIONS.values() for cached in sessions]
+        while len(idle) > int(os.environ.get("SUPERTABLE_SPARK_SESSION_CACHE_MAX", "64")):
+            evict_oldest(idle)
+            idle = [cached for sessions in _SPARK_SESSIONS.values() for cached in sessions]
+
+
+# =========================================================
 # SparkThrift executor
 # =========================================================
 
@@ -866,6 +1034,44 @@ class SparkThriftExecutor:
         logger.debug(f"[spark.thrift] connecting to {host}:{port} (auth={auth})")
         return hive.connect(**connect_kwargs)
 
+    def thrift_available(self, job_bytes: int = 0) -> bool:
+        """Validate a real Thrift round trip before AUTO selects Spark.
+
+        This deliberately probes the server instead of trusting a Redis record.
+        Any selection, connection, statement, or response failure is unavailable;
+        the caller can then use DuckDB.  Forced Spark never depends on this probe.
+        """
+        conn = None
+        cursor = None
+        try:
+            cluster = self._select_cluster(job_bytes)
+            conn = self._get_connection(cluster)
+            cursor = conn.cursor()
+            _execute_with_stmt_timeout(
+                cursor, "SELECT 1", conn, _spark_statement_timeout_seconds(),
+                threading.Event(), "[spark.thrift.availability] ",
+            )
+            cursor.fetchall()
+            return True
+        except Exception as error:
+            logger.warning(
+                "[spark.thrift] Thrift is unavailable; AUTO will use DuckDB: "
+                f"{redact_text(error)}"
+            )
+            return False
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                _close_socket(_thrift_socket(conn))
+
     def _select_cluster(self, job_bytes: int, force: bool = False) -> Dict:
         """Select the best cluster from Redis, or raise if none available."""
         cluster = self.catalog.select_spark_cluster(self.organization, job_bytes, force=force)
@@ -926,6 +1132,42 @@ class SparkThriftExecutor:
         handed_to_stream = False
         created_views: List[str] = []
         created_tables: List[str] = []
+        # Only a real table read is pooled.  Table-less statements keep the
+        # original one-shot lifecycle (and are used by the low-level tests).
+        session_key = (_spark_session_key(cluster, self.organization, reflection, parser)
+                       if parser.get_table_tuples() else None)
+        session = _take_spark_session(session_key) if session_key is not None else None
+        base_table_map = {}
+        base_query_map = {}
+        base_original_files = {}
+        base_views: List[str] = []
+        base_tables: List[str] = []
+        session_healthy = False
+        session_released = False
+
+        def _release_session(reuse: bool) -> None:
+            nonlocal session, session_released
+            if session_released:
+                return
+            session_released = True
+            if reuse and session_key is not None and session_healthy:
+                if session is None:
+                    session = _SparkSession(conn, cursor)
+                session.table_map = dict(base_table_map)
+                session.query_map = dict(base_query_map)
+                session.original_files = dict(base_original_files)
+                session.views = list(base_views)
+                session.tables = list(base_tables)
+                _offer_spark_session(session_key, session)
+                return
+            for obj in (cursor, conn):
+                try:
+                    if obj is not None:
+                        obj.close()
+                except Exception:
+                    pass
+            if conn is not None:
+                _close_socket(_thrift_socket(conn))
 
         # Watchdog: if the overall timeout fires we shut the connection's
         # socket down from a background thread. This causes any blocked
@@ -948,10 +1190,15 @@ class SparkThriftExecutor:
         watchdog.start()
 
         try:
-            # 2. Connect
-            conn = self._get_connection(cluster)
+            # 2. Connect, or take the session whose immutable base views match
+            # this exact snapshot, vector, cluster, and access policy.
+            if session is not None:
+                conn = session.connection
+                cursor = session.cursor
+            else:
+                conn = self._get_connection(cluster)
+                cursor = conn.cursor()
             _conn_ref.append(conn)
-            cursor = conn.cursor()
 
             # 3. Configure S3
             _configure_spark_s3(cursor, cluster)
@@ -996,12 +1243,16 @@ class SparkThriftExecutor:
                 for sup in reflection.supers
             }
             table_defs = parser.get_table_tuples()
-            alias_to_table_name: Dict[str, str] = {}
+            alias_to_table_name: Dict[str, str] = dict(session.query_map) if session is not None else {}
             # table_name -> every ORIGINAL (pre-s3a) snapshot file. Timestamp
             # discovery is complete only when every physical footer was read.
-            table_original_files: Dict[str, List[str]] = {}
+            table_original_files: Dict[str, List[str]] = (
+                dict(session.original_files) if session is not None else {}
+            )
 
-            for td in table_defs:
+            # An existing session already owns the base file and batch views.
+            # Timestamp conversion and deletion/RBAC views are still built below.
+            for td in ([] if session is not None else table_defs):
                 key = (td.super_name, td.simple_name)
                 sup = snapshots_by_key.get(key)
                 if not sup:
@@ -1025,6 +1276,10 @@ class SparkThriftExecutor:
                     f"({len(files)} file(s))"
                 )
                 intermediates = _spark_create_parquet_view(cursor, table_name, files)
+                if os.environ.get("SUPERTABLE_SPARK_CACHE_SNAPSHOTS", "").lower() in ("1", "true", "yes"):
+                    # Cache only the immutable base snapshot.  The deletion-vector
+                    # view remains outside this cache and is rebuilt per query.
+                    cursor.execute(f"CACHE TABLE {table_name}")
                 created_tables.append(table_name)
                 # Track intermediate views (part + batch) for cleanup after query
                 created_views.extend(intermediates)
@@ -1035,6 +1290,16 @@ class SparkThriftExecutor:
                         f"Spark query timed out after {query_timeout}s "
                         f"during view creation"
                     )
+
+            if session_key is not None:
+                base_table_map = dict(alias_to_table_name)
+                base_original_files = dict(table_original_files)
+                base_views = list(session.views) if session is not None else list(created_views)
+                base_tables = list(session.tables) if session is not None else list(created_tables)
+                # Query cleanup drops only timestamp/tombstone/RBAC layers.  The
+                # session owns the immutable base and batch views.
+                created_views = []
+                created_tables = []
 
             timer_capture("CREATING_REFLECTION")
 
@@ -1054,7 +1319,7 @@ class SparkThriftExecutor:
             #     alias_to_table_name so all downstream logic (RBAC, dedup,
             #     tombstone, user query) sees proper TIMESTAMP columns.
             _ts_units_cache: Dict[str, Optional[Dict[str, str]]] = {}
-            for alias, table_name in list(alias_to_table_name.items()):
+            for alias, table_name in ([] if session is not None else list(alias_to_table_name.items())):
                 try:
                     cursor.execute(f"DESCRIBE {table_name}")
                     desc_rows = cursor.fetchall()
@@ -1111,7 +1376,7 @@ class SparkThriftExecutor:
             # and the deletion-vector (when present) is anti-joined out.  Built
             # on the reflection table directly, before RBAC.
             tombstone_views = getattr(reflection, "tombstone_views", None) or {}
-            for alias in list(query_alias_to_name.keys()):
+            for alias in ([] if session is not None else list(query_alias_to_name.keys())):
                 source = query_alias_to_name[alias]
                 tomb_def = tombstone_views.get(alias)
                 tomb_view = f"tomb_{source}_{query_suffix}"
@@ -1121,7 +1386,7 @@ class SparkThriftExecutor:
 
             # 5b. RBAC views (column + row filtering) on top of stripped data.
             rbac_views = getattr(reflection, "rbac_views", None) or {}
-            if rbac_views:
+            if rbac_views and session is None:
                 for alias in list(query_alias_to_name.keys()):
                     view_def = rbac_views.get(alias)
                     if view_def:
@@ -1130,6 +1395,14 @@ class SparkThriftExecutor:
                         _spark_create_rbac_view(cursor, source, view_name, view_def)
                         created_views.append(view_name)
                         query_alias_to_name[alias] = view_name
+
+            if session_key is not None:
+                base_query_map = dict(query_alias_to_name)
+                # Timestamp, tombstone, and RBAC views are also session-owned.
+                # Keeping them does not bypass vector validity: this exact key is
+                # recomputed from the current snapshot and stable vector parts.
+                base_views.extend(created_views)
+                created_views = []
 
             if _timed_out.is_set():
                 raise RuntimeError(
@@ -1225,6 +1498,7 @@ class SparkThriftExecutor:
                     tables=created_tables, batch_rows=stream_batch_rows,
                     log_prefix=log_prefix, fetch_timeout=stmt_timeout,
                     preserve_names=_quoted_dotted_result_names(parser),
+                    release=_release_session,
                 )
                 # Ownership of the cursor, connection and temp views passes to
                 # the handle; the finally block below must not tear down what
@@ -1232,6 +1506,7 @@ class SparkThriftExecutor:
                 # exists: building it reads the result's metadata over Thrift,
                 # and if that fails nothing else would close the session.
                 handed_to_stream = True
+                session_healthy = True
                 logger.info(
                     f"{log_prefix}[spark.thrift] streaming result in batches "
                     f"of {stream_batch_rows}"
@@ -1253,7 +1528,7 @@ class SparkThriftExecutor:
                 f"{log_prefix}[spark.thrift] query complete: "
                 f"{len(rows)} rows, {len(columns)} cols"
             )
-
+            session_healthy = True
             return result
 
         except Exception as e:
@@ -1284,17 +1559,7 @@ class SparkThriftExecutor:
                             cursor.execute(f"DROP VIEW IF EXISTS {table}")
                         except Exception:
                             pass
-                    try:
-                        cursor.close()
-                    except Exception:
-                        pass
-
-                if conn:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    _close_socket(_thrift_socket(conn))
+                _release_session(reuse=session_healthy)
 
 
 # ---------------------------------------------------------------------------
@@ -1463,7 +1728,7 @@ class SparkStreamHandle:
     """
 
     def __init__(self, cursor, connection, views, tables, batch_rows,
-                 log_prefix="", schema=None, fetch_timeout=None, preserve_names=()):
+                 log_prefix="", schema=None, fetch_timeout=None, preserve_names=(), release=None):
         self._cursor = cursor
         self._con = connection
         self._socket = _thrift_socket(connection)
@@ -1482,6 +1747,7 @@ class SparkStreamHandle:
         self._teardown_lock = threading.Lock()
         self.rows_streamed = 0
         self.on_close = None
+        self._release = release
         self.schema = schema or _spark_arrow_schema(
             _spark_description(cursor, connection), preserve_names=preserve_names)
 
@@ -1557,13 +1823,19 @@ class SparkStreamHandle:
                     self._cursor.execute(f"DROP VIEW IF EXISTS {name}")
                 except Exception:
                     pass
-            for obj in (self._cursor, self._con):
-                try:
-                    if obj is not None:
-                        obj.close()
-                except Exception:
-                    pass
-        _close_socket(self._socket)
+        if self._release is not None:
+            # Query-owned layers were dropped above.  The callback returns only
+            # a healthy session; cancellation/timeouts close it instead.
+            self._release(not self._stopped)
+        else:
+            if not self._stopped:
+                for obj in (self._cursor, self._con):
+                    try:
+                        if obj is not None:
+                            obj.close()
+                    except Exception:
+                        pass
+            _close_socket(self._socket)
         if self.on_close is not None:
             try:
                 ncols = len(self.schema) if self.schema is not None else 0

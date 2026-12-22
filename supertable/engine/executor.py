@@ -168,6 +168,16 @@ class Executor:
                 if engine is Engine.SPARK_SQL:
                     raise ValueError("Use DuckDB for this read or re-encode files with legacy float statistics.")
                 return Engine.DUCKDB
+        if chosen is Engine.SPARK_SQL and engine is Engine.AUTO:
+            # Redis registration is only a routing hint.  AUTO must prove a real
+            # Thrift round trip before it runs the user's query.  Forced Spark
+            # keeps its strict behavior and reports any connection error.
+            try:
+                available = self._get_spark().thrift_available(reflection.reflection_bytes)
+            except Exception:
+                available = False
+            if not available:
+                return Engine.DUCKDB
         return chosen
 
     def stream(
