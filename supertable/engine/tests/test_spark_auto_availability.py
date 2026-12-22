@@ -70,38 +70,62 @@ def test_forced_spark_does_not_silently_fall_back_or_probe(monkeypatch):
     assert spark.calls == []
 
 
+class _Socket:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
 class _Cursor:
-    def __init__(self, fail=False):
+    def __init__(self, fail=None):
         self.fail = fail
         self.closed = False
 
     def execute(self, sql):
-        if self.fail:
+        if self.fail == "execute":
             raise RuntimeError("connection refused")
         assert sql == "SELECT 1"
 
     def fetchall(self):
+        if self.fail == "fetch":
+            raise RuntimeError("response failed")
         return [(1,)]
 
     def close(self):
         self.closed = True
+        if self.fail == "close":
+            raise RuntimeError("cursor close failed")
 
 
 class _Connection:
-    def __init__(self, fail=False):
+    def __init__(self, fail=None):
+        self.fail = fail
         self.cur = _Cursor(fail)
         self.closed = False
-        self._transport = None
+        self.socket = _Socket()
+        self._transport = SimpleNamespace(_trans=self.socket)
 
     def cursor(self):
+        if self.fail == "cursor":
+            raise RuntimeError("cursor creation failed")
         return self.cur
 
     def close(self):
         self.closed = True
+        if self.fail == "connection_close":
+            raise RuntimeError("connection close failed")
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_thrift_probe_executes_select_one_and_always_closes(monkeypatch, fail):
+def _raise(*_args, **_kwargs):
+    raise RuntimeError("connection refused")
+
+
+@pytest.mark.parametrize("fail", [
+    None, "select", "connect", "cursor", "execute", "fetch", "close", "connection_close",
+])
+def test_thrift_probe_handles_every_failure_and_closes_acquired_resources(monkeypatch, fail):
     executor = spark_module.SparkThriftExecutor.__new__(spark_module.SparkThriftExecutor)
     executor.organization = "org"
     executor.catalog = SimpleNamespace(
@@ -110,8 +134,19 @@ def test_thrift_probe_executes_select_one_and_always_closes(monkeypatch, fail):
         }
     )
     connection = _Connection(fail)
-    monkeypatch.setattr(executor, "_get_connection", lambda _cluster: connection)
+    if fail == "select":
+        monkeypatch.setattr(executor, "_select_cluster", _raise)
+    if fail == "connect":
+        monkeypatch.setattr(executor, "_get_connection", _raise)
+    else:
+        monkeypatch.setattr(executor, "_get_connection", lambda _cluster: connection)
 
-    assert executor.thrift_available() is not fail
-    assert connection.cur.closed
-    assert connection.closed
+    # Cleanup errors are swallowed after a successful round trip; operational
+    # selection/connection/cursor/execute/fetch failures mean unavailable.
+    assert executor.thrift_available() is (fail in (None, "close", "connection_close"))
+
+    if fail not in ("select", "connect"):
+        assert connection.closed
+        assert connection.socket.closed
+    if fail in (None, "execute", "fetch", "close", "connection_close"):
+        assert connection.cur.closed

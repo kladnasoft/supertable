@@ -923,6 +923,10 @@ def _take_spark_session(key):
         if not idle:
             return None
         session = idle.pop()
+        if not idle:
+            # A failed/cancelled checked-out session is never offered back. Do
+            # not retain its empty key forever, especially for unique snapshots.
+            _SPARK_SESSIONS.pop(key, None)
         session.last_used = time.monotonic_ns()
         return session
 

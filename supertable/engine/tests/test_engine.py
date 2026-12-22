@@ -1793,14 +1793,16 @@ class TestSparkThriftExecutor:
         captures = []
         with patch("supertable.engine.spark_thrift._parquet_timestamp_units", return_value={}), \
                 patch("supertable.engine.spark_thrift._spark_description",
-                      side_effect=lambda cursor, _connection: cursor.description):
+                      side_effect=lambda cursor, _connection: cursor.description), \
+                patch("supertable.engine.spark_thrift._offer_spark_session") as offer:
             SparkThriftExecutor(storage=MagicMock()).execute(
                 reflection, parser, MagicMock(), lambda e: captures.append(e),
             )
         assert "CONNECTING" in captures
         assert "CREATING_REFLECTION" in captures
-        fake_cursor.close.assert_called_once()
-        fake_conn.close.assert_called_once()
+        offer.assert_called_once()
+        fake_cursor.close.assert_not_called()
+        fake_conn.close.assert_not_called()
 
     @patch.object(SparkThriftExecutor, "_select_cluster")
     @patch.object(SparkThriftExecutor, "_get_connection")
@@ -1825,7 +1827,8 @@ class TestSparkThriftExecutor:
         )
         with patch("supertable.engine.spark_thrift._parquet_timestamp_units", return_value={}), \
                 patch("supertable.engine.spark_thrift._spark_description",
-                      side_effect=lambda cursor, _connection: cursor.description):
+                      side_effect=lambda cursor, _connection: cursor.description), \
+                patch("supertable.engine.spark_thrift._offer_spark_session"):
             SparkThriftExecutor().execute(reflection, parser, MagicMock(), lambda e: None)
         files_arg = mock_view.call_args[0][2]
         assert all(f.startswith("s3a://") for f in files_arg)
