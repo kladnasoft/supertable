@@ -14,7 +14,41 @@ verbatim.
 
 from __future__ import annotations
 
+import re
+from typing import Any, Iterable
+
 _MAX_TYPE_NAME = 64
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b((?:[a-z0-9_.-]*(?:secret|password|token|signature|credential|"
+    r"access[_-]?key|connection[_-]?string)[a-z0-9_.-]*)\s*[=:]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+_BEARER = re.compile(r"(?i)\b(Bearer\s+)[^\s,;]+")
+_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@")
+
+
+def redact_diagnostic(value: Any, *, secrets: Iterable[Any] = ()) -> Any:
+    """Remove credentials and signed URL material from diagnostic structures."""
+    secrets = tuple(secrets)
+    if isinstance(value, dict):
+        return {
+            redact_diagnostic(key, secrets=secrets): redact_diagnostic(item, secrets=secrets)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_diagnostic(item, secrets=secrets) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_diagnostic(item, secrets=secrets) for item in value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+
+    text = value if isinstance(value, str) else str(value)
+    for secret in sorted((str(item) for item in secrets if item is not None), key=len, reverse=True):
+        if secret:
+            text = text.replace(secret, "<redacted>")
+    text = _URL_USERINFO.sub(r"\1<redacted>@", text)
+    text = _SECRET_ASSIGNMENT.sub(r"\1<redacted>", text)
+    return _BEARER.sub(r"\1<redacted>", text)
 
 
 def safe_exception_type(exc: BaseException) -> str:

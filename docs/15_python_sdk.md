@@ -106,7 +106,7 @@ column_names, result_rows, column_metadata = query_sql(
 )
 ```
 
-`query_sql` returns names, lists of row values, and dictionaries containing `name`, `type`, and `nullable`. It attempts to turn NaN into null and can populate `query_id` and `query_hash` in `out`. This is not a guarantee that every value is directly serializable by the standard JSON encoder; datetime and other typed values can remain.
+`query_sql` returns names, lists of row values, and dictionaries containing `name`, `type`, and `nullable`. NaN remains a floating-point NaN and can populate `query_id` and `query_hash` in `out`. This is not a guarantee that every value is directly serializable by the standard JSON encoder; datetime, NaN, and other typed values can remain.
 
 For SELECT queries the helper appends a default limit unless its trailing-limit pattern already matches. An explicit existing limit is not capped by `limit`. Prefer SQL without a trailing semicolon when allowing the helper to append a limit. See [reader helper behavior](10_data_reader.md).
 

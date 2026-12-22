@@ -63,6 +63,11 @@ class ODataPolicyChanged(PermissionError):
     """
 
 
+def _sql_identifier(value: Any) -> str:
+    """Keep a service-supplied column name inside one quoted identifier."""
+    return '"' + str(value).replace('"', '""') + '"'
+
+
 def _sql_literal(value: Any) -> str:
     """Render a boundary value as a SQL literal.
 
@@ -118,18 +123,18 @@ def keyset_predicate(boundary: Optional[Dict[str, Any]]) -> Optional[str]:
         op = ">" if direction == "asc" else "<"
         literal = _sql_literal(term.get("value"))
         equals = " AND ".join(
-            f'"{quoted[j]}" = {_sql_literal(terms[j].get("value"))}'
+            f'{_sql_identifier(quoted[j])} = {_sql_literal(terms[j].get("value"))}'
             for j in range(i)
         )
-        strict = f'"{column}" {op} {literal}'
+        strict = f'{_sql_identifier(column)} {op} {literal}'
         clauses.append(f"({equals} AND {strict})" if equals else f"({strict})")
 
     # Final tiebreaker: identical on every sort column, resume after the row.
     equals_all = " AND ".join(
-        f'"{quoted[j]}" = {_sql_literal(terms[j].get("value"))}'
+        f'{_sql_identifier(quoted[j])} = {_sql_literal(terms[j].get("value"))}'
         for j in range(len(terms))
     )
-    tail = f'"{ROWID_COLUMN}" > {int(identity)}'
+    tail = f'{_sql_identifier(ROWID_COLUMN)} > {int(identity)}'
     clauses.append(f"({equals_all} AND {tail})" if equals_all else f"({tail})")
 
     return " OR ".join(clauses)

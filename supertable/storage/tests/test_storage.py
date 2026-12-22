@@ -1183,29 +1183,32 @@ class TestMinioStorage(unittest.TestCase):
 
     def test_read_parquet_success(self):
         s, client = self._make_storage()
-        resp = MagicMock()
-        resp.read.return_value = b"fake parquet bytes"
-        client.get_object.return_value = resp
-        with patch("supertable.storage.minio_storage.pq") as mock_pq:
-            mock_pq.read_table.return_value = MagicMock()
-            result = s.read_parquet("data.parquet")
-        self.assertIsNotNone(result)
+        with patch("supertable.storage.minio_storage.StorageRangeReader"):
+            with patch("supertable.storage.minio_storage.pq") as mock_pq:
+                parquet = mock_pq.ParquetFile.return_value.__enter__.return_value
+                parquet.schema_arrow.names = ["id", "value"]
+                expected = MagicMock()
+                parquet.read.return_value = expected
+                result = s.read_parquet("data.parquet", columns=["id"])
+        self.assertIs(result, expected)
+        parquet.read.assert_called_once_with(columns=["id"])
+        client.get_object.assert_not_called()
 
     def test_read_parquet_not_found(self):
         s, client = self._make_storage()
-        client.get_object.side_effect = _FakeS3Error(code="NoSuchKey")
-        with self.assertRaises(FileNotFoundError):
-            s.read_parquet("missing.parquet")
+        with patch.object(s, "size", side_effect=FileNotFoundError("missing")):
+            with self.assertRaises(FileNotFoundError):
+                s.read_parquet("missing.parquet")
+        client.get_object.assert_not_called()
 
     def test_read_parquet_corrupt(self):
         s, client = self._make_storage()
-        resp = MagicMock()
-        resp.read.return_value = b"not parquet"
-        client.get_object.return_value = resp
-        with patch("supertable.storage.minio_storage.pq") as mock_pq:
-            mock_pq.read_table.side_effect = Exception("corrupt")
-            with self.assertRaises(RuntimeError):
-                s.read_parquet("corrupt.parquet")
+        raw = b"not parquet"
+        with patch.object(s, "size", return_value=len(raw)):
+            with patch.object(s, "read_range", side_effect=lambda _key, offset, length: raw[offset:offset + length]):
+                with self.assertRaises(RuntimeError):
+                    s.read_parquet("corrupt.parquet")
+        client.get_object.assert_not_called()
 
     # ---- bytes ----
 
@@ -2055,24 +2058,27 @@ class TestS3Storage(unittest.TestCase):
 
     def test_read_parquet_success(self):
         s, _ = self._make_storage()
-        with patch.object(s, "_get_object_safe", return_value=b"fake"):
+        with patch("supertable.storage.s3_storage.StorageRangeReader"):
             with patch("supertable.storage.s3_storage.pq") as mock_pq:
-                mock_pq.read_table.return_value = MagicMock()
-                result = s.read_parquet("data.parquet")
-        self.assertIsNotNone(result)
+                parquet = mock_pq.ParquetFile.return_value.__enter__.return_value
+                parquet.schema_arrow.names = ["id", "value"]
+                expected = MagicMock()
+                parquet.read.return_value = expected
+                result = s.read_parquet("data.parquet", columns=["id"])
+        self.assertIs(result, expected)
+        parquet.read.assert_called_once_with(columns=["id"])
 
     def test_read_parquet_not_found(self):
         s, _ = self._make_storage()
-        with patch.object(s, "_get_object_safe",
-                          side_effect=_FakeClientError({"Error": {"Code": "NoSuchKey"}})):
+        with patch.object(s, "size", side_effect=FileNotFoundError("missing")):
             with self.assertRaises(FileNotFoundError):
                 s.read_parquet("missing.parquet")
 
     def test_read_parquet_corrupt(self):
         s, _ = self._make_storage()
-        with patch.object(s, "_get_object_safe", return_value=b"not parquet"):
-            with patch("supertable.storage.s3_storage.pq") as mock_pq:
-                mock_pq.read_table.side_effect = Exception("corrupt")
+        raw = b"not parquet"
+        with patch.object(s, "size", return_value=len(raw)):
+            with patch.object(s, "read_range", side_effect=lambda _key, offset, length: raw[offset:offset + length]):
                 with self.assertRaises(RuntimeError):
                     s.read_parquet("corrupt.parquet")
 

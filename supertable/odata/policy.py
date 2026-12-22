@@ -41,7 +41,7 @@ from supertable.utils.helper import fold_column_name
 
 #: Bumped if the canonical form changes, so an old fingerprint never compares
 #: equal to a new one computed over different material.
-_FINGERPRINT_VERSION = 2
+_FINGERPRINT_VERSION = 3
 
 
 def _canonical_view(view: Any) -> Dict[str, Any]:
@@ -90,9 +90,9 @@ def query_sql_policy_fingerprint(
     ...}``. Cheap by design — it resolves policy and stops, so the server can
     re-check after streaming without paying for a second query.
 
-    The two differ whenever a share contributes a row filter: ``role`` is the
-    grant as RBAC resolved it, ``effective`` is what the reader would actually
-    apply.
+    The two differ whenever a share contributes a row filter or column mask:
+    ``role`` is the grant as RBAC resolved it, ``effective`` is what the reader
+    actually applies after resolving the pinned inline or path-only snapshot.
     """
     from supertable.rbac.access_control import policy_snapshot_columns, restrict_read_access
     from supertable.utils.sql_parser import SQLParser
@@ -126,6 +126,22 @@ def query_sql_policy_fingerprint(
     }
 
 
+def _share_policy_snapshots(organization: str, physical_tables: Any):
+    """Resolve the same pinned snapshots and marker checks as the data reader."""
+    from supertable.data_reader import DataReader
+    from supertable.engine.data_estimator import share_markers_a_read_does_not_take
+    from supertable.redis_catalog import RedisCatalog
+
+    catalog = RedisCatalog()
+    reader = DataReader.__new__(DataReader)
+    reader.organization = organization
+    for table in physical_tables or []:
+        leaf = catalog.get_leaf(organization, table.super_name, table.simple_name)
+        snapshot = reader._snapshot_from_leaf(leaf, table.super_name)
+        misplaced = share_markers_a_read_does_not_take(leaf, snapshot)
+        yield table, snapshot, misplaced
+
+
 def apply_share_filters(
     organization: str,
     super_name: str,
@@ -133,62 +149,40 @@ def apply_share_filters(
     physical_tables: Any,
     views: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Merge share row filters into a copy of the role's views.
+    """Apply the snapshot's share row and column policy to a copy of the views.
 
-    Mirrors what ``DataReader.execute`` does inline, so the fingerprint covers
-    the same predicate the reader will apply. A share that contributes no
-    filter leaves the views untouched, which is why an unshared table produces
-    identical role and effective fingerprints.
-
-    Deliberately tolerant: a share lookup that fails must not make the
-    fingerprint fall back to the unshared one, because that would report
-    "unchanged" while the reader applies a filter. It raises instead.
+    Snapshot resolution, marker validation, predicate admission, and column
+    narrowing are the reader's own functions. Any lookup or policy error raises;
+    no failure degrades into an unshared fingerprint.
     """
-    from supertable.data_classes import RbacViewDef
+    from supertable.data_reader import _apply_share_policy
 
-    filters = _share_row_filters(organization, super_name, role_name,
-                                 physical_tables)
-    if not filters:
-        return views
-
-    merged = dict(views)
-    for alias, predicate in filters.items():
-        if not predicate:
-            continue
-        existing = merged.get(alias)
-        if existing is None:
-            merged[alias] = RbacViewDef(allowed_columns=["*"],
-                                        where_clause=predicate)
-        else:
-            base = str(getattr(existing, "where_clause", "") or "").strip()
-            combined = f"({base}) AND ({predicate})" if base else predicate
-            merged[alias] = replace(existing, where_clause=combined)
+    merged = {
+        alias: replace(
+            view,
+            allowed_columns=list(getattr(view, "allowed_columns", None) or []),
+            excluded_columns=list(getattr(view, "excluded_columns", None) or []),
+        )
+        for alias, view in (views or {}).items()
+    }
+    for table, snapshot, misplaced in _share_policy_snapshots(
+            organization, physical_tables):
+        _apply_share_policy(merged, table, snapshot, misplaced)
     return merged
 
 
 def _share_row_filters(organization: str, super_name: str, role_name: str,
                        physical_tables: Any) -> Dict[str, str]:
-    """Row predicates a share grant contributes, keyed by table alias.
+    """Return admitted row predicates from fully resolved pinned snapshots."""
+    from supertable.data_reader import _apply_share_policy
 
-    A linked share carries its filter on the catalog leaf payload as
-    ``_row_filter``; ``DataReader.execute`` reads it from exactly there and
-    injects it as a synthetic RBAC filter. This reads the same field from the
-    same place, because a fingerprint computed from a different source would
-    drift from the predicate actually applied.
-
-    A leaf that cannot be read PROPAGATES rather than being skipped. Treating
-    an unreadable leaf as "no filter" would fingerprint a wider policy than the
-    reader enforces — the one direction this must never fail in.
-    """
-    from supertable.redis_catalog import RedisCatalog
-
-    catalog = RedisCatalog()
     out: Dict[str, str] = {}
-    for td in physical_tables or []:
-        leaf = catalog.get_leaf(organization, td.super_name, td.simple_name)
-        payload = (leaf or {}).get("payload") if isinstance(leaf, dict) else None
-        if isinstance(payload, dict):
-            predicate = payload.get("_row_filter")
-            if predicate and isinstance(predicate, str):
-                out[td.alias] = predicate
+    for table, snapshot, misplaced in _share_policy_snapshots(
+            organization, physical_tables):
+        views: Dict[str, Any] = {}
+        _apply_share_policy(views, table, snapshot, misplaced)
+        view = views.get(table.alias)
+        predicate = str(getattr(view, "where_clause", "") or "") if view else ""
+        if predicate:
+            out[table.alias] = predicate
     return out

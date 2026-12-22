@@ -401,6 +401,21 @@ class LocalStorage(StorageInterface):
         with open(full, "rb") as f:
             return f.read()
 
+    def read_range(self, path: str, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative")
+        if length == 0:
+            return b""
+        full = self.absolute_path(path)
+        if not os.path.isfile(full):
+            raise FileNotFoundError(f"File not found: {path}")
+        with open(full, "rb") as handle:
+            handle.seek(offset)
+            data = handle.read(length)
+        if len(data) != length:
+            raise IOError(f"Short ranged read at {path}: expected {length}, got {len(data)}")
+        return data
+
     def write_text(self, path: str, text: str, encoding: str = "utf-8") -> None:
         path = self._mutation_path(path)
         directory = os.path.dirname(path)

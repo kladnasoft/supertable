@@ -63,6 +63,10 @@ def _unreachable_redis():
     client = MagicMock(name="redis")
     for command in ("get", "set", "smembers", "exists", "scan"):
         getattr(client, command).side_effect = _timing_out
+    pipeline = MagicMock(name="redis-pipeline")
+    pipeline.get.side_effect = _timing_out
+    pipeline.__enter__.return_value = pipeline
+    client.pipeline.return_value = pipeline
     return client
 
 

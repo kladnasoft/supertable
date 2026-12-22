@@ -40,7 +40,7 @@ spark = import_module("supertable.engine.spark_thrift")
 executor_mod = import_module("supertable.engine.executor")
 
 OK = T.TStatus(statusCode=T.TStatusCode.SUCCESS_STATUS)
-USER_SQL = "SELECT v FROM t"
+USER_SQL = "SELECT v FROM (SELECT 1 AS v) AS t"
 
 _TYPED_COLUMNS = {
     T.TTypeId.BOOLEAN_TYPE: ("boolVal", T.TBoolColumn, False),
@@ -52,6 +52,31 @@ _TYPED_COLUMNS = {
     T.TTypeId.DOUBLE_TYPE: ("doubleVal", T.TDoubleColumn, 0.0),
     T.TTypeId.BINARY_TYPE: ("binaryVal", T.TBinaryColumn, b""),
 }
+
+
+_DESCRIBE_COLUMNS = [
+    ("col_name", T.TTypeId.STRING_TYPE, None),
+    ("data_type", T.TTypeId.STRING_TYPE, None),
+    ("comment", T.TTypeId.STRING_TYPE, None),
+]
+
+
+def _declared_type(type_id, qualifiers):
+    primitive = {
+        T.TTypeId.BOOLEAN_TYPE: "boolean", T.TTypeId.TINYINT_TYPE: "tinyint",
+        T.TTypeId.SMALLINT_TYPE: "smallint", T.TTypeId.INT_TYPE: "int",
+        T.TTypeId.BIGINT_TYPE: "bigint", T.TTypeId.FLOAT_TYPE: "float",
+        T.TTypeId.DOUBLE_TYPE: "double", T.TTypeId.STRING_TYPE: "string",
+        T.TTypeId.DATE_TYPE: "date", T.TTypeId.TIMESTAMP_TYPE: "timestamp",
+        T.TTypeId.BINARY_TYPE: "binary", T.TTypeId.NULL_TYPE: "null",
+        T.TTypeId.ARRAY_TYPE: "array<int>", T.TTypeId.MAP_TYPE: "map<string,int>",
+        T.TTypeId.STRUCT_TYPE: "struct<a:int>",
+        T.TTypeId.INTERVAL_DAY_TIME_TYPE: "interval day",
+        T.TTypeId.INTERVAL_YEAR_MONTH_TYPE: "interval year",
+    }
+    if type_id == T.TTypeId.DECIMAL_TYPE:
+        return f"decimal({qualifiers['precision']},{qualifiers['scale']})"
+    return primitive[type_id]
 
 
 def _column(type_id, values):
@@ -104,7 +129,14 @@ class _Spark:
     def ExecuteStatement(self, req):
         sql = req.statement
         self.calls.append(f"ExecuteStatement {sql}")
-        if sql.startswith("EXPLAIN"):
+        if sql == f"DESCRIBE {USER_SQL}":
+            result = (
+                _DESCRIBE_COLUMNS,
+                [(name, _declared_type(type_id, qualifiers), None)
+                 for name, type_id, qualifiers in self.columns],
+                False,
+            )
+        elif sql.startswith("EXPLAIN"):
             result = ([("plan", T.TTypeId.STRING_TYPE, None)], [("== Physical Plan ==",)], False)
         elif sql == USER_SQL:
             time.sleep(self.execute_delay)
@@ -348,22 +380,20 @@ TYPED_ROWS = [
 
 
 def test_result_types_arrive_as_their_own_types(hive_server):
-    """A DATE failed every batch it was in, and every DECIMAL was forced to
-    decimal128(38, 18), which cannot hold DECIMAL(38,0)'s 21 digits or
-    DECIMAL(38,20)'s 20 decimals. ARRAY and NULL left the schema unknown."""
+    """Dates, decimals, nested arrays, and NULL retain their Arrow types."""
     script = _Spark(TYPED, TYPED_ROWS)
     handle = _stream(hive_server(script, "NONE"), batch_rows=100)
 
     assert handle.schema == pa.schema([
         ("d", pa.date32()), ("ts", pa.timestamp("us")), ("x", pa.decimal128(10, 2)),
         ("big", pa.decimal128(38, 0)), ("frac", pa.decimal128(38, 20)),
-        ("arr", pa.string()), ("n", pa.null()), ("i", pa.int64()),
+        ("arr", pa.list_(pa.int32())), ("n", pa.null()), ("i", pa.int64()),
     ])
     rows = pa.Table.from_batches(list(handle.batches()), schema=handle.schema).to_pylist()
     assert rows[0] == {
         "d": date(2024, 1, 1), "ts": datetime(2024, 1, 1, 10, 0, 0, 123456),
         "x": Decimal("1.25"), "big": Decimal("123456789012345678901"),
-        "frac": Decimal("0.12345678901234567890"), "arr": "[1,2]", "n": None, "i": 7,
+        "frac": Decimal("0.12345678901234567890"), "arr": [1, 2], "n": None, "i": 7,
     }
     assert set(rows[1].values()) == {None}
 

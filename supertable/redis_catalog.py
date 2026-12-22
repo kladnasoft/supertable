@@ -25,6 +25,7 @@ from supertable.locking.redis_lock import RedisLocking
 from supertable.rbac.permissions import RoleType as _RoleType
 from supertable import redis_keys as RK
 from supertable.storage.storage_interface import before_change
+from supertable.utils.spark_clusters import spark_cluster_accepts
 
 
 def _role_error(error):
@@ -1549,6 +1550,34 @@ return generation
             logger.error(f"[redis-catalog] get_root error: {e}")
             raise
 
+    def _update_json_cas(
+            self, key: str, default: Callable[[], Dict[str, Any]], update: Callable,
+            attempts: int = 16,
+    ):
+        """Apply one JSON-document mutation without losing concurrent updates."""
+        for attempt in range(attempts):
+            try:
+                with self.r.pipeline(transaction=True) as pipe:
+                    pipe.watch(key)
+                    raw = pipe.get(key)
+                    document = json.loads(raw) if raw else default()
+                    if not isinstance(document, dict):
+                        raise ValueError(f"Catalog document {key!r} is not a JSON object")
+                    updated, result = update(document)
+                    if updated is None:
+                        pipe.unwatch()
+                        return result
+                    pipe.multi()
+                    pipe.set(key, json.dumps(updated, default=str))
+                    pipe.execute()
+                    return result
+            except redis.exceptions.WatchError:
+                if attempt + 1 < attempts:
+                    time.sleep(0.001 * (attempt + 1))
+        raise RuntimeError(
+            f"Concurrent catalog update for {key!r} did not settle after {attempts} attempts"
+        )
+
     def update_root_flags(self, org: str, sup: str, flags: Dict[str, Any]) -> bool:
         """Merge *flags* into the existing meta:root JSON document.
 
@@ -1558,12 +1587,13 @@ return generation
         ``False``, which a caller ignoring the result took for success.
         """
         key = RK.meta_root(org, sup)
+        def update(document):
+            document.update(flags)
+            return document, True
         try:
-            raw = self.r.get(key)
-            doc = json.loads(raw) if raw else {"version": 0, "ts": _now_ms()}
-            doc.update(flags)
-            self.r.set(key, json.dumps(doc))
-            return True
+            return self._update_json_cas(
+                key, lambda: {"version": 0, "ts": _now_ms()}, update,
+            )
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] update_root_flags error: {e}")
             raise
@@ -2208,21 +2238,34 @@ return 0
             raise
 
     def enable_mirror(self, org: str, sup: str, fmt: str) -> List[str]:
-        cur = self.get_mirrors(org, sup)
         fu = str(getattr(fmt, "value", fmt)).upper()
         if fu not in ("DELTA", "ICEBERG", "PARQUET", "PARQUET_MANIFEST"):
-            return cur
-        if fu in cur:
-            return cur
-        return self.set_mirrors(org, sup, cur + [fu])
+            return self.get_mirrors(org, sup)
+
+        def update(document):
+            current = self._mirrors_from_raw(json.dumps(document))
+            if fu in current:
+                return None, current
+            current.append(fu)
+            return {"formats": current, "ts": _now_ms()}, current
+
+        return self._update_json_cas(
+            RK.meta_mirrors(org, sup), dict, update,
+        )
 
     def disable_mirror(self, org: str, sup: str, fmt: str) -> List[str]:
-        cur = self.get_mirrors(org, sup)
         fu = str(getattr(fmt, "value", fmt)).upper()
-        nxt = [x for x in cur if x != fu]
-        if nxt == cur:
-            return cur
-        return self.set_mirrors(org, sup, nxt)
+
+        def update(document):
+            current = self._mirrors_from_raw(json.dumps(document))
+            remaining = [item for item in current if item != fu]
+            if remaining == current:
+                return None, current
+            return {"formats": remaining, "ts": _now_ms()}, remaining
+
+        return self._update_json_cas(
+            RK.meta_mirrors(org, sup), dict, update,
+        )
 
     # ------------- User and Role Management (RBAC, UUID-based) ------------- #
 
@@ -4353,19 +4396,11 @@ return ARGV[1]
         candidates = []
 
         for c in clusters:
-            if c.get("status") != "active":
-                continue
-            if not force:
-                try:
-                    min_b = int(c.get("min_bytes", 0))
-                    max_b = int(c.get("max_bytes", 0))
-                except (TypeError, ValueError):
-                    continue
-                if job_bytes < min_b:
-                    continue
-                if max_b > 0 and job_bytes > max_b:
-                    continue
-            candidates.append(c)
+            if force:
+                if c.get("status") == "active":
+                    candidates.append(c)
+            elif spark_cluster_accepts(c, job_bytes):
+                candidates.append(c)
 
         if not candidates:
             return None
@@ -4505,7 +4540,6 @@ return ARGV[1]
         try:
             from supertable.engine.engine_config import normalize_memory_size
 
-            doc = self.get_engine_config(org) or {}
             # Whitelist recognised DuckDB fields only for this engine section.
             section = {
                 k: config[k]
@@ -4527,13 +4561,12 @@ return ARGV[1]
                     section["duckdb_external_cache_size"] = normalized_cache
                 else:
                     section.pop("duckdb_external_cache_size")
-            doc[engine] = section
-            doc["modified_ms"] = _now_ms()
-            self.r.set(
-                RK.engine_duckdb(org),
-                json.dumps(doc, default=str),
-            )
-            return True
+            def update(document):
+                document[engine] = section
+                document["modified_ms"] = _now_ms()
+                return document, True
+
+            return self._update_json_cas(RK.engine_duckdb(org), dict, update)
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] set_engine_config error: {e}")
             return False

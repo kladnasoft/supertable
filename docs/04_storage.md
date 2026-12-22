@@ -56,7 +56,8 @@ LOCAL storage resolves relative paths under the application home regardless of t
 | --- | --- |
 | `read_json(path)`, `write_json(path, data)` | Load/store JSON; absent reads raise `FileNotFoundError`; empty or invalid JSON produces an error. Every backend stores the text of `storage_interface.json_text(data)`: one line, no indentation, text outside ASCII as itself. A reader parses that and an indented document written by an earlier release to the same value |
 | `read_bytes`, `write_bytes`, `read_text`, `write_text` | Read/store a complete payload; text defaults to UTF-8 |
-| `read_parquet(path, columns=None)` | Return a PyArrow table; optionally project columns |
+| `read_parquet(path, columns=None)` | Return a PyArrow table; optionally project columns using footer and ranged reads |
+| `read_range(path, offset, length)` | Read exactly a bounded byte range; backends without support raise `NotImplementedError` |
 | `write_parquet(table, path)` | Write a PyArrow table using `pyarrow.parquet.write_table` |
 | `exists(path)` | Filesystem existence locally; exact object existence remotely |
 | `size(path)` | File or object bytes; missing resources raise `FileNotFoundError` |
@@ -69,7 +70,7 @@ LOCAL storage resolves relative paths under the application home regardless of t
 
 Projection deliberately intersects requested names with available columns. If that intersection is empty, the implementation reads all columns. Passing `[]` also reads all columns. Callers needing strict schema validation must handle it before this method.
 
-The remote `read_parquet` implementations download the complete object into memory before applying the PyArrow projection. Their `write_parquet` implementations also construct an in-memory Parquet buffer. These adapter methods do not provide streaming range reads. Query engines can use a separate direct path or signed URL where supported.
+Remote `read_parquet` uses `StorageRangeReader` and each backend's `size()`/`read_range()` methods. PyArrow reads the footer and selected column chunks without downloading the complete object into the adapter. `write_parquet` still constructs an in-memory Parquet buffer. Explicit `read_bytes` remains a complete-payload operation.
 
 Remote listings include the configured base prefix in returned strings, while read/write methods add the prefix themselves. Do not blindly pass a returned listing path back into those methods when a prefix is configured. `delete_tree()` reconstructs logical descendant paths from `get_directory_structure()` to avoid this issue.
 

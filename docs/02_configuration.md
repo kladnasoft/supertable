@@ -175,7 +175,6 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_SPARK_QUERY_TIMEOUT` | `int` | `300` |
 | `SUPERTABLE_SPARK_STATEMENT_TIMEOUT` | `int` | `120` |
 | `SUPERTABLE_SPARK_CONNECT_TIMEOUT` | `int` | `30` |
-| `SUPERTABLE_SPARK_BATCH_SIZE` | `int` | `50` |
 | `SUPERTABLE_SPARK_PRESIGNED` | `bool` | `false` |
 
 ### Redis

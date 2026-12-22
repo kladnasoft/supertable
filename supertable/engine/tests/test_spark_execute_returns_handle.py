@@ -200,7 +200,9 @@ def test_variable_substitution_is_off_before_any_user_sql(monkeypatch):
     executed = conn.cur.executed
     off = executed.index("SET spark.sql.variable.substitute=false")
     carrying = [i for i, sql in enumerate(executed) if USER_SQL in sql]
-    assert [executed[i] for i in carrying] == [f"EXPLAIN EXTENDED {USER_SQL}", USER_SQL]
+    assert [executed[i] for i in carrying] == [
+        f"DESCRIBE {USER_SQL}", f"EXPLAIN EXTENDED {USER_SQL}", USER_SQL,
+    ]
     assert off < carrying[0]
 
 

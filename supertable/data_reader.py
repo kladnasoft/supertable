@@ -31,6 +31,7 @@ from supertable.processing import tombstone_parts
 from supertable.redis_catalog import RedisCatalog
 from supertable.system_query import classify_query, CommandKind, admit_row_predicate
 from supertable.utils.helper import fold_column_name
+from supertable.utils.diagnostic_redaction import redact_diagnostic
 
 # The catalog as the library defines it.  The check that a query's tables exist
 # is made on one read of the catalog only where the catalog is this class
@@ -898,8 +899,8 @@ class DataReader:
             )
             status = Status.OK
         except Exception as e:
-            message = str(e)
-            logger.error(f"{log_prefix}Exception: {e}")
+            message = redact_diagnostic(str(e))
+            logger.error(f"{log_prefix}Exception: {message}")
             result_df = pl.DataFrame()
 
         # Extend plan + timings
@@ -1144,19 +1145,8 @@ def query_sql(
     # Convert the frame to the expected format.
     columns = list(result_df.columns)
 
-    # polars.rows() yields Python tuples with real None for nulls, so the
-    # pandas NA sanitisation that used to live here is gone: pd.NA, pd.NaT and
-    # np.nan only ever appeared because pandas cannot represent a null inside a
-    # numeric column. `.values.tolist()` also forced every row through a shared
-    # numpy dtype, which upcast integers to float for exactly the same reason.
-    # polars keeps NaN and null distinct, where pandas conflated them. Nulls
-    # already come out as None, but a float NaN would survive into the payload
-    # and `NaN` is not valid JSON — so it is folded into null here, which is
-    # what the old pandas sanitisation did for a different reason.
-    try:
-        result_df = result_df.fill_nan(None)
-    except Exception:
-        pass                                # no float columns to fill
+    # Polars and as_python keep NULL and NaN distinct. This function returns
+    # Python values; a JSON boundary applies its own non-finite-number policy.
     # map() rather than a comprehension: same rows, ~14% less time on a
     # 96k-row result, because the per-row list() call is dispatched in C
     # instead of through a Python loop.

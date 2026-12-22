@@ -123,6 +123,20 @@ class Settings:
     mismatch bugs.
     """
 
+    def __repr__(self) -> str:
+        sensitive = (
+            "SECRET", "TOKEN", "PASSWORD", "ACCESS_KEY", "STORAGE_KEY",
+            "CONNECTION_STRING", "SA_JSON", "REDIS_URL", "APPLICATION_CREDENTIALS",
+        )
+        parts = []
+        for item in self.__dataclass_fields__.values():
+            value = getattr(self, item.name)
+            rendered = "'<redacted>'" if any(
+                marker in item.name.upper() for marker in sensitive
+            ) else repr(value)
+            parts.append(f"{item.name}={rendered}")
+        return f"{type(self).__name__}({', '.join(parts)})"
+
     # ── Core ─────────────────────────────────────────────────────────
     SUPERTABLE_HOME: str = "~/supertable"         # SUPERTABLE_HOME
     SUPERTABLE_ORGANIZATION: str = ""            # SUPERTABLE_ORGANIZATION
@@ -314,7 +328,6 @@ class Settings:
     SUPERTABLE_SPARK_QUERY_TIMEOUT: int = 300      # SUPERTABLE_SPARK_QUERY_TIMEOUT
     SUPERTABLE_SPARK_STATEMENT_TIMEOUT: int = 120  # SUPERTABLE_SPARK_STATEMENT_TIMEOUT
     SUPERTABLE_SPARK_CONNECT_TIMEOUT: int = 30     # SUPERTABLE_SPARK_CONNECT_TIMEOUT
-    SUPERTABLE_SPARK_BATCH_SIZE: int = 50          # SUPERTABLE_SPARK_BATCH_SIZE
     # Spark file access.  Default False → Spark scans direct s3a://bucket/key
     # paths using its own fs.s3a.* credentials, independent of the DuckDB
     # presign setting that shapes the shared reflection file list.  True →
@@ -678,7 +691,6 @@ def _build_settings() -> Settings:
         SUPERTABLE_SPARK_QUERY_TIMEOUT=_env_int("SUPERTABLE_SPARK_QUERY_TIMEOUT", 300),
         SUPERTABLE_SPARK_STATEMENT_TIMEOUT=_env_int("SUPERTABLE_SPARK_STATEMENT_TIMEOUT", 120),
         SUPERTABLE_SPARK_CONNECT_TIMEOUT=_env_int("SUPERTABLE_SPARK_CONNECT_TIMEOUT", 30),
-        SUPERTABLE_SPARK_BATCH_SIZE=_env_int("SUPERTABLE_SPARK_BATCH_SIZE", 50),
         SUPERTABLE_SPARK_PRESIGNED=_env_bool("SUPERTABLE_SPARK_PRESIGNED", False),
 
         # ── Redis ────────────────────────────────────────────────────

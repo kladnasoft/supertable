@@ -218,12 +218,28 @@ class TestQuerySqlNullSanitization:
         assert values[1] is None
         assert values[2] == 3
 
-    def test_numpy_nan_becomes_none(self, mock_reader):
+    def test_numpy_nan_stays_nan(self, mock_reader):
         df = pl.DataFrame({"x": [1.0, np.nan, 3.0]})
         _, rows, _ = self._run_query_sql(mock_reader, df)
 
         values = [r[0] for r in rows]
-        assert values[1] is None
+        assert values[0] == 1.0 and values[2] == 3.0
+        assert np.isnan(values[1])
+
+    def test_duckdb_nan_and_null_remain_distinct(self, mock_reader):
+        import duckdb
+
+        con = duckdb.connect()
+        try:
+            frame = pl.from_arrow(con.execute(
+                "SELECT CAST('NaN' AS DOUBLE) AS nan_value, NULL AS null_value"
+            ).to_arrow_table())
+        finally:
+            con.close()
+        _, rows, _ = self._run_query_sql(mock_reader, frame)
+
+        assert np.isnan(rows[0][0])
+        assert rows[0][1] is None
 
     def test_nat_becomes_none(self, mock_reader):
         df = pl.DataFrame({"ts": [datetime(2024, 1, 1), None, datetime(2024, 3, 1)]},
@@ -242,10 +258,9 @@ class TestQuerySqlNullSanitization:
         })
         _, rows, _ = self._run_query_sql(mock_reader, df)
 
-        # Second row: all columns should be None
-        assert rows[1][0] is None  # int_col
-        assert rows[1][1] is None  # float_col
-        assert rows[1][2] is None  # str_col
+        assert rows[1][0] is None
+        assert np.isnan(rows[1][1])
+        assert rows[1][2] is None
 
     def test_no_na_passes_through(self, mock_reader):
         """Clean DataFrame should not be altered."""
@@ -255,7 +270,7 @@ class TestQuerySqlNullSanitization:
         assert rows == [[1, "x"], [2, "y"], [3, "z"]]
 
     def test_columns_meta_reflects_original_dtypes(self, mock_reader):
-        """Column metadata should use the original dtypes, not post-sanitization."""
+        """Column metadata reflects the result dtypes."""
         df = pl.DataFrame({"a": [1, None]}, schema={"a": pl.Int64})
         _, _, meta = self._run_query_sql(mock_reader, df)
 

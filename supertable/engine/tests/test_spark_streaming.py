@@ -82,12 +82,12 @@ DESC = [("t.a", "BIGINT_TYPE"), ("b", "STRING_TYPE"), ("c", "DOUBLE_TYPE")]
 ROWS = [(i, f"s{i}", i * 1.5) for i in range(250)]
 
 
-def _handle(rows=ROWS, desc=DESC, batch_rows=100):
+def _handle(rows=ROWS, desc=DESC, batch_rows=100, schema=None):
     cur = _StubCursor(rows, desc)
     con = _StubConn()
     return SparkStreamHandle(cursor=cur, connection=con,
                              views=["v1"], tables=["t1"],
-                             batch_rows=batch_rows), cur, con
+                             batch_rows=batch_rows, schema=schema), cur, con
 
 
 def test_rows_are_pulled_in_batches_not_collected():
@@ -136,32 +136,55 @@ def _desc(*cols):
     return out
 
 
-def test_every_column_has_a_type_before_the_first_batch():
-    """Spark sends ARRAY, MAP, STRUCT and intervals as text, and NULL as
-    nulls. The schema must exist before any row does: a consumer writes it
-    first (an Arrow IPC export), and Core rejects a stream without one."""
+def test_nested_columns_and_intervals_keep_their_types():
+    described = [
+        ("arr", "array<int>"), ("m", "map<string,int>"),
+        ("st", "struct<a:int>"), ("iv", "interval day"),
+        ("ym", "interval year"), ("n", "null"),
+    ]
+    schema = spark._spark_schema_from_describe(described)
     desc = _desc(("arr", "ARRAY_TYPE"), ("m", "MAP_TYPE"), ("st", "STRUCT_TYPE"),
                  ("iv", "INTERVAL_DAY_TIME_TYPE"), ("ym", "INTERVAL_YEAR_MONTH_TYPE"),
-                 ("u", "USER_DEFINED_TYPE"), ("n", "NULL_TYPE"), ("x", "SOMETHING_NEW"))
-    handle, _, _ = _handle(rows=[("[1,2]", '{"k":1}', '{"a":1}', "1 00:00:00.000000000",
-                                  "1-0", "u", None, "x")], desc=desc, batch_rows=10)
-    assert handle.schema == pa.schema(
-        [pa.field(n, pa.string()) for n in ("arr", "m", "st", "iv", "ym", "u")]
-        + [pa.field("n", pa.null()), pa.field("x", pa.string())])
-    table = pa.Table.from_batches(list(handle.batches()), schema=handle.schema)
-    assert table.to_pylist() == [{"arr": "[1,2]", "m": '{"k":1}', "st": '{"a":1}',
-                                  "iv": "1 00:00:00.000000000", "ym": "1-0",
-                                  "u": "u", "n": None, "x": "x"}]
+                 ("n", "NULL_TYPE"))
+    handle, _, _ = _handle(
+        rows=[("[1,2]", '{"k":1}', '{"a":1}', "1 00:00:00.000000000", "1-0", None)],
+        desc=desc, batch_rows=10, schema=schema,
+    )
+    assert handle.schema == pa.schema([
+        pa.field("arr", pa.list_(pa.int32())),
+        pa.field("m", pa.map_(pa.string(), pa.int32())),
+        pa.field("st", pa.struct([pa.field("a", pa.int32())])),
+        pa.field("iv", pa.month_day_nano_interval()),
+        pa.field("ym", pa.month_day_nano_interval()),
+        pa.field("n", pa.null()),
+    ])
+    row = pa.Table.from_batches(list(handle.batches()), schema=handle.schema).to_pylist()[0]
+    assert row["arr"] == [1, 2]
+    assert row["m"] == [("k", 1)]
+    assert row["st"] == {"a": 1}
+    assert (row["iv"].months, row["iv"].days, row["iv"].nanoseconds) == (0, 1, 0)
+    assert (row["ym"].months, row["ym"].days, row["ym"].nanoseconds) == (12, 0, 0)
+    assert row["n"] is None
 
 
-def test_a_text_column_that_starts_all_null_keeps_its_type():
-    """Inferring from the first batch typed this column null, and the next
-    batch, with a value in it, then failed: ArrowInvalid, Invalid null value."""
+@pytest.mark.parametrize("wire_type", [
+    "ARRAY_TYPE", "MAP_TYPE", "STRUCT_TYPE", "INTERVAL_DAY_TIME_TYPE",
+    "INTERVAL_YEAR_MONTH_TYPE", "USER_DEFINED_TYPE", "SOMETHING_NEW",
+])
+def test_a_complex_or_unknown_wire_type_without_its_schema_is_refused(wire_type):
+    with pytest.raises(RuntimeError, match="requires a complete result schema"):
+        _handle(rows=[], desc=_desc(("value", wire_type)))
+
+
+def test_a_nested_column_that_starts_all_null_keeps_its_type():
+    schema = spark._spark_schema_from_describe([("s", "string"), ("a", "array<int>")])
     desc = _desc(("s", "STRING_TYPE"), ("a", "ARRAY_TYPE"))
-    handle, _, _ = _handle(rows=[(None, None), ("x", "[2]")], desc=desc, batch_rows=1)
+    handle, _, _ = _handle(
+        rows=[(None, None), ("x", "[2]")], desc=desc, batch_rows=1, schema=schema,
+    )
     batches = list(handle.batches())
     assert [b.schema for b in batches] == [handle.schema] * 2
-    assert pa.Table.from_batches(batches).column("a").to_pylist() == [None, "[2]"]
+    assert pa.Table.from_batches(batches).column("a").to_pylist() == [None, [2]]
 
 
 def test_values_as_pyhive_returns_them():

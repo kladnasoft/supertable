@@ -23,33 +23,11 @@ from supertable.storage.storage_interface import ask_before_change
 
 
 def _binary_copy_if_possible(storage, src_path: str, dst_path: str) -> bool:
-    """Copy bytes from src_path to dst_path as efficiently as the backend allows.
+    """Copy through the backend so logical keys and base prefixes stay intact.
 
-    For MinIO, prefer server-side copy_object using CopySource (no download/upload).
-    Falls back to storage.copy(), then read_bytes/write_bytes.
+    MinioStorage.copy() is itself a server-side copy. Other backends use their
+    own copy implementation, with a byte-copy fallback.
     """
-
-    # --- MinIO fast-path (server-side copy) ---------------------------------
-    client = getattr(storage, "client", None)
-    if client is not None and hasattr(client, "copy_object"):
-        # Try to discover bucket name from common attributes
-        bucket = (
-            getattr(storage, "bucket", None)
-            or getattr(storage, "bucket_name", None)
-            or getattr(storage, "_bucket", None)
-            or getattr(storage, "_bucket_name", None)
-        )
-        if isinstance(bucket, str) and bucket:
-            try:
-                from minio.commonconfig import CopySource  # type: ignore
-
-                storage.makedirs(os.path.dirname(dst_path))
-                client.copy_object(bucket, dst_path, CopySource(bucket, src_path))
-                return True
-            except Exception as e:
-                logger.warning(f"[mirror][minio] copy_object failed ({src_path} -> {dst_path}): {e}")
-
-    # --- Generic backend copy ------------------------------------------------
     if hasattr(storage, "copy"):
         try:
             storage.makedirs(os.path.dirname(dst_path))

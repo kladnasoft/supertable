@@ -18,6 +18,7 @@ from supertable.engine.arrow_result import materialize
 from supertable.engine.engine_enum import Engine
 from supertable.engine.duckdb import DuckDBEngine
 from supertable.engine.engine_config import resolve_engine_configs, EngineRuntimeConfig
+from supertable.utils.spark_clusters import spark_cluster_accepts
 from supertable.data_classes import Reflection, has_row_filter_or_exclusions
 from supertable.config.defaults import logger
 
@@ -68,18 +69,11 @@ class Executor:
         ]
 
     def _spark_min_bytes(self, cfg: EngineRuntimeConfig, active_clusters: Optional[list] = None) -> int:
-        """Byte size at which AUTO hands a query to the Spark fleet.
+        """Return the legacy fleet-wide floor for compatibility.
 
-        Fleet-driven: the **smallest** ``min_bytes`` across active clusters —
-        the lowest job size any active cluster will accept.  A job at or above
-        this triggers Spark; :meth:`RedisCatalog.select_spark_cluster` then
-        picks (at random) one of the clusters whose ``[min_bytes, max_bytes]``
-        window contains the job.
-
-        Falls back to the ``engine_spark_min_bytes`` policy value only when no
-        active cluster is known (catalog down / empty fleet).  In that case
-        :meth:`_auto_pick` gates on an active cluster existing, so AUTO won't
-        route to Spark regardless of the returned bound.
+        AUTO uses :func:`spark_cluster_accepts` directly so it also honors
+        maximums and gaps between windows. This helper retains the old minimum
+        calculation for callers that import it.
         """
         if active_clusters is None:
             active_clusters = self._active_spark_clusters()
@@ -97,42 +91,31 @@ class Executor:
         """Pick DuckDB or Spark.
 
         With one DuckDB engine the choice is binary: hand the query to Spark
-        only when an **active Spark cluster is registered** for the org AND the
-        job reaches the fleet's minimum accepted size (the smallest
-        ``min_bytes`` across active clusters — see :meth:`_spark_min_bytes`).
-        Everything else runs on DuckDB, so with no cluster registered AUTO
-        always picks DuckDB.
+        only when at least one active cluster's complete byte window accepts
+        the job. The same predicate is used by concrete cluster selection.
 
-        The concrete cluster is chosen later by
-        :meth:`RedisCatalog.select_spark_cluster`, at random among the active
-        clusters whose ``[min_bytes, max_bytes]`` window contains the job.
-
-        Data freshness no longer participates: it existed only to decide when
-        the pro flavour's materialised cache would pay for itself, and that
-        flavour is gone.
-
-        Env var override:
-          SUPERTABLE_ENGINE_SPARK_MIN_BYTES  – Spark floor used only when no
-                                               active cluster is registered
+        Data freshness does not participate. ``engine_spark_min_bytes`` remains
+        available through :meth:`_spark_min_bytes` for compatibility, but AUTO
+        uses actual eligibility rather than a fleet-wide minimum.
         """
         bytes_total = reflection.reflection_bytes
 
-        # There is ONE DuckDB engine, so AUTO is a single question: is Spark
-        # available and is this query big enough to be worth shipping to it?
-        # If no Spark cluster is registered, AUTO always picks DuckDB. The old
-        # size/freshness matrix existed only to decide between the lite and pro
-        # DuckDB flavours, and pro is gone.
+        # There is one DuckDB engine; Spark requires a cluster whose complete
+        # configured window accepts this query.
         active_clusters = self._active_spark_clusters()
-        spark_available = bool(active_clusters)
-        spark_min = self._spark_min_bytes(cfg, active_clusters)
+        eligible_clusters = [
+            cluster for cluster in active_clusters
+            if spark_cluster_accepts(cluster, bytes_total)
+        ]
 
-        if spark_available and bytes_total >= spark_min:
+        if eligible_clusters:
             chosen = Engine.SPARK_SQL
-            reason = (f"bytes={bytes_total} >= fleet_min={spark_min} "
-                      f"({len(active_clusters)} active cluster(s))")
-        elif spark_available:
+            reason = (
+                f"{len(eligible_clusters)} eligible cluster(s) for bytes={bytes_total}"
+            )
+        elif active_clusters:
             chosen = Engine.DUCKDB
-            reason = f"bytes={bytes_total} < fleet_min={spark_min}"
+            reason = f"no active Spark cluster accepts bytes={bytes_total}"
         else:
             chosen = Engine.DUCKDB
             reason = "no active Spark cluster"

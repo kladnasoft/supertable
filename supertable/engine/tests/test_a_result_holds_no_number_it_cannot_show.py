@@ -227,6 +227,38 @@ def test_a_handle_that_has_only_batches_is_drained_as_before():
     assert frame["n"].to_list() == [1, 2] and frame.schema["n"] == pl.Int64 and handle.closed
 
 
+def test_materialize_processes_a_batch_before_asking_for_the_next(monkeypatch):
+    class Plain:
+        def __init__(self):
+            self.table = pa.table({"n": [1, 2, 3]})
+            self.schema = self.table.schema
+            self.closed = False
+            self.waiting = False
+
+        def batches(self):
+            for batch in self.table.to_batches(max_chunksize=1):
+                if self.waiting:
+                    raise AssertionError("the previous batch was retained instead of processed")
+                self.waiting = True
+                yield batch
+
+        def close(self):
+            self.closed = True
+
+    handle = Plain()
+    original = ar.batches_to_polars
+
+    def process(batch_list, *args, **kwargs):
+        assert len(batch_list) == 1
+        handle.waiting = False
+        return original(batch_list, *args, **kwargs)
+
+    monkeypatch.setattr(ar, "batches_to_polars", process)
+    frame = ar.materialize(handle)
+
+    assert frame["n"].to_list() == [1, 2, 3] and handle.closed
+
+
 def test_an_empty_result_has_its_columns():
     frame = frame_of("SELECT sum(i) AS s, i::UHUGEINT AS u FROM range(3) t(i) WHERE i > 5 GROUP BY i")
 

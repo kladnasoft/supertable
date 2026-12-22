@@ -23,7 +23,7 @@ MirrorFormats.disable_with_lock(lake, "DELTA")
 
 `set_with_lock` replaces the complete list, while `enable_with_lock` and `disable_with_lock` modify one format. All return the resulting list. Names are uppercased, duplicates removed, and unknown names ignored. Pass string values, such as `"DELTA"` or `FormatMirror.DELTA.value`. Passing an empty list disables every format.
 
-The catalog stores `{"formats": [...], "ts": <milliseconds>}` at the lake's mirror key. Despite the method names, these configuration helpers do not acquire a lock or check a role. The enable/disable operations read and then replace the list, so concurrent updates can overwrite one another. These are trusted Python administration APIs.
+The catalog stores `{"formats": [...], "ts": <milliseconds>}` at the lake's mirror key. These configuration helpers do not acquire a lake lock or check a role. Enable/disable operations use bounded Redis `WATCH`/`MULTI` compare-and-swap transactions and retry conflicting updates against the latest document. These are trusted Python administration APIs.
 
 Setting a format only changes configuration. It does not copy existing tables immediately, schedule a background job, or remove files belonging to formats that have been disabled.
 
@@ -60,7 +60,7 @@ All paths below are relative to the storage backend root.
 | Iceberg standard writer | `<org>/<super>/iceberg/<table>/` | Copied `data/`; under `metadata/` the newest `v<version>.metadata.json` with its manifest list and manifest, those of the version before it, and `version-hint.text`; `latest.json`; `_mirror_state.json` |
 | Iceberg fallback | Same Iceberg location | `manifests/<20-digit-version>.json`, `metadata/<20-digit-version>.json`, `latest.json` |
 
-Data-copy helpers try storage copy operations and then byte reads/writes. Parquet and Delta additionally attempt a MinIO client-side `copy_object` call when that client shape is available. Destination names use the first eight hexadecimal characters of an MD5 of the source path plus its basename.
+Data-copy helpers use the backend's `copy()` operation and then byte reads/writes. MinIO copies therefore use `MinioStorage.copy()`, which is server-side and applies the configured base prefix to both logical keys; the mirror helpers no longer call the raw client themselves. Destination names use the first eight hexadecimal characters of an MD5 of the source path plus its basename.
 
 ### What a Delta or Iceberg mirror keeps of itself
 

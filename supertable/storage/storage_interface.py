@@ -1,5 +1,6 @@
 # route: supertable.storage.storage_interface
 import abc
+import io
 import json
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -34,6 +35,56 @@ def ask_before_change() -> None:
     ask = before_change.get()
     if ask is not None:
         ask()
+
+
+class StorageRangeReader(io.RawIOBase):
+    """A seekable, read-only Parquet source backed by bounded storage reads."""
+
+    def __init__(self, storage, path: str):
+        super().__init__()
+        self._storage = storage
+        self._path = path
+        self._size = int(storage.size(path))
+        self._position = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._position
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        if whence == io.SEEK_SET:
+            position = offset
+        elif whence == io.SEEK_CUR:
+            position = self._position + offset
+        elif whence == io.SEEK_END:
+            position = self._size + offset
+        else:
+            raise ValueError(f"invalid whence: {whence}")
+        if position < 0:
+            raise ValueError("negative seek position")
+        self._position = int(position)
+        return self._position
+
+    def readinto(self, target):
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        view = memoryview(target).cast("B")
+        length = min(len(view), max(0, self._size - self._position))
+        if length == 0:
+            return 0
+        data = self._storage.read_range(self._path, self._position, length)
+        if len(data) != length:
+            raise IOError(
+                f"short ranged read for {self._path!r}: expected {length}, got {len(data)}"
+            )
+        view[:length] = data
+        self._position += length
+        return length
 
 
 class StorageInterface(abc.ABC):
@@ -290,6 +341,12 @@ class StorageInterface(abc.ABC):
         Raises FileNotFoundError if the path does not exist.
         """
         pass
+
+    def read_range(self, path: str, offset: int, length: int) -> bytes:
+        """Read exactly *length* bytes starting at *offset* when supported."""
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative")
+        raise NotImplementedError(f"{self.__class__.__name__} does not implement ranged reads")
 
     @abc.abstractmethod
     def write_text(self, path: str, text: str, encoding: str = "utf-8") -> None:

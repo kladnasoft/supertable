@@ -34,6 +34,7 @@ from supertable.engine.engine_common import (
     create_reflection_table,
     create_reflection_view,
     duckdb_type_for_polars,
+    _duckdb_supports_time_ns,
 )
 
 #: The empty_table schema exactly as the audit's fixture manifest recorded it.
@@ -65,7 +66,7 @@ class TestPolarsTypeTranslation:
         ("Array(Float16, shape=(2, 3))", "FLOAT[][]"),
         ("Boolean", "BOOLEAN"),
         ("Date", "DATE"),
-        ("Time", "TIME"),
+        ("Time", "TIME_NS" if _duckdb_supports_time_ns() else "TIME"),
         ("String", "VARCHAR"),
         ("Utf8", "VARCHAR"),
         ("Binary", "BLOB"),
@@ -76,6 +77,14 @@ class TestPolarsTypeTranslation:
     ])
     def test_known_types(self, polars_type, expected):
         assert duckdb_type_for_polars(polars_type) == expected
+
+    def test_time_mapping_follows_the_active_duckdb(self, monkeypatch):
+        import supertable.engine.engine_common as common
+
+        monkeypatch.setattr(common, "_duckdb_supports_time_ns", lambda: False)
+        assert common.duckdb_type_for_polars("Time") == "TIME"
+        monkeypatch.setattr(common, "_duckdb_supports_time_ns", lambda: True)
+        assert common.duckdb_type_for_polars("Time") == "TIME_NS"
 
     @pytest.mark.parametrize("polars_type", [
         "Object", "", None, "Struct({...})", "Struct({})", "List()", "List(Object)[0]",

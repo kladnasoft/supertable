@@ -134,7 +134,6 @@ Each view name includes a per-query UUID suffix to prevent collisions under conc
 | `SUPERTABLE_SPARK_QUERY_TIMEOUT` | `300` (5 min) | Overall query timeout (watchdog) |
 | `SUPERTABLE_SPARK_STATEMENT_TIMEOUT` | `120` (2 min) | Per-statement timeout (EXPLAIN, user query) |
 | `SUPERTABLE_SPARK_CONNECT_TIMEOUT` | `30` | Socket connect timeout |
-| `SUPERTABLE_SPARK_BATCH_SIZE` | `50` | Files per batch when registering views |
 
 ## File Map
 
