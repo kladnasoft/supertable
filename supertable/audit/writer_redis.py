@@ -36,6 +36,12 @@ logger = logging.getLogger(__name__)
 
 ARCHIVAL_GROUP = "__archival__"
 
+_LUA_XDEL_DEDUP = """
+local removed = redis.call('XDEL', KEYS[1], ARGV[1])
+redis.call('DEL', KEYS[2])
+return removed
+"""
+
 _LUA_XADD_DEDUP = """
 local stream = KEYS[1]
 local dedup = KEYS[2]
@@ -84,6 +90,7 @@ class RedisAuditWriter:
         self._dedup_ttl_sec = max(1, int(dedup_ttl_sec))
         self._stream = RK.audit_stream(org)
         self._xadd_dedup = redis_client.register_script(_LUA_XADD_DEDUP)
+        self._xdel_dedup = redis_client.register_script(_LUA_XDEL_DEDUP)
         # The chain-head key is lazy: read-only callers (e.g. the
         # audit reader) instantiate this class purely to use
         # ``query()`` and pass instance_id="". Building the
@@ -235,34 +242,39 @@ class RedisAuditWriter:
             return 0
 
     def trim_acknowledged(self, ttl_hours: int = 24) -> int:
-        """Trim events older than ttl_hours ONLY if all consumer groups
-        have acknowledged them.
-
-        Returns the number of entries trimmed.
-        """
-        cutoff_ms = int((time.time() - ttl_hours * 3600) * 1000)
-        min_id = f"{cutoff_ms}-0"
-
+        """Delete expired entries only when every consumer group is caught up."""
         try:
-            # Check all consumer groups for unacknowledged entries
+            cutoff_ms = int((time.time() - ttl_hours * 3600) * 1000)
             groups = self._r.xinfo_groups(self._stream) or []
             for group in groups:
-                pending = group.get("pending", 0)
-                if isinstance(pending, bytes):
-                    pending = int(pending)
-                if pending > 0:
-                    # This group has unacknowledged entries — check if they're old
-                    lag = group.get("lag")
-                    if lag and int(lag) > 0:
-                        logger.debug(
-                            "[audit-redis] Consumer group %s has %d pending — skipping trim",
-                            group.get("name", "?"), pending,
-                        )
-                        return 0
+                pending = int(group.get("pending", 0) or 0)
+                lag = group.get("lag", 0)
+                if pending > 0 or lag is None or int(lag) > 0:
+                    return 0
 
-            # All groups are caught up — safe to trim by time
-            result = self._r.xtrim(self._stream, minid=min_id)
-            return int(result or 0)
+            max_id = f"{cutoff_ms - 1}-18446744073709551615"
+            trimmed = 0
+            while True:
+                entries = self._r.xrange(self._stream, min="-", max=max_id, count=1000)
+                if not entries:
+                    return trimmed
+                pipe = self._r.pipeline()
+                for stream_id, fields in entries:
+                    sid = stream_id if isinstance(stream_id, str) else stream_id.decode("utf-8")
+                    event_id = fields.get("event_id", fields.get(b"event_id", ""))
+                    if isinstance(event_id, bytes):
+                        event_id = event_id.decode("utf-8")
+                    if event_id:
+                        digest = hashlib.sha256(str(event_id).encode("utf-8")).hexdigest()
+                        self._xdel_dedup(
+                            keys=[self._stream, RK.audit_event_dedup(self._org, digest)],
+                            args=[sid],
+                            client=pipe,
+                        )
+                    else:
+                        pipe.xdel(self._stream, sid)
+                replies = pipe.execute()
+                trimmed += sum(int(reply or 0) for reply in replies)
         except Exception as e:
             logger.warning("[audit-redis] trim_acknowledged failed: %s", e)
             return 0

@@ -62,6 +62,7 @@ Defaults below are from [settings.py](../supertable/config/settings.py). Constru
 | `SUPERTABLE_AUDIT_LOG_READS` | `true` | Configurable flag; no core read/query audit producer consumes it. |
 | `SUPERTABLE_AUDIT_ALERT_WEBHOOK` | empty | POST critical events to this URL. |
 | `SUPERTABLE_AUDIT_FERNET_KEY` | empty | Key for explicit field-encryption helpers. |
+| `SUPERTABLE_AUDIT_PROOF_KEY` | empty | HMAC key for daily audit-proof signatures; required when saving proofs. |
 | `SUPERTABLE_AUDIT_RETENTION_DAYS` | `2555` | Cutoff used by manual retention enforcement. |
 | `SUPERTABLE_AUDIT_LEGAL_HOLD` | `false` | Fallback legal-hold state when no Redis override is available. |
 | `SUPERTABLE_AUDIT_SIEM_ENABLED` | `true` | Configurable flag; consumer helpers do not enforce it. |
@@ -115,7 +116,7 @@ Automatic selection uses a fixed 24-hour boundary. A missing or recent start tim
 
 Redis reads cursor-paginate by stream ID until enough filtered events are found or the range is exhausted. Parquet scans at most 367 calendar days, streams one batch at a time in reverse file order, and stops only when the filtered limit is met or the range is exhausted. Always supply a start time for Parquet reads: without it, scanning begins at the Unix epoch. Partition selection by query dates can also miss events written into a later partition than their event timestamp.
 
-`export_events(events, output_format="json")` returns UTF-8 JSON Lines; `"csv"` returns CSV with columns taken from the first event. Other format strings also use JSON Lines. `export_dora_incident_report` is a bounded time-range event export; its `incident_id` is not used to filter the results. `export_soc2_evidence` filters by a built-in criteria mapping and uses a 50,000-event query limit. These functions produce event extracts, with the same query limits as the reader.
+`export_events(events, output_format="json")` returns UTF-8 JSON Lines; `"csv"` returns CSV with columns taken from the first event. CSV text cells with formula-leading characters are prefixed with an apostrophe for spreadsheet safety. Other format strings also use JSON Lines. `export_dora_incident_report` is a bounded time-range event export; its `incident_id` is not used to filter the results. `export_soc2_evidence` rejects unknown criteria and applies required category/action filters inside each query, before its 50,000-event per-query limit.
 
 ## 6. Integrity verification limits
 
@@ -123,7 +124,7 @@ Redis reads cursor-paginate by stream ID until enough filtered events are found 
 
 `verify_chain_integrity(organization, date)` reads every Parquet batch for `YYYY-MM-DD` or `YYYYMMDD`, reconstructs event content hashes, and verifies every batch from an explicit anchor. Each proof instance record binds `start_head`, `start_batch_count`, ending `head`, and ending `batches` to the retained range. A legacy first-day proof without start fields is accepted only when its ending batch count equals the retained batch count, making the genesis anchor unambiguous. Results have `status` of `valid`, `invalid`, `incomplete`, `no_data`, or `error`; only `valid` sets `valid=True`. Missing proofs/anchors, no data, and read failures are not integrity successes.
 
-`MerkleProof.add_instance` accepts the retained range's `start_head` and `start_batch_count` in addition to the chain's ending state. `save_chain_proof` and `verify_merkle_proof` are lower-level helpers; the root is a SHA-256 over sorted instance heads. High-level verification also compares instance membership, heads, absolute batch counts, and total event counts with the retained events. No daily proof-producing job is present in this package.
+`MerkleProof.add_instance` accepts the retained range's `start_head` and `start_batch_count` in addition to the chain's ending state. `save_chain_proof` signs every proof with HMAC-SHA-256 using `SUPERTABLE_AUDIT_PROOF_KEY`, a key managed separately from audit storage. High-level verification requires that signature and also compares instance membership, heads, absolute batch counts, and total event counts with the retained events. Missing keys/signatures produce `incomplete`; a signature mismatch produces `invalid`. No daily proof-producing job is present in this package.
 
 ## 7. Retention, consumers, and encryption
 
@@ -131,7 +132,7 @@ Redis reads cursor-paginate by stream ID until enough filtered events are found 
 
 `set_legal_hold(enabled, organization="")` stores the override in Redis and returns a result dictionary. Organization defaults to configured `SUPERTABLE_ORGANIZATION` when omitted. Redis hold values take precedence; failed lookups fall back to the settings value, and only failure to obtain both falls back to holding data.
 
-`RedisAuditWriter.trim_acknowledged(ttl_hours=24)` explicitly trims stream IDs older than the cutoff. It skips trimming for a group only when that group has both pending entries and positive lag. This is not a comprehensive acknowledgement guarantee, and approximate `MAXLEN` trimming on writes applies independently. No code schedules this method automatically.
+`RedisAuditWriter.trim_acknowledged(ttl_hours=24)` explicitly trims stream IDs older than the cutoff in pages of 1,000 and removes each deleted event's dedup marker in the same Redis script. It refuses the trim when any group has pending entries, positive lag, or unknown lag. Redis errors retain the historical `0` return. Approximate `MAXLEN` trimming on writes applies independently, so deployments requiring a strict durable-delivery guarantee must size that bound and monitor their consumers accordingly. No code schedules this method automatically.
 
 `create_consumer(org, group_name, start_from="$")`, `list_consumers(org)`, and `delete_consumer(org, group_name)` wrap Redis consumer-group administration. `$` starts at new events; `"0"` includes retained history. The internal `__archival__` group cannot be deleted by these helpers. External consumers must implement their own stream reading, acknowledgement, and recovery; the helpers provide no delivery loop.
 

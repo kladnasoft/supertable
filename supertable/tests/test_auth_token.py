@@ -135,11 +135,13 @@ def test_unknown_and_empty_tokens_are_refused(catalog):
 def test_disabled_token_is_refused(catalog):
     out = catalog.create_auth_token(ORG, created_by="admin", enabled=False)
     assert catalog.validate_auth_token_full(ORG, out["token"]) is None
+    assert catalog.validate_auth_token(ORG, out["token"]) is False
 
 
 def test_expired_token_is_refused(catalog):
     out = catalog.create_auth_token(ORG, created_by="admin", expires_ms=1)
     assert catalog.validate_auth_token_full(ORG, out["token"]) is None
+    assert catalog.validate_auth_token(ORG, out["token"]) is False
 
 
 def test_deleted_token_stops_validating(catalog):
@@ -153,3 +155,27 @@ def test_tokens_are_filed_under_the_org_auth_key(catalog):
     catalog.create_auth_token(ORG, created_by="admin")
     assert list(catalog.r.hashes) == [RK.auth_tokens(ORG)]
     assert RK.auth_tokens(ORG).split(":")[2] == "system"   # org-level scope
+
+
+@pytest.mark.parametrize("enabled", ["false", "False", "0", "", 0, None, "not-boolean"])
+def test_string_and_nonboolean_enabled_states_fail_closed(catalog, enabled):
+    token = "st_auth_synthetic_state"
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    catalog.r.hset(RK.auth_tokens(ORG), digest, json.dumps({
+        "enabled": enabled, "expires_ms": 0,
+    }))
+
+    assert catalog.validate_auth_token_full(ORG, token) is None
+    assert catalog.validate_auth_token(ORG, token) is False
+
+
+@pytest.mark.parametrize("expiry", ["not-a-date", [], {}, True, float("inf")])
+def test_malformed_expiry_fails_closed_instead_of_meaning_forever(catalog, expiry):
+    token = "st_auth_synthetic_expiry"
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    catalog.r.hset(RK.auth_tokens(ORG), digest, json.dumps({
+        "enabled": True, "expires_ms": expiry,
+    }))
+
+    assert catalog.validate_auth_token_full(ORG, token) is None
+    assert catalog.validate_auth_token(ORG, token) is False

@@ -5,6 +5,7 @@ import json
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from supertable.utils.helper import fold_column_name
 
@@ -275,6 +276,18 @@ class StorageInterface(abc.ABC):
         For cloud, you may rely on s3fs or a custom upload method.
         """
         pass
+
+    def read_parquet_metadata(self, path: str):
+        """Read a Parquet footer through bounded ranges when the backend allows it."""
+        try:
+            source = StorageRangeReader(self, path)
+            try:
+                return pq.read_metadata(source)
+            finally:
+                source.close()
+        except NotImplementedError:
+            # Custom backends written before read_range() retain whole-file reads.
+            return pq.read_metadata(io.BytesIO(self.read_bytes(path)))
 
     @abc.abstractmethod
     def read_parquet(self, path: str, columns: Optional[List[str]] = None) -> pa.Table:

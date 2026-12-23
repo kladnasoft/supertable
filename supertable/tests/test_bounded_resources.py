@@ -7,7 +7,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 audit_logger_module = importlib.import_module("supertable.audit.logger")
 from supertable.audit.logger import AuditConfig, AuditLogger
@@ -258,3 +258,14 @@ def test_stream_worker_count_comes_from_settings(monkeypatch):
         assert pool._max_workers == 2
     finally:
         pool.shutdown(wait=True)
+
+
+def test_duckdb_pool_default_cap_limits_concurrent_reader_growth():
+    from supertable.engine.duckdb import _DatabasePool
+
+    with patch("supertable.engine.duckdb.settings", SimpleNamespace(SUPERTABLE_DUCKDB_POOL_MAX=4)):
+        pool = _DatabasePool(ident_fn=lambda: object())
+        leases = [pool.checkout() for _ in range(64)]
+
+        assert len(pool.snapshot()) == 4
+        assert sum(entry["reads"] for entry in pool.snapshot()) == 64

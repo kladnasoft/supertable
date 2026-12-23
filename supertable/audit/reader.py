@@ -24,6 +24,7 @@ from supertable.audit.chain import (
     compute_content_hash,
     verify_batch_chain,
     verify_merkle_proof,
+    verify_merkle_signature,
 )
 
 logger = logging.getLogger(__name__)
@@ -374,10 +375,13 @@ def verify_chain_integrity(
         result["problems"].append("No chain proof is available")
         return result
 
+    from supertable.config.settings import settings
+    signature_result = verify_merkle_signature(proof, settings.SUPERTABLE_AUDIT_PROOF_KEY)
+    result["signature"] = signature_result
     merkle_result = verify_merkle_proof(proof)
     result["merkle_proof"] = merkle_result
-    has_invalid = not merkle_result.get("valid", False)
-    has_incomplete = False
+    has_invalid = not merkle_result.get("valid", False) or signature_result["reason"] == "mismatch"
+    has_incomplete = signature_result["reason"] in ("missing_key", "missing_signature")
     if proof.date.replace("-", "") != clean_date:
         has_invalid = True
         result["problems"].append("The proof date does not match the requested date")

@@ -310,7 +310,7 @@ class Settings:
     # more until they close).  1 is one database for the whole process.
     # <= 0: no bound, and no read ever shares a database with another
     # thread's.
-    SUPERTABLE_DUCKDB_POOL_MAX: int = 0             # SUPERTABLE_DUCKDB_POOL_MAX
+    SUPERTABLE_DUCKDB_POOL_MAX: int = 4             # SUPERTABLE_DUCKDB_POOL_MAX (0 = explicitly unlimited)
     # Idle time (seconds) after which a database no read is open on is closed,
     # with its deletion-vector tables and kept views, when the next read
     # starts or ends.  The first database of the pool is never closed for
@@ -531,6 +531,7 @@ class Settings:
     SUPERTABLE_AUDIT_ALERT_WEBHOOK: str = ""                 # SUPERTABLE_AUDIT_ALERT_WEBHOOK
     SUPERTABLE_AUDIT_LEGAL_HOLD: bool = False                # SUPERTABLE_AUDIT_LEGAL_HOLD
     SUPERTABLE_AUDIT_FERNET_KEY: str = ""                    # SUPERTABLE_AUDIT_FERNET_KEY
+    SUPERTABLE_AUDIT_PROOF_KEY: str = ""                     # SUPERTABLE_AUDIT_PROOF_KEY (separate HMAC key)
     SUPERTABLE_AUDIT_SIEM_ENABLED: bool = True               # SUPERTABLE_AUDIT_SIEM_ENABLED
     SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS: int = 10            # SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS
 
@@ -680,7 +681,7 @@ def _build_settings() -> Settings:
             "SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS", 4 * 1024 * 1024),
         SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC", 300),
         SUPERTABLE_DUCKDB_POOL_ENABLED=_env_bool("SUPERTABLE_DUCKDB_POOL_ENABLED", True),
-        SUPERTABLE_DUCKDB_POOL_MAX=_env_int("SUPERTABLE_DUCKDB_POOL_MAX", 0),
+        SUPERTABLE_DUCKDB_POOL_MAX=_env_int("SUPERTABLE_DUCKDB_POOL_MAX", 4),
         SUPERTABLE_DUCKDB_POOL_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_POOL_TTL_SEC", 300),
         SUPERTABLE_DEBUG_TIMINGS=_env_bool("SUPERTABLE_DEBUG_TIMINGS", False),
 
@@ -815,6 +816,7 @@ def _build_settings() -> Settings:
         SUPERTABLE_AUDIT_ALERT_WEBHOOK=_env_str("SUPERTABLE_AUDIT_ALERT_WEBHOOK"),
         SUPERTABLE_AUDIT_LEGAL_HOLD=_env_bool("SUPERTABLE_AUDIT_LEGAL_HOLD", False),
         SUPERTABLE_AUDIT_FERNET_KEY=_env_str("SUPERTABLE_AUDIT_FERNET_KEY"),
+        SUPERTABLE_AUDIT_PROOF_KEY=_env_str("SUPERTABLE_AUDIT_PROOF_KEY"),
         SUPERTABLE_AUDIT_SIEM_ENABLED=_env_bool("SUPERTABLE_AUDIT_SIEM_ENABLED", True),
         SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS=_env_int("SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS", 10),
         # Data Sharing

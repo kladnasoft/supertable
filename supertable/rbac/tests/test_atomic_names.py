@@ -208,9 +208,10 @@ def test_user_rename_collision_is_atomic_and_direct_rename_updates_document():
     assert catalog.rbac_get_user_id_by_username(ORG, SUP, "renamed") == "u2"
 
 
-def test_delete_guards_are_final_script_conditions():
+@pytest.mark.parametrize("role_type", ["superadmin", "SuperAdmin", "SUPERADMIN"])
+def test_delete_guards_are_final_script_conditions(role_type):
     catalog = _catalog()
-    catalog.rbac_create_role(ORG, SUP, "sa", _role_data(name="superadmin", role="superadmin"))
+    catalog.rbac_create_role(ORG, SUP, "sa", _role_data(name="superadmin", role=role_type))
     catalog.rbac_create_user(ORG, SUP, "su", _user_data("superuser"))
 
     with pytest.raises(ValueError, match="cannot be deleted"):

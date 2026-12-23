@@ -141,3 +141,12 @@ def test_misplaced_share_markers_fail_fingerprinting(monkeypatch):
         apply_share_filters(
             "org", "lake", "reader", [TableDefinition("lake", "t", "t")], {},
         )
+
+
+def test_selected_engine_uses_actual_execution_after_auto_fallback():
+    from types import SimpleNamespace
+    from supertable.odata.stream import _engine_from_stats
+
+    stats = SimpleNamespace(stats=[{"ENGINE": "spark_sql"}, {"ENGINE": "duckdb"}])
+    assert _engine_from_stats(stats) == "duckdb"
+    assert _engine_from_stats(SimpleNamespace(stats=[])) is None

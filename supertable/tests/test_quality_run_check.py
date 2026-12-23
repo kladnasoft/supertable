@@ -17,6 +17,7 @@ import os
 
 import pytest
 from fakeredis import FakeRedis
+from unittest.mock import patch
 
 os.environ.setdefault("SUPERTABLE_ORGANIZATION", "test_org")
 os.environ.setdefault("SUPERTABLE_SUPERUSER_TOKEN", "test_token")
@@ -149,7 +150,8 @@ def lake(r, monkeypatch):
     r.set(RK.meta_leaf(ORG, SUP, TABLE), json.dumps({"version": 0, "path": "p"}))
 
     def schedule(cooldown):
-        DQConfig(r, ORG, SUP).set_schedule({
+        with patch("supertable.rbac.access_control.check_write_access"):
+            DQConfig(r, ORG, SUP, actor_role_name="superadmin").set_schedule({
             "enabled": True, "post_ingest": True, "cooldown_seconds": cooldown,
             "quick_cron": "0 */4 * * *", "deep_cron": "0 2 * * *"})
     return schedule

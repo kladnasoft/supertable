@@ -11,6 +11,7 @@ from fakeredis import FakeRedis
 import supertable.monitoring_writer as module
 from supertable import redis_keys as RK
 from supertable.monitoring_writer import _AsyncMonitoringLogger, _MonitorKey
+from supertable.monitoring.partitions import acknowledge_monitoring_drain, drain_partition
 
 
 def _bare_logger(client, key=None):
@@ -159,3 +160,24 @@ def test_monitor_lru_eviction_flushes_before_stopping_the_least_recent(monkeypat
     assert not first._stop.is_set()
     assert not third._stop.is_set()
     assert list(module._MONITORS) == ["org-a/plans", "org-c/plans"]
+
+
+def test_acknowledged_drain_removes_handle_and_dedup_markers():
+    client = FakeRedis(decode_responses=True)
+    writer = _bare_logger(client)
+    writer._ship_batch([{"_monitor_id": "metric-cleanup", "value": 1}])
+    date = module._today_utc_date()
+    dedup = RK.monitor_metric_dedup("org", "plans", date, "metric-cleanup")
+    assert client.exists(dedup)
+
+    rows = drain_partition(
+        SimpleNamespace(r=client), organization="org", monitor_type="plans", date=date,
+    )
+
+    assert rows == [{"value": 1}]
+    assert client.exists(dedup)
+    assert acknowledge_monitoring_drain(
+        SimpleNamespace(r=client), organization="org", monitor_type="plans", date=date,
+    ) is True
+    assert not client.exists(dedup)
+    assert not client.exists(RK.monitor_partition_drain("org", "plans", date))

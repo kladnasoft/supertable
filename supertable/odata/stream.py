@@ -265,11 +265,11 @@ def query_odata_sql_stream(
                            expose_rowid=True)
 
     if out is not None:
-        # Recorded after the read is planned, so it names the engine that will
-        # actually run rather than the one AUTO would have guessed earlier.
-        out["selected_engine"] = getattr(
-            getattr(reader, "plan_stats", None), "stats", None,
-        ) and _engine_from_stats(reader.plan_stats) or "duckdb"
+        # The last entry is the actual execution; an earlier entry can be AUTO's
+        # initial choice before a compatibility fallback.
+        out["selected_engine"] = _engine_from_stats(
+            getattr(reader, "plan_stats", None),
+        ) or "unknown"
 
     deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec else None
     return ODataStream(handle, cancel_event=cancel_event, deadline=deadline,
@@ -277,7 +277,7 @@ def query_odata_sql_stream(
 
 
 def _engine_from_stats(plan_stats: Any) -> Optional[str]:
-    for entry in getattr(plan_stats, "stats", None) or []:
+    for entry in reversed(getattr(plan_stats, "stats", None) or []):
         if isinstance(entry, dict) and "ENGINE" in entry:
             return str(entry["ENGINE"])
     return None

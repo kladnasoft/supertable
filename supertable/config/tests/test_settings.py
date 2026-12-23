@@ -89,6 +89,7 @@ def fresh_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
         "SUPERTABLE_REDIS_DB",
         "SUPERTABLE_REDIS_TIMEOUT",
         "SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS",
+        "SUPERTABLE_AUDIT_PROOF_KEY",
         # Misc
         "SUPERTABLE_SUPER_META_CACHE_TTL_S",
         "XDG_CONFIG_HOME",

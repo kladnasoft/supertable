@@ -35,7 +35,7 @@ A successful `DataWriter.write` publishes the native snapshot and catalog pointe
 
 The calls execute synchronously before the table write lock is released. The format writers run in the order Delta, Iceberg, Parquet, and versioned Parquet. Each configured writer is attempted after a format-specific failure. `DataWriter` logs the failure and continues returning the native write result. The next viable refresh uses the current native snapshot. Delta and Iceberg write the difference between their records and the snapshot, as described in section 3.
 
-`DataWriter` hands `mirror_if_enabled` the Parquet footers of the files it wrote (`footers`), and `mirror_live` adds those of the files of live rows it makes. The Delta and the Iceberg mirror take a new file's columns from there; a file that comes without a footer (a snapshot handed over by an administrator, a file written by an earlier write that was not mirrored) is read for it.
+`DataWriter` hands `mirror_if_enabled` the Parquet footers of the files it wrote (`footers`), and `mirror_live` adds those of the files of live rows it makes. The Delta and the Iceberg mirror take a new file's columns from there; a file that comes without a footer (a snapshot handed over by an administrator, a file written by an earlier write that was not mirrored) is read for it. The shared storage footer reader uses bounded ranged reads on S3, MinIO, Azure, and GCS, with a whole-file compatibility fallback for custom backends without `read_range`.
 
 An administrator with a current snapshot dictionary can explicitly rebuild the legacy representations with the following call. Use `refresh_parquet_manifest` for versioned Parquet.
 
@@ -139,7 +139,7 @@ Enabling Delta on an existing table writes commit 0 with every file the table ha
 
 The protocol declares `minReaderVersion=1` and `minWriterVersion=4`, or reader version 3 and writer version 7 with the features a `timestamp_ntz` column needs (section 3). The metadata contains an unpartitioned schema, a table ID, and configuration strings for change data feed and automatic optimization. Those strings do not cause this writer to run a change-data-feed pipeline or an optimizer. It writes no dedicated change-data-feed files. `add` and `remove` actions carry `dataChange: true`, also for the files a compaction rewrites without changing a row.
 
-An `add` gives the file's size and, as `stats`, its row count (`numRecords`), from the snapshot; a file whose row count the snapshot does not give is added without one. Files absent from the current resource set are physically removed after the commit that removes them is written. This removes data needed by older log versions; historical reads are not preserved. Checkpoint generation is not implemented, so a reader reads every commit of the log.
+An `add` gives the file's size and, as `stats`, its row count (`numRecords`), from the snapshot; a file whose row count the snapshot does not give is added without one. Files absent from the current resource set are physically removed after the commit that removes them is written. This removes data needed by older log versions; historical reads are not preserved. Every tenth commit also writes a Parquet checkpoint under `_delta_log/<20-digit-version>.checkpoint.parquet`, containing the current protocol, metadata, and file additions. Commit history is retained, and historical reads are still unavailable because files removed from the newest version are physically deleted.
 
 When the record and the log do not agree:
 

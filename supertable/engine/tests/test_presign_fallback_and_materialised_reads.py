@@ -648,7 +648,7 @@ def test_an_inline_vector_from_the_store_keeps_a_view_per_layer_every_time(lake,
 
 def test_without_a_storage_to_sign_with_the_read_fails_and_brings_no_row_back(lake, store):
     engine = engine_duckdb.DuckDBEngine(storage=None)
-    with pytest.raises(Exception, match="403|HTTP"):
+    with pytest.raises(Exception, match="Could not read the data files for table alias 'emp'"):
         _rows(_stream(engine, lake, "SELECT id FROM emp", files=[DATA_KEY],
                       vector=[store.url(key) for key in VECTOR_KEYS],
                       cache_key=VECTOR_KEYS[0]))

@@ -155,7 +155,7 @@ Source: [`STATS_SCHEMA`, extraction, and pruning](../supertable/processing.py).
 
 The Redis leaf document has its own version counter, separate from `snapshot_version`. The root has another counter updated after leaf publication. These counters describe different objects and should not be substituted for one another.
 
-Snapshot predecessor links preserve a chain of table states. Removing a resource from the current snapshot does not delete its physical object. The normal write and compact paths retain those old files; they do not implement a general vacuum or a transactional rollback API. Deleting a SimpleTable removes its native `tables/<simple_name>/` tree and catalog entries, but does not remove its separately located mirrors. Deleting the containing SuperTable removes the entire `<organization>/<super_name>/` tree, including mirrors.
+Snapshot predecessor links preserve a chain of table states. Removing a resource from the current snapshot does not delete its physical object. The normal write and compact paths retain those old files; they do not implement a general vacuum or a transactional rollback API. Deleting a SimpleTable removes its configured mirrors, native `tables/<simple_name>/` tree, and catalog entries under the table's deletion lock and storage claim. Deleting the containing SuperTable removes the entire `<organization>/<super_name>/` tree, including mirrors.
 
 See [catalog publication](05_redis_catalog.md), [writer commit sequence](06_data_writer.md), and [known implementation gaps](TODO.md).
 

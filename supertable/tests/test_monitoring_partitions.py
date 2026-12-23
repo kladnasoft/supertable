@@ -19,7 +19,7 @@ Covers:
      - rename succeeds, lrange empty → still deletes drain key
      - lrange fails → leaves drain key for retry, returns []
      - del fails after successful read → returns parsed data, warns
-     - malformed entries are silently skipped
+     - malformed entries raise and preserve the drain handle
      - catalog without .r → ValueError
   5. iter_partition_chunks
      - happy path: yields chunks, deletes drain at end
@@ -53,6 +53,7 @@ from supertable.monitoring.partitions import (  # noqa: E402
     _decode,
     _parse_entries,
     _today_utc,
+    acknowledge_monitoring_drain,
     drain_partition,
     iter_partition_chunks,
     list_drainable_partitions,
@@ -130,15 +131,10 @@ class TestHelpers:
         out = _parse_entries(raw)
         assert out == [{"a": 1}, {"b": 2}]
 
-    def test_parse_entries_skips_malformed(self):
-        raw = [
-            json.dumps({"a": 1}),
-            "not json",
-            json.dumps([1, 2, 3]),  # not a dict
-            json.dumps({"b": 2}),
-        ]
-        out = _parse_entries(raw)
-        assert out == [{"a": 1}, {"b": 2}]
+    def test_parse_entries_rejects_malformed(self):
+        raw = [json.dumps({"a": 1}), "not json", json.dumps({"b": 2})]
+        with pytest.raises(ValueError, match="Malformed monitoring entry"):
+            _parse_entries(raw)
 
     def test_parse_entries_empty(self):
         assert _parse_entries([]) == []
@@ -244,6 +240,7 @@ class TestDrainPartition:
 
         out = drain_partition(
             cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            acknowledge=True,
         )
 
         assert out == [{"q": 1}, {"q": 2}]
@@ -264,6 +261,7 @@ class TestDrainPartition:
         cat.r.delete.return_value = 0
         out = drain_partition(
             cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            acknowledge=True,
         )
         assert out == []
 
@@ -279,6 +277,7 @@ class TestDrainPartition:
 
         out = drain_partition(
             cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            acknowledge=True,
         )
         assert out == [{"resumed": True}]
         # Drain was read and deleted; src untouched (left for next call)
@@ -303,6 +302,7 @@ class TestDrainPartition:
 
         out = drain_partition(
             cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            acknowledge=True,
         )
 
         # Both prior-run entries recovered
@@ -319,6 +319,7 @@ class TestDrainPartition:
 
         out = drain_partition(
             cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            acknowledge=True,
         )
         assert out == []
         # We renamed src→drain creating an empty key; clean up.
@@ -331,6 +332,7 @@ class TestDrainPartition:
 
         out = drain_partition(
             cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            acknowledge=True,
         )
         # Return empty, don't DEL — next call will retry the read.
         assert out == []
@@ -344,11 +346,41 @@ class TestDrainPartition:
 
         out = drain_partition(
             cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            acknowledge=True,
         )
         # We delivered the data — caller writes it to sink. Next call
         # to drain_partition will redeliver because drain wasn't DEL'd;
         # caller must keep sink writes idempotent.
         assert out == [{"x": 1}]
+
+
+    def test_default_drain_requires_acknowledgment_before_delete(self):
+        cat = _mock_catalog()
+        cat.r.renamenx.return_value = 1
+        cat.r.lrange.return_value = [json.dumps({"persisted": True}).encode()]
+        cat.r.delete.return_value = 1
+
+        out = drain_partition(
+            cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+        )
+
+        assert out == [{"persisted": True}]
+        cat.r.delete.assert_not_called()
+        assert acknowledge_monitoring_drain(
+            cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+        ) is True
+        cat.r.delete.assert_called_once()
+
+    def test_malformed_drain_raises_and_preserves_the_handle(self):
+        cat = _mock_catalog()
+        cat.r.renamenx.return_value = 1
+        cat.r.lrange.return_value = ["not-json"]
+
+        with pytest.raises(ValueError, match="Malformed monitoring entry"):
+            drain_partition(
+                cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            )
+        cat.r.delete.assert_not_called()
 
 
 # ===========================================================================
@@ -699,26 +731,16 @@ class TestReadRecent:
         # Must inspect today even when caller asks for 0 days
         assert cat.r.lrange.call_count == 1
 
-    def test_malformed_entries_silently_skipped(self):
+    def test_malformed_entries_are_reported(self):
         cat = _mock_catalog()
         today = _today_utc()
         today_key = RK.monitor_partition(ORG, "writes", today)
+        cat.r.lrange.side_effect = lambda key, start, stop: (
+            [json.dumps({"good": 1}).encode(), b"not json"] if key == today_key else []
+        )
 
-        def _lrange(key, start, stop):
-            # Today's partition has the malformed payloads; older days empty.
-            if key == today_key:
-                return [
-                    json.dumps({"good": 1}).encode(),
-                    b"not json",
-                    json.dumps([1, 2, 3]).encode(),  # not a dict
-                    json.dumps({"also_good": 2}).encode(),
-                ]
-            return []
-
-        cat.r.lrange.side_effect = _lrange
-        out = read_recent(cat, organization=ORG, monitor_type="writes", limit=10)
-        # 2 valid entries — reversed (newest first)
-        assert out == [{"also_good": 2}, {"good": 1}]
+        with pytest.raises(ValueError, match="Malformed monitoring entry"):
+            read_recent(cat, organization=ORG, monitor_type="writes", limit=10)
 
     def test_lrange_failure_skips_day_keeps_walking(self):
         cat = _mock_catalog()

@@ -37,7 +37,7 @@ except ImportError:
     pa = None  # type: ignore
     pq = None  # type: ignore
 
-from supertable.audit.chain import MerkleProof, compute_file_hash
+from supertable.audit.chain import MerkleProof, compute_file_hash, sign_merkle_proof
 from supertable.audit.events import INSTANCE_ID
 
 
@@ -230,6 +230,8 @@ class ParquetAuditWriter:
         if not proof.date:
             return False
         try:
+            from supertable.config.settings import settings
+            sign_merkle_proof(proof, settings.SUPERTABLE_AUDIT_PROOF_KEY)
             storage = self._get_storage()
             path = _chain_proof_path(org, proof.date.replace("-", ""))
             storage.write_json(path, proof.to_dict())

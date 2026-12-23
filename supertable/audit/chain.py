@@ -17,6 +17,7 @@ Compliance: DORA Art. 12 (record keeping), SOC 2 CC7.3 (forensic integrity).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import time
@@ -127,6 +128,7 @@ class MerkleProof:
     merkle_root: str = ""
     total_events: int = 0
     created_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+    signature: str = ""
 
     def add_instance(
         self,
@@ -173,6 +175,7 @@ class MerkleProof:
             "merkle_root": self.merkle_root,
             "total_events": self.total_events,
             "created_ms": self.created_ms,
+            "signature": self.signature,
         }
 
     def to_json(self) -> str:
@@ -186,7 +189,33 @@ class MerkleProof:
             merkle_root=d.get("merkle_root", ""),
             total_events=int(d.get("total_events", 0)),
             created_ms=int(d.get("created_ms", 0)),
+            signature=str(d.get("signature", "")),
         )
+
+
+def _proof_signature(proof: MerkleProof, key: str) -> str:
+    document = proof.to_dict()
+    document.pop("signature", None)
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hmac.new(key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def sign_merkle_proof(proof: MerkleProof, key: str) -> str:
+    """Authenticate all proof fields with a key held outside audit storage."""
+    if not key:
+        raise ValueError("SUPERTABLE_AUDIT_PROOF_KEY is required to sign audit proofs")
+    proof.signature = _proof_signature(proof, key)
+    return proof.signature
+
+
+def verify_merkle_signature(proof: MerkleProof, key: str) -> Dict[str, Any]:
+    """Verify a proof signature and identify missing versus forged state."""
+    if not key:
+        return {"valid": False, "reason": "missing_key"}
+    if not proof.signature:
+        return {"valid": False, "reason": "missing_signature"}
+    valid = hmac.compare_digest(_proof_signature(proof, key), proof.signature)
+    return {"valid": valid, "reason": "verified" if valid else "mismatch"}
 
 
 # ---------------------------------------------------------------------------

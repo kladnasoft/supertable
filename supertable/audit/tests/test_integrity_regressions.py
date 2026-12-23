@@ -14,6 +14,8 @@ from supertable.audit.chain import (
     compute_batch_hash,
     compute_chain_hash,
     compute_content_hash,
+    sign_merkle_proof,
+    verify_merkle_signature,
 )
 from supertable.audit.events import AuditEvent
 from supertable.audit.reader import verify_chain_integrity
@@ -22,6 +24,7 @@ from supertable.audit.writer_parquet import ParquetAuditWriter
 
 DATE = "2026-12-22"
 INSTANCE = "audit-host-1"
+PROOF_KEY = "synthetic-audit-proof-key"
 
 
 def _load_middleware(monkeypatch):
@@ -91,10 +94,13 @@ def _honest_day():
         "start_batch_count": 0,
     }
     proof.compute_root()
+    sign_merkle_proof(proof, PROOF_KEY)
     return batches, proof
 
 
 def _install_day(monkeypatch, batches, proof):
+    config_module = importlib.import_module("supertable.config.settings")
+    monkeypatch.setattr(config_module, "settings", SimpleNamespace(SUPERTABLE_AUDIT_PROOF_KEY=PROOF_KEY))
     monkeypatch.setattr(
         ParquetAuditWriter,
         "read_batch_events",
@@ -167,6 +173,7 @@ def test_a_later_day_without_its_starting_anchor_is_incomplete(monkeypatch):
     del proof.instances[INSTANCE]["start_batch_count"]
     proof.instances[INSTANCE]["batches"] = 10
     proof.compute_root()
+    sign_merkle_proof(proof, PROOF_KEY)
     _install_day(monkeypatch, batches, proof)
 
     result = verify_chain_integrity("org", DATE)
@@ -182,6 +189,70 @@ def test_no_data_is_not_an_integrity_success(monkeypatch):
 
     assert result["status"] == "no_data"
     assert result["valid"] is False
+
+
+def test_recomputing_unkeyed_hashes_does_not_forge_a_signed_history(monkeypatch):
+    batches, proof = _honest_day()
+    batches[0]["events"][0]["detail"] = "forged"
+    head = GENESIS_HASH
+    for batch in batches:
+        hashes = [AuditEvent.from_dict(event).event_hash() for event in batch["events"]]
+        ids = sorted(event["event_id"] for event in batch["events"])
+        head = compute_chain_hash(head, compute_batch_hash(ids, compute_content_hash(hashes)))
+        batch["chain_hash"] = head
+        batch["event_ids"] = ids
+        for event in batch["events"]:
+            event["chain_hash"] = head
+    proof.instances[INSTANCE]["head"] = head
+    proof.compute_root()
+    _install_day(monkeypatch, batches, proof)
+
+    result = verify_chain_integrity("org", DATE)
+
+    assert result["status"] == "invalid"
+    assert result["signature"]["reason"] == "mismatch"
+
+
+def test_missing_proof_key_makes_the_result_incomplete(monkeypatch):
+    batches, proof = _honest_day()
+    _install_day(monkeypatch, batches, proof)
+    config_module = importlib.import_module("supertable.config.settings")
+    monkeypatch.setattr(config_module, "settings", SimpleNamespace(SUPERTABLE_AUDIT_PROOF_KEY=""))
+
+    result = verify_chain_integrity("org", DATE)
+
+    assert result["status"] == "incomplete"
+    assert result["signature"]["reason"] == "missing_key"
+
+
+def test_legacy_unsigned_proof_is_incomplete(monkeypatch):
+    batches, proof = _honest_day()
+    proof.signature = ""
+    _install_day(monkeypatch, batches, proof)
+
+    result = verify_chain_integrity("org", DATE)
+
+    assert result["status"] == "incomplete"
+    assert result["signature"]["reason"] == "missing_signature"
+
+
+def test_save_chain_proof_signs_and_missing_key_does_not_write(monkeypatch):
+    config_module = importlib.import_module("supertable.config.settings")
+    storage = MagicMock()
+    writer = ParquetAuditWriter(storage=storage)
+    _, proof = _honest_day()
+    monkeypatch.setattr(config_module, "settings", SimpleNamespace(SUPERTABLE_AUDIT_PROOF_KEY=PROOF_KEY))
+
+    assert writer.save_chain_proof("org", proof) is True
+    stored = storage.write_json.call_args.args[1]
+    assert verify_merkle_signature(
+        MerkleProof.from_dict(stored), PROOF_KEY,
+    ) == {"valid": True, "reason": "verified"}
+
+    storage.write_json.reset_mock()
+    monkeypatch.setattr(config_module, "settings", SimpleNamespace(SUPERTABLE_AUDIT_PROOF_KEY=""))
+    assert writer.save_chain_proof("org", proof) is False
+    storage.write_json.assert_not_called()
 
 
 def test_an_unreadable_batch_is_an_error_not_a_partial_verification(monkeypatch):

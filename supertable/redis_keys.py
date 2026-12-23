@@ -1082,6 +1082,15 @@ def monitor_metric_dedup(org: str, monitor_type: str, date: str, monitor_id: str
     )
 
 
+def monitor_metric_dedup_pattern(org: str, monitor_type: str, date: str) -> str:
+    """SCAN pattern for one date's monitoring idempotency markers."""
+    return (
+        f"{SUPERTABLE_PREFIX}:{_safe('org', org)}"
+        f":{MONITOR_SCOPE}:{_safe_monitor_type(monitor_type)}"
+        f":dedup:{_safe_date(date)}:*"
+    )
+
+
 def monitor_partition_drain(org: str, monitor_type: str, date: str) -> str:
     """Drain handle for chunked iteration over one partition.
 

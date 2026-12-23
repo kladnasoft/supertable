@@ -13,7 +13,7 @@ from supertable.audit.events import AuditEvent
 from supertable.audit.logger import AuditConfig, AuditDeliveryError, AuditLogger
 from supertable.audit.reader import query_audit_log
 from supertable.audit.writer_parquet import ParquetAuditWriter
-from supertable.audit.writer_redis import RedisAuditWriter
+from supertable.audit.writer_redis import ARCHIVAL_GROUP, RedisAuditWriter
 
 
 def _event(event_id="event-1", **fields):
@@ -331,3 +331,55 @@ def test_auto_query_deduplicates_and_preserves_newest_matches(monkeypatch):
     results = query_audit_log("org", start_ms=1, limit=2, source="auto")
 
     assert [event["event_id"] for event in results] == ["new", "shared"]
+
+
+def test_public_audit_trim_removes_entries_and_their_dedup_markers(monkeypatch):
+    import hashlib
+    import importlib
+    client = FakeRedis(decode_responses=True)
+    writer = RedisAuditWriter(client, "org", "instance")
+    writer.write_batch([_event(f"trim-{index}").to_dict() for index in range(4)])
+    stream = RK.audit_stream("org")
+    delivered = client.xreadgroup(ARCHIVAL_GROUP, "archive-test", {stream: ">"}, count=4)
+    ids = [entry_id for _stream, entries in delivered for entry_id, _fields in entries]
+    assert len(ids) == 4
+    assert client.xack(stream, ARCHIVAL_GROUP, *ids) == 4
+    redis_module = importlib.import_module("supertable.audit.writer_redis")
+    expiry_time = time.time() + 10
+    monkeypatch.setattr(redis_module.time, "time", lambda: expiry_time)
+
+    assert writer.trim_acknowledged(ttl_hours=0) == 4
+    assert client.xlen(stream) == 0
+    for index in range(4):
+        digest = hashlib.sha256(f"trim-{index}".encode()).hexdigest()
+        assert not client.exists(RK.audit_event_dedup("org", digest))
+
+
+@pytest.mark.parametrize("group", [
+    {"pending": 1, "lag": 0},
+    {"pending": 0, "lag": 1},
+    {"pending": 0, "lag": None},
+])
+def test_audit_trim_preserves_entries_until_consumers_are_caught_up(monkeypatch, group):
+    import hashlib
+    import importlib
+    client = FakeRedis(decode_responses=True)
+    writer = RedisAuditWriter(client, "org", "instance")
+    writer.write_batch([_event("retained").to_dict()])
+    monkeypatch.setattr(client, "xinfo_groups", lambda _stream: [group])
+    redis_module = importlib.import_module("supertable.audit.writer_redis")
+    expiry_time = time.time() + 10
+    monkeypatch.setattr(redis_module.time, "time", lambda: expiry_time)
+
+    assert writer.trim_acknowledged(ttl_hours=0) == 0
+    assert client.xlen(RK.audit_stream("org")) == 1
+    digest = hashlib.sha256(b"retained").hexdigest()
+    assert client.exists(RK.audit_event_dedup("org", digest))
+
+
+def test_audit_trim_retains_safe_error_return(monkeypatch):
+    client = FakeRedis(decode_responses=True)
+    writer = RedisAuditWriter(client, "org", "instance")
+    monkeypatch.setattr(client, "xinfo_groups", MagicMock(side_effect=RuntimeError("Redis unavailable")))
+
+    assert writer.trim_acknowledged() == 0

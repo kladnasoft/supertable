@@ -17,6 +17,7 @@ import time
 
 import pytest
 from fakeredis import FakeRedis
+from unittest.mock import patch
 
 os.environ.setdefault("SUPERTABLE_ORGANIZATION", "test_org")
 os.environ.setdefault("SUPERTABLE_SUPERUSER_TOKEN", "test_token")
@@ -112,7 +113,10 @@ def test_a_tick_stops_at_the_next_table(monkeypatch):
     monkeypatch.setattr("supertable.redis_connector.create_redis_client", lambda: r)
     for sup in ("lake_a", "lake_b"):
         r.set(RK.meta_root("org", sup), json.dumps({"version": 1, "ts": 0}))
-        DQConfig(r, "org", sup).set_schedule({"enabled": True, "post_ingest": False})
+        with patch("supertable.rbac.access_control.check_write_access"):
+            DQConfig(r, "org", sup, actor_role_name="superadmin").set_schedule(
+                {"enabled": True, "post_ingest": False}
+            )
         for table in ("t1", "t2"):
             r.set(RK.meta_leaf("org", sup, table), json.dumps({"version": 0, "path": "p"}))
 

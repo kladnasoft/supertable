@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
+import duckdb
 
 from supertable.processing import (
     _widen_naive_timestamp_bounds,
@@ -46,15 +47,20 @@ def _each_test_names_its_zone():
     reset_session_timezone()
 
 
+_ENGINE_ZONE_READER = duckdb.connect()
+
+
 def instants_of(wall: datetime, zone: str):
-    """The instants (UTC, written without a zone as the statistics hold
-    them) that the wall-clock time *wall* can be in *zone*: one, or two in
-    the hour a clock is set back."""
-    out = []
-    for fold in (0, 1):
-        local = wall.replace(tzinfo=ZoneInfo(zone), fold=fold)
-        out.append(local.astimezone(timezone.utc).replace(tzinfo=None))
-    return out
+    """The UTC instant as resolved by the DuckDB runtime under test.
+
+    DuckDB's ICU data and Python's zoneinfo database can differ for future
+    rule changes. The pruning contract is with DuckDB, so the engine is the
+    authority here; Python supplies no independent second reading.
+    """
+    resolved = _ENGINE_ZONE_READER.execute(
+        "SELECT timezone(?::VARCHAR, ?::TIMESTAMP)", [zone, wall],
+    ).fetchone()[0]
+    return [resolved.astimezone(timezone.utc).replace(tzinfo=None)]
 
 
 #: zone -> (lower end, upper end, what the upper end was short by)

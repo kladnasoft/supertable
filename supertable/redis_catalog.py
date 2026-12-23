@@ -1138,7 +1138,7 @@ if role_type == 'superadmin' then
     end
 end
 local old_name = redis.call('HGET', KEYS[1], 'role_name') or ''
-local old_type = redis.call('HGET', KEYS[1], 'role') or ''
+local old_type = (redis.call('HGET', KEYS[1], 'role') or ''):lower()
 for i = 6, #ARGV, 2 do
     redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
 end
@@ -1166,7 +1166,7 @@ local new_type = ARGV[4]
 local rename = ARGV[5]
 local new_name = ARGV[6]
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-local old_type = redis.call('HGET', KEYS[1], 'role') or ''
+local old_type = (redis.call('HGET', KEYS[1], 'role') or ''):lower()
 local old_name = redis.call('HGET', KEYS[1], 'role_name') or ''
 if old_type ~= 'superadmin' and new_type == 'superadmin' then return -6 end
 if old_type == 'superadmin' then
@@ -1210,7 +1210,7 @@ local now_ms = ARGV[2]
 local user_doc_key_prefix = ARGV[3]
 local type_prefix = ARGV[4]
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-local role_type = redis.call('HGET', KEYS[1], 'role') or ''
+local role_type = (redis.call('HGET', KEYS[1], 'role') or ''):lower()
 if role_type == 'superadmin' then return -3 end
 local role_name = redis.call('HGET', KEYS[1], 'role_name') or ''
 local user_ids = redis.call('SMEMBERS', KEYS[4])
@@ -2523,6 +2523,9 @@ return 0
                 )
         role_type = str(role_data.get("role") or "").strip().lower()
         role_name = str(role_data.get("role_name") or "")
+        role_data = dict(role_data)
+        if "role" in role_data:
+            role_data["role"] = role_type
         args: List[str] = [
             role_id,
             str(_now_ms()),
@@ -3143,15 +3146,8 @@ return 0
             return False
 
     def validate_auth_token(self, org: str, token: str) -> bool:
-        """Validate a plaintext auth token."""
-        if not token:
-            return False
-        token_id = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        try:
-            return bool(self.r.hexists(RK.auth_tokens(org), token_id))
-        except redis.RedisError as e:
-            logger.error(f"[redis-catalog] validate_auth_token error: {e}")
-            return False
+        """Validate a plaintext token, including its enabled and expiry state."""
+        return self.validate_auth_token_full(org, token) is not None
 
     def validate_auth_token_full(self, org: str, token: str) -> Optional[Dict[str, Any]]:
         """Validate a plaintext auth token and return its metadata.
@@ -3177,15 +3173,31 @@ return 0
             return None
         if not isinstance(meta, dict):
             return None
-        # enabled flag — if missing, treat as enabled (back-compat)
-        if "enabled" in meta and not bool(meta.get("enabled")):
+        enabled = meta.get("enabled", True)
+        if isinstance(enabled, str):
+            normalized = enabled.strip().lower()
+            if normalized in ("true", "1"):
+                enabled = True
+            elif normalized in ("false", "0", ""):
+                enabled = False
+            else:
+                return None
+        elif not isinstance(enabled, bool):
             return None
-        # expiry — 0 / missing means "never expires"
+        if not enabled:
+            return None
+        # Expiry is absent/zero only when explicitly represented that way.
+        raw_expiry = meta.get("expires_ms", 0)
         try:
-            exp = int(meta.get("expires_ms") or 0)
-        except (TypeError, ValueError):
-            exp = 0
-        if exp and exp < _now_ms():
+            if isinstance(raw_expiry, bool):
+                return None
+            if raw_expiry is None or (isinstance(raw_expiry, str) and not raw_expiry.strip()):
+                exp = 0
+            else:
+                exp = int(raw_expiry)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if exp and exp <= _now_ms():
             return None
         return meta
 

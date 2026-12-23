@@ -216,15 +216,15 @@ A read runs on a DuckDB database inside its own process. The process keeps those
 
 1. the database its thread already has a read open on, when no other thread reads on it, so a thread's overlapping reads share one database;
 2. otherwise the first database no read is open on;
-3. otherwise a new database, while the pool holds fewer than `SUPERTABLE_DUCKDB_POOL_MAX` (0, the default: no bound);
+3. otherwise a new database, while the pool holds fewer than `SUPERTABLE_DUCKDB_POOL_MAX` (4 by default; 0 removes the bound);
 4. otherwise, at the bound, the database with the fewest reads open on it.
 
-A process therefore holds as many databases as it has had reads open at once. Releases before the pool kept one for every thread that ever read, for as long as the thread lived, so a server with 64 worker threads held 64 databases whatever its load. A database nothing reads on for `SUPERTABLE_DUCKDB_POOL_TTL_SEC` (300 seconds) is closed, with its deletion-vector tables and its kept views, when the next read starts or ends; the first database of the pool is never closed for being idle. A burst of reads at once is given back that way. There is no timer: a process that stops reading altogether keeps the databases it has.
+A process therefore holds as many databases as it has had reads open at once, up to the configured bound. Releases before the pool kept one for every thread that ever read, for as long as the thread lived, so a server with 64 worker threads held 64 databases whatever its load. A database nothing reads on for `SUPERTABLE_DUCKDB_POOL_TTL_SEC` (300 seconds) is closed, with its deletion-vector tables and its kept views, when the next read starts or ends; the first database of the pool is never closed for being idle. A burst of reads at once is given back that way. There is no timer: a process that stops reading altogether keeps the first database of each pool.
 
 Each database has to itself what DuckDB keeps per database: the memory limit, the engine threads, the spill directory, the file-access lock, the cached deletion-vector tables, the kept views and the file caches.
 
-- **No bound (the default).** No read shares a database with another thread's read. Each read has the memory limit and the engine threads of the engine configuration to itself, as when the database was the thread's, and the reads of a process together can use the limit times the number of reads open at once.
-- **A bound of N per pool.** Each pool holds up to N databases, each with its own memory limit, engine threads, deletion vectors, and cached views. Reads above a pool's limit share a database and its resources. Setup runs one read at a time on each database. Creating a table's view opens its files, and the database caches its deletion vector. At two engine threads, 4 to 16 concurrent DuckDB scans ran 27 to 34% slower on one shared database and recovered their throughput at 16 threads. Four simultaneous aggregations took 12% longer under one memory limit and peaked at 1.3 GB instead of 3.3 GB. Reads from organisations with different engine settings share the settings of that database. Changing the thread count waits for running work.
+- **No bound (`SUPERTABLE_DUCKDB_POOL_MAX=0`).** No read shares a database with another thread's read. Each read has the memory limit and the engine threads of the engine configuration to itself, as when the database was the thread's, and the reads of a process together can use the limit times the number of reads open at once.
+- **A bound of N per pool (the default is 4).** Each pool holds up to N databases, each with its own memory limit, engine threads, deletion vectors, and cached views. Reads above a pool's limit share a database and its resources. Setup runs one read at a time on each database. Creating a table's view opens its files, and the database caches its deletion vector. At two engine threads, 4 to 16 concurrent DuckDB scans ran 27 to 34% slower on one shared database and recovered their throughput at 16 threads. Four simultaneous aggregations took 12% longer under one memory limit and peaked at 1.3 GB instead of 3.3 GB. Reads from organisations with different engine settings share the settings of that database. Changing the thread count waits for running work.
 - **`SUPERTABLE_DUCKDB_POOL_MAX=1`** allows one ordinary database and one database for guarded DATE reads. The cap applies to each pool. Reads that require a private database use a database for the duration of their stream.
 
 What a database keeps between reads is there for whichever thread reads on it next: a thread's first read of a table another thread has read creates no view and reads no deletion vector again.
@@ -315,7 +315,7 @@ Organization engine configuration is resolved from Redis first, then environment
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS` | `4194304` | Length of the kept views' SELECT texts together; a view takes about six times its text in memory |
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC` | `300` | Seconds without a read after which a kept view may be dropped |
 | `SUPERTABLE_DUCKDB_POOL_ENABLED` | `true` | Reads take their database from a pool; `false` keeps a database for every reader thread |
-| `SUPERTABLE_DUCKDB_POOL_MAX` | `0` | Maximum databases per pool. Reads using a private database are outside the ordinary and DATE pools. `0` removes the limit. |
+| `SUPERTABLE_DUCKDB_POOL_MAX` | `4` | Maximum databases per pool. Reads using a private database are outside the ordinary and DATE pools. `0` removes the limit. |
 | `SUPERTABLE_DUCKDB_POOL_TTL_SEC` | `300` | Seconds without a read after which a database (never the first) is closed |
 | `SUPERTABLE_STREAM_BATCH_ROWS` | `65536` | Default Arrow batch row count |
 

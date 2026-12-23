@@ -165,7 +165,7 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS` | `int` | `4194304` |
 | `SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC` | `int` | `300` |
 | `SUPERTABLE_DUCKDB_POOL_ENABLED` | `bool` | `true` |
-| `SUPERTABLE_DUCKDB_POOL_MAX` | `int` | `0` |
+| `SUPERTABLE_DUCKDB_POOL_MAX` | `int` | `4` |
 | `SUPERTABLE_DUCKDB_POOL_TTL_SEC` | `int` | `300` |
 | `SUPERTABLE_DEBUG_TIMINGS` | `bool` | `false` |
 | `SUPERTABLE_ENGINE_LITE_MAX_BYTES` | `int` | `104857600` |
@@ -304,6 +304,7 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_AUDIT_ALERT_WEBHOOK` | `str` | `empty` |
 | `SUPERTABLE_AUDIT_LEGAL_HOLD` | `bool` | `false` |
 | `SUPERTABLE_AUDIT_FERNET_KEY` | `str` | `empty` |
+| `SUPERTABLE_AUDIT_PROOF_KEY` | `str` | `empty` |
 | `SUPERTABLE_AUDIT_SIEM_ENABLED` | `bool` | `true` |
 | `SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS` | `int` | `10` |
 | `SUPERTABLE_SHARE_PRESIGN_TTL` | `int` | `14400` |
@@ -317,7 +318,7 @@ These are declarations, not a guarantee that every field is consumed by every se
 - `SUPERTABLE_DUCKDB_FILE_ACCESS_LOCK=true` confines the DuckDB read connection to the application home, its spill directory and the URL schemes storage keys resolve to; [Query engine](09_query_engine.md) lists them. It needs DuckDB 1.2 or later, and a read fails rather than run unlocked when the lock cannot be set. With the lock on, `httpfs` is loaded on a connection's first query when the storage is an object store, because no extension can be loaded afterwards.
 - `SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES` names further directories for the locked connection, separated by `:`. Use it for additional LOCAL roots and absolute snapshot paths outside `SUPERTABLE_HOME`. A directory named here can be written as well as read by a query that got past the read gate.
 - `SUPERTABLE_DUCKDB_VIEW_CACHE_MAX` is how many views over local files a read connection keeps between queries (each database of the read pool has its own connection), `SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS` how long their SELECT texts may be together, and `SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC` how long a kept view may go unread before it can be dropped; [Query engine](09_query_engine.md) says which views are kept and when one goes. A kept view takes about six times its text in memory, 0.7 KiB for every file it names: the default of 4,194,304 characters is about 24 MiB a connection. With `0` for the count or the time, every query creates its views and drops them when it ends. Views over object-store URLs are never kept.
-- `SUPERTABLE_DUCKDB_POOL_ENABLED`, `SUPERTABLE_DUCKDB_POOL_MAX` and `SUPERTABLE_DUCKDB_POOL_TTL_SEC` govern the [read pools](09_query_engine.md#the-pool-of-databases). Ordinary reads and guarded DATE reads use separate pools. A positive maximum N allows up to N databases **in each pool**. With N set to 1, both pools together can hold two databases. Further reads in a full pool share a database. Zero leaves each pool uncapped. Idle expiry keeps the first database of each pool. With pooling disabled, databases belong to reader threads.
+- `SUPERTABLE_DUCKDB_POOL_ENABLED`, `SUPERTABLE_DUCKDB_POOL_MAX` and `SUPERTABLE_DUCKDB_POOL_TTL_SEC` govern the [read pools](09_query_engine.md#the-pool-of-databases). Ordinary reads and guarded DATE reads use separate pools. A positive maximum N allows up to N databases **in each pool**. With N set to 1, both pools together can hold two databases. Further reads in a full pool share a database. The default is four databases per pool; zero explicitly leaves a pool uncapped. Idle expiry keeps the first database of each pool. With pooling disabled, databases belong to reader threads.
 - `SUPERTABLE_DUCKDB_MEMORY_LIMIT` and `SUPERTABLE_DUCKDB_THREADS` apply per database. Budget for up to 2N sets of these resources with both pools active, plus private databases such as those used for guarded float reads. The pool setting gives no process-wide memory bound.
 - `SUPERTABLE_DUCKDB_WRITE_PROBE` gates an additional capability probe in the write path. Its default is false.
 - `SUPERTABLE_MIRROR_LIVE_ROWS` decides what the mirrors of a table with a deletion vector are copied from; see [Mirroring](13_mirroring.md). On, a mirror holds the rows a read of the table returns: every data file a delete or an upsert took rows out of is written once more without them, by that write and under the table's lock, which is what a mirror then costs a table whose rows are replaced. Off, the mirrors are copies of the table's files as they are and show every deleted and replaced row until a compaction drains the vector.

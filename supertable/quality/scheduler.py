@@ -302,6 +302,10 @@ def _scheduler_tick(
         if _scheduler_stop.is_set():
             return
         dqc = DQConfig(r, org, sup)
+        if (r.exists(RK.quality_doc(org, sup, "history"))
+                or r.exists(RK.quality_doc(org, sup, "history_replay"))):
+            from supertable.quality.history import replay_history_fallback
+            replay_history_fallback(org, sup, redis_client=r)
         schedule = dqc.get_schedule()
 
         # Same opt-in rule as the ingest producer, so a lake that never

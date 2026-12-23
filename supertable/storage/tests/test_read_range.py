@@ -156,3 +156,41 @@ def test_ranged_parquet_projection_uses_the_logical_key(module_name, class_name)
 
     assert result.to_pylist() == [{"id": 1}, {"id": 2}]
     assert seen and all(path == "object.parquet" for _kind, path in seen)
+
+
+def _parquet_bytes():
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    buffer = io.BytesIO()
+    pq.write_table(pa.table({"id": [1, 2, 3]}), buffer)
+    return buffer.getvalue()
+
+
+def test_shared_parquet_footer_reader_uses_bounded_ranges():
+    from supertable.storage.storage_interface import StorageInterface
+    raw = _parquet_bytes()
+    ranges = []
+
+    storage = SimpleNamespace(
+        size=lambda path: len(raw),
+        read_range=lambda path, offset, length: ranges.append((offset, length)) or raw[offset:offset + length],
+        read_bytes=lambda path: (_ for _ in ()).throw(AssertionError("whole-file read")),
+    )
+    metadata = StorageInterface.read_parquet_metadata(storage, "rows.parquet")
+
+    assert metadata.num_rows == 3
+    assert metadata.schema.names == ["id"]
+    assert ranges
+    assert all(length <= len(raw) for _offset, length in ranges)
+
+
+def test_shared_parquet_footer_reader_preserves_custom_backend_fallback():
+    from supertable.storage.storage_interface import StorageInterface
+    raw = _parquet_bytes()
+    storage = SimpleNamespace(
+        size=lambda path: len(raw),
+        read_range=lambda *args: (_ for _ in ()).throw(NotImplementedError()),
+        read_bytes=lambda path: raw,
+    )
+
+    assert StorageInterface.read_parquet_metadata(storage, "rows.parquet").num_rows == 3
