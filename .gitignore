@@ -42,7 +42,6 @@ coverage.xml
 .venv-testpypi
 .venv
 
-
 # Other
 .DS_Store
 *.log
