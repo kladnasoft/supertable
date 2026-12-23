@@ -242,6 +242,45 @@ def test_the_profiler_identity_is_separate_from_the_rule_identity():
 
 
 # --------------------------------------------------------------------------
+# Configuration and scheduling are privileged mutations too
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("operation", [
+    "set_global_config", "set_table_config", "delete_table_config",
+    "set_schedule", "set_table_schedule", "delete_table_schedule",
+])
+def test_quality_configuration_requires_an_actor(r, operation):
+    config = DQConfig(r, ORG, SUP)
+    with pytest.raises(PermissionError, match="no actor role was supplied"):
+        if operation == "set_global_config":
+            config.set_global_config({"checks": {}})
+        elif operation == "set_table_config":
+            config.set_table_config("orders", {"checks": {}})
+        elif operation == "delete_table_config":
+            config.delete_table_config("orders")
+        elif operation == "set_schedule":
+            config.set_schedule({"enabled": True})
+        elif operation == "set_table_schedule":
+            config.set_table_schedule("orders", {"enabled": True})
+        else:
+            config.delete_table_schedule("orders")
+    assert not r.keys("*"), f"{operation} changed Redis before authorization"
+
+
+def test_global_schedule_requires_wildcard_write(r, allow_write):
+    DQConfig(r, ORG, SUP, actor_role_name="etl").set_schedule({"enabled": True})
+    assert allow_write.call_args.kwargs["table_name"] == "*"
+    assert allow_write.call_args.kwargs["role_name"] == "etl"
+
+
+def test_table_schedule_requires_write_on_that_table(r, allow_write):
+    DQConfig(r, ORG, SUP, actor_role_name="etl").set_table_schedule(
+        "orders", {"enabled": True},
+    )
+    assert allow_write.call_args.kwargs["table_name"] == "orders"
+
+
+# --------------------------------------------------------------------------
 # SQL injection through rule fields
 # --------------------------------------------------------------------------
 

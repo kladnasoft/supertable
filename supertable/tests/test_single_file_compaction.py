@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 
 from supertable.processing import compact_resources, write_parquet_and_collect_resources
+from supertable.storage.local_storage import LocalStorage
 
 
 @pytest.fixture(autouse=True)
@@ -13,6 +14,9 @@ def _allow_test_files(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "supertable.storage.local_storage.settings",
         SimpleNamespace(SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES=str(tmp_path)),
+    )
+    monkeypatch.setattr(
+        "supertable.processing._get_storage", lambda: LocalStorage(root=str(tmp_path)),
     )
 
 

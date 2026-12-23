@@ -193,7 +193,13 @@ class UserManager:
             "modified_ms": now_ms,
         }
 
-        self._catalog.rbac_create_user(org, sup, user_id, user_doc)
+        try:
+            self._catalog.rbac_create_user(org, sup, user_id, user_doc)
+        except ValueError:
+            existing_id = self._catalog.rbac_get_user_id_by_username(org, sup, username)
+            if existing_id:
+                return existing_id
+            raise
         logger.debug(f"User created: {user_id} ({username})")
         _audit_user(org, sup, Actions.USER_CREATE, user_id,
                     username=username, roles=list(roles))
@@ -238,15 +244,7 @@ class UserManager:
 
         if "username" in data:
             new_username = data["username"]
-            old_username = existing["username"]
-            if new_username.lower() != old_username.lower():
-                # Validate format BEFORE the uniqueness lookup so the
-                # error message is the most informative one. Catalog
-                # layer re-checks on rbac_rename_user / rbac_update_user.
-                validate_username(new_username)
-                if self._catalog.rbac_get_user_id_by_username(org, sup, new_username):
-                    raise ValueError(f"Username '{new_username}' is already taken")
-                self._catalog.rbac_rename_user(org, sup, user_id, old_username, new_username)
+            validate_username(new_username)
             update_fields["username"] = new_username
 
         if "display_name" in data:

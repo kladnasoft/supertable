@@ -30,7 +30,7 @@ A root is a JSON string at `meta:root` within a lake namespace:
 {"version": 0, "ts": 1770000000000}
 ```
 
-`ensure_root()` creates that record with one `SET ... NX=True`, which initializes it only when the key is absent. Additional root flags can include `read_only`, `clone_type`, `cloned_from`, and `replica_tables`. `update_root_flags()` reads the document, merges supplied fields, and writes it back. `bump_root()` uses Lua to increment `version` and replace `ts` while retaining existing fields.
+`ensure_root()` creates that record with one `SET ... NX=True`, which initializes it only when the key is absent. Additional root flags can include `read_only`, `clone_type`, `cloned_from`, and `replica_tables`. `update_root_flags()` merges supplied fields with a bounded `WATCH`/`MULTI` transaction and retries conflicts against the latest document. `bump_root()` uses Lua to increment `version` and replace `ts` while retaining existing fields.
 
 A leaf at `meta:leaf:doc:<simple>` identifies the current simple-table snapshot:
 
@@ -75,7 +75,7 @@ The script calls `GETRANGE` as well as `GET` and `SET`. A Redis user restricted 
 | `store_schema_and_read_mirrors()` | With a lock token, one fenced Lua script stores the schema and table name, reads mirror formats, and claims storage when mirroring is enabled. Without a token, a non-transactional pipeline sends `SET`, `SADD`, and `GET` in one round trip | Returns the enabled formats as `get_mirrors()` does. In the unfenced form, a refused command raises after all three were sent |
 | `reserve_rowids(count)` | Redis `INCRBY` reserves a contiguous range | No rollback when subsequent file creation fails |
 | `ensure_root()` | One `SET` with `NX=True` | An existing root is left unchanged |
-| `update_root_flags()` | Individual read and write commands | Concurrent updates can overwrite one another |
+| `update_root_flags()` | `WATCH`, JSON merge, and `MULTI`/`SET` | Bounded conflict retries; exhaustion raises |
 
 For positive `count`, `reserve_rowids()` returns the first ID in the reserved range. An unused sequence starts at `1`; nonpositive counts return `0` without incrementing it.
 
@@ -160,9 +160,9 @@ A missing result from a getter is therefore not universally proof that the resou
 
 `set_table_config()` stores the supplied dictionary with `modified_ms`; `get_table_config()` reads it. The catalog does not validate writer tuning fields here. `DataWriter.configure_table()` validates positive values for its supported thresholds before calling it.
 
-Mirror settings are a JSON object containing `formats` and `ts`. Only `DELTA`, `ICEBERG`, `PARQUET`, and `PARQUET_MANIFEST` are retained, uppercased and deduplicated in input order. Unknown values are ignored. `enable_mirror()` and `disable_mirror()` perform a read followed by a write and can race with each other. See [mirroring](13_mirroring.md).
+Mirror settings are a JSON object containing `formats` and `ts`. Only `DELTA`, `ICEBERG`, `PARQUET`, and `PARQUET_MANIFEST` are retained, uppercased and deduplicated in input order. Unknown values are ignored. `enable_mirror()` and `disable_mirror()` use the same bounded `WATCH`/`MULTI` compare-and-swap helper as root flags, preserving concurrent changes. See [mirroring](13_mirroring.md).
 
-Engine configuration is organization-scoped. `set_engine_config()` accepts only engine `lite` and these fields: `duckdb_memory_limit`, `duckdb_io_multiplier`, `duckdb_threads`, `duckdb_http_timeout`, and `duckdb_external_cache_size`. It replaces the stored section with the supplied nonempty supported values. Memory strings are normalized. The runtime resolver can read additional shared routing fields and a `pro` section from stored data; the setter does not expose all fields understood by that resolver.
+Engine configuration is organization-scoped. `set_engine_config()` accepts only engine `lite` and these fields: `duckdb_memory_limit`, `duckdb_io_multiplier`, `duckdb_threads`, `duckdb_http_timeout`, and `duckdb_external_cache_size`. It replaces the stored section with the supplied nonempty supported values through the same bounded compare-and-swap helper, preserving concurrent changes elsewhere in the document. Memory strings are normalized. The runtime resolver can read additional shared routing fields and a `pro` section from stored data; the setter does not expose all fields understood by that resolver.
 
 Spark cluster and plug registries are hashes keyed by cluster/plug ID, with JSON configuration values. Selection and routing are described in [query engines](09_query_engine.md).
 

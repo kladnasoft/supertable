@@ -87,6 +87,9 @@ def fresh_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
         "SUPERTABLE_REDIS_HOST",
         "SUPERTABLE_REDIS_PORT",
         "SUPERTABLE_REDIS_DB",
+        "SUPERTABLE_REDIS_TIMEOUT",
+        "SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS",
+        "SUPERTABLE_AUDIT_PROOF_KEY",
         # Misc
         "SUPERTABLE_SUPER_META_CACHE_TTL_S",
         "XDG_CONFIG_HOME",
@@ -300,6 +303,16 @@ class TestBuildSettings:
         assert s.STORAGE_TYPE == "LOCAL"
         # API host falls back to 0.0.0.0 when SUPERTABLE_API_HOST unset
         assert s.SUPERTABLE_API_HOST == "0.0.0.0"
+        assert s.SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS == 4
+        assert s.SUPERTABLE_REDIS_TIMEOUT == 5.0
+
+    def test_redis_timeout_is_loaded_from_env(self, fresh_env: pytest.MonkeyPatch) -> None:
+        fresh_env.setenv("SUPERTABLE_REDIS_TIMEOUT", "1.25")
+        assert _build_settings().SUPERTABLE_REDIS_TIMEOUT == 1.25
+
+    def test_stream_worker_limit_is_loaded_from_env(self, fresh_env: pytest.MonkeyPatch) -> None:
+        fresh_env.setenv("SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS", "7")
+        assert _build_settings().SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS == 7
 
     def test_storage_type_is_uppercased(self, fresh_env: pytest.MonkeyPatch) -> None:
         fresh_env.setenv("STORAGE_TYPE", "minio")

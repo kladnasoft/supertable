@@ -89,15 +89,19 @@ class LocalStorage(StorageInterface):
             self._resolved_roots_key = key
         return self._resolved_roots
 
-    def absolute_path(self, path: str) -> str:
-        """Resolve a key beneath the lake root or an explicitly allowed root."""
+    def absolute_path(self, path: str, follow_final: bool = True) -> str:
+        """Resolve a key beneath the lake root or an explicitly allowed root.
+
+        ``follow_final=False`` retains a final symlink's name while still
+        containing its parent, for atomic-replace mutation paths.
+        """
         key = os.fsdecode(os.fspath(path))
         if "\0" in key:
             raise ValueError("Local storage path contains a NUL character")
         if "://" in key:
             raise ValueError("Local storage raw paths must not be URIs")
         if _has_parent_segment(key):
-            raise ValueError("Local storage path contains path traversal")
+            raise ValueError("Local storage path escapes its root through path traversal")
         if os.name != "nt" and ntpath.splitdrive(key)[0]:
             raise ValueError("Local storage path has an unexpected drive qualification")
         if os.path.splitdrive(key)[0] and not os.path.isabs(key):
@@ -107,16 +111,27 @@ class LocalStorage(StorageInterface):
         physical = os.path.abspath(
             key if os.path.isabs(key) else os.path.join(root, key)
         )
-        candidate = os.path.realpath(physical)
+        if (self._root is None and os.path.isabs(key)
+                and not self._allowed_roots
+                and not getattr(settings, "SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES", "")):
+            # Legacy application-home mode accepts absolute caller paths. Any
+            # explicit root or allow-list switches containment back on.
+            return physical
+        candidate = (
+            os.path.realpath(physical) if follow_final else os.path.join(
+                os.path.realpath(os.path.dirname(physical)),
+                os.path.basename(physical),
+            )
+        )
         for allowed_root in self._roots_for_validation(root):
             try:
                 if os.path.normcase(os.path.commonpath([candidate, allowed_root])) == os.path.normcase(allowed_root):
                     return physical
             except ValueError:
                 continue
-        raise ValueError(f"Local storage path resolves outside every allowed root: {key!r}")
+        raise ValueError(f"Local storage path escapes its root: resolves outside every allowed root: {key!r}")
 
-    def _mutation_path(self, path: str) -> str:
+    def _mutation_path(self, path: str, follow_final: bool = True) -> str:
         if self._root is None and not os.path.isabs(path):
             configured = unwritable_app_home()
             if configured is not None:
@@ -125,7 +140,7 @@ class LocalStorage(StorageInterface):
                     f"{configured!r} is unavailable. Use a writable SUPERTABLE_HOME "
                     "that points to the lake."
                 )
-        return self.absolute_path(path)
+        return self.absolute_path(path, follow_final=follow_final)
 
     def to_duckdb_path(self, key: str, prefer_httpfs: Optional[bool] = None) -> str:
         return self.absolute_path(key) if key and "://" not in key else key
@@ -243,6 +258,7 @@ class LocalStorage(StorageInterface):
         """
         if not os.path.isdir(self.absolute_path(path)):
             return []
+        self.absolute_path(os.path.join(path, pattern))
         return sorted(glob.glob(os.path.join(path, pattern), root_dir=self.root))
 
     def delete(self, path: str) -> None:
@@ -252,7 +268,7 @@ class LocalStorage(StorageInterface):
         For files and symlinks, os.remove() is used.
         For directories, shutil.rmtree() is used to remove the directory and its contents.
         """
-        full = self._mutation_path(path)
+        full = self._mutation_path(path, follow_final=False)
         if before_change.get() is not None and os.unlink in os.supports_dir_fd:
             # Drop and mirror cleanup remove individual entries. Pin the
             # parent *before* checking the lease, so a pause after the
@@ -443,6 +459,21 @@ class LocalStorage(StorageInterface):
             raise FileNotFoundError(f"File not found: {path}")
         with open(full, "rb") as f:
             return f.read()
+
+    def read_range(self, path: str, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative")
+        if length == 0:
+            return b""
+        full = self.absolute_path(path)
+        if not os.path.isfile(full):
+            raise FileNotFoundError(f"File not found: {path}")
+        with open(full, "rb") as handle:
+            handle.seek(offset)
+            data = handle.read(length)
+        if len(data) != length:
+            raise IOError(f"Short ranged read at {path}: expected {length}, got {len(data)}")
+        return data
 
     def write_text(self, path: str, text: str, encoding: str = "utf-8") -> None:
         path = self._mutation_path(path)

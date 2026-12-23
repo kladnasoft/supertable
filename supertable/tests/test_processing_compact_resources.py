@@ -496,11 +496,10 @@ class TestSmallOnlyGating:
             table_config=table_config, small_only=True,
         )
 
-        # Only the small file participates
-        assert sunset == {small_res["file"]}
+        # The large file is excluded, and the unchanged one-file merge is a no-op.
+        assert considered == 0 and rows == 0 and new_res == [] and sunset == set()
         assert large_res["file"] not in sunset
-        # Output frame holds the small file's rows only
-        after = _read_all(patched_storage, [r["file"] for r in new_res])
+        after = _read_all(patched_storage, [small_res["file"]])
         assert _multiset(after) == _multiset(small)
 
     def test_small_only_false_includes_every_file(
@@ -568,10 +567,10 @@ class TestRaceTolerance:
             table_config={"max_memory_chunk_size": 10 * 1024 * 1024},
         )
 
-        # Missing file was NOT sunset; only the survivable file is.
-        assert sunset == {present["file"]}
-        # Output has only the present file's rows
-        after = _read_all(patched_storage, [r["file"] for r in new_res])
+        # Neither file is sunset. The readable file also stays unchanged
+        # because a one-file merge would not reduce the file count.
+        assert considered == 0 and rows == 0 and new_res == [] and sunset == set()
+        after = _read_all(patched_storage, [present["file"]])
         assert _multiset(after) == _multiset(df)
 
 

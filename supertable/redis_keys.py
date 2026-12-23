@@ -365,6 +365,11 @@ def audit_stream(org: str) -> str:
     return f"{SUPERTABLE_PREFIX}:{_safe('org', org)}:{SYSTEM_SCOPE}:audit:stream"
 
 
+def audit_event_dedup(org: str, event_hash: str) -> str:
+    """Short-lived idempotency record for one audit event ID hash (STRING)."""
+    return f"{audit_stream(org)}:dedup:{_safe('event_hash', event_hash)}"
+
+
 def audit_chain_head(org: str, instance_id: str) -> str:
     """Per-instance audit hash chain head (HASH)."""
     return (
@@ -1080,6 +1085,24 @@ def monitor_partition(org: str, monitor_type: str, date: str) -> str:
         f"{SUPERTABLE_PREFIX}:{_safe('org', org)}"
         f":{MONITOR_SCOPE}:{_safe_monitor_type(monitor_type)}"
         f":doc:{_safe_date(date)}"
+    )
+
+
+def monitor_metric_dedup(org: str, monitor_type: str, date: str, monitor_id: str) -> str:
+    """Expiring idempotency record for one monitoring metric (STRING)."""
+    return (
+        f"{SUPERTABLE_PREFIX}:{_safe('org', org)}"
+        f":{MONITOR_SCOPE}:{_safe_monitor_type(monitor_type)}"
+        f":dedup:{_safe_date(date)}:{_safe('monitor_id', monitor_id)}"
+    )
+
+
+def monitor_metric_dedup_pattern(org: str, monitor_type: str, date: str) -> str:
+    """SCAN pattern for one date's monitoring idempotency markers."""
+    return (
+        f"{SUPERTABLE_PREFIX}:{_safe('org', org)}"
+        f":{MONITOR_SCOPE}:{_safe_monitor_type(monitor_type)}"
+        f":dedup:{_safe_date(date)}:*"
     )
 
 

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+import datetime
 import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
 import uuid
-from typing import Dict, List, Optional
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Sequence
 
 import polars as pl
 import pyarrow as pa
@@ -33,8 +37,11 @@ from supertable.engine.engine_common import (
     write_query_for_transpiling,
     planned_readings_of,
     row_cap_of,
-    escape_parquet_path,
+    duckdb_type_for_polars,
 )
+from supertable.utils.diagnostic_redaction import redact_diagnostic
+from supertable.utils.helper import fold_column_name
+from supertable.storage.storage_interface import StorageRangeReader
 
 from urllib.parse import urlparse, unquote
 
@@ -156,7 +163,10 @@ def _resolve_spark_file(storage, file_path: str) -> str:
         if isinstance(url, str) and url:
             return url
     except Exception as e:  # pragma: no cover - defensive
-        logger.debug(f"[spark.thrift] presign failed for {rel_key!r}; using s3a: {redact_text(e)}")
+        logger.debug(
+            "[spark.thrift] presign failed for %r; using s3a: %s",
+            rel_key, redact_diagnostic(str(e)),
+        )
     return s3a
 
 
@@ -217,141 +227,181 @@ def _to_spark_predicate(clause: str) -> str:
         ) from e
 
 
-def _spark_glob_pattern(files: List[str]) -> Optional[str]:
-    """One exact-file Hadoop glob for paths that contain no glob metacharacters.
-
-    The scheme and shared directory stay outside the brace expression; putting
-    complete URLs inside braces makes Hadoop reject the URI before globbing.
-    """
-    if any(any(char in path for char in "*?{}[],\\") for path in files):
-        return None
-    common = os.path.commonprefix(files)
-    prefix = common[:common.rfind("/") + 1]
-    if not prefix:
-        return None
-    relative = [path[len(prefix):] for path in files]
-    if any(not part for part in relative):
-        return None
-    return prefix + "{" + ",".join(relative) + "}"
+def _spark_identifier(name: Any) -> str:
+    """Quote one Spark identifier, including embedded backticks."""
+    text = str(name)
+    if not text or "\x00" in text:
+        raise ValueError("Spark identifiers must be non-empty and contain no NUL")
+    return "`" + text.replace("`", "``") + "`"
 
 
-def _spark_create_parquet_view(cursor, table_name: str, files: List[str]) -> List[str]:
-    """Register parquet files as a Spark temp view via Thrift.
+def _spark_empty_projection(column_types: Dict[str, str]) -> str:
+    if not column_types:
+        raise RuntimeError("Cannot create a Spark view without files or a declared schema")
+    parts = []
+    for name, declared in column_types.items():
+        try:
+            duckdb_type = duckdb_type_for_polars(str(declared), strict=True)
+            cast = sqlglot.parse_one(f"CAST(NULL AS {duckdb_type})", read="duckdb")
+            spark_type = cast.to.sql(dialect="spark")
+        except Exception as error:
+            raise RuntimeError(
+                f"Cannot create empty Spark column {name!r} with declared type "
+                f"{declared!r}"
+            ) from error
+        parts.append(f"CAST(NULL AS {spark_type}) AS {_spark_identifier(name)}")
+    return ", ".join(parts)
 
-    For a single file, uses ``USING parquet OPTIONS (path ...)`` directly.
-    For multiple files, batches them: each batch creates individual temp
-    views via ``USING parquet OPTIONS``, unions them into a batch view.
-    Finally all batch views are unioned into the target view.
 
-    **Important**: intermediate views (part views and batch views) are NOT
-    dropped here.  In Spark SQL, ``CREATE VIEW X AS SELECT * FROM Y`` stores
-    a lazy reference to Y — dropping Y invalidates X.  Intermediate views
-    must stay alive until the final query completes.
-
-    Returns a list of all intermediate view names created, so the caller
-    can drop them during cleanup.
-    """
-    intermediate_views: List[str] = []
-
-    if len(files) == 1:
-        sql = (
-            f"CREATE OR REPLACE TEMPORARY VIEW {table_name} "
-            f"USING parquet "
-            f"OPTIONS (path '{escape_parquet_path(files[0])}')"
+def _spark_type_for_arrow(arrow_type) -> str:
+    if pa.types.is_null(arrow_type):
+        return "VOID"
+    if pa.types.is_boolean(arrow_type):
+        return "BOOLEAN"
+    if pa.types.is_integer(arrow_type):
+        if not pa.types.is_signed_integer(arrow_type):
+            if arrow_type.bit_width == 64:
+                raise RuntimeError("Spark cannot represent an unsigned 64-bit Parquet column")
+            return {8: "SMALLINT", 16: "INT", 32: "BIGINT"}[arrow_type.bit_width]
+        return {8: "TINYINT", 16: "SMALLINT", 32: "INT", 64: "BIGINT"}[arrow_type.bit_width]
+    if pa.types.is_floating(arrow_type):
+        return "FLOAT" if arrow_type.bit_width == 32 else "DOUBLE"
+    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
+        return "STRING"
+    if pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type):
+        return "BINARY"
+    if pa.types.is_date(arrow_type):
+        return "DATE"
+    if pa.types.is_timestamp(arrow_type):
+        return "TIMESTAMP"
+    if pa.types.is_decimal(arrow_type):
+        if arrow_type.precision > 38:
+            raise RuntimeError("Spark cannot represent DECIMAL precision above 38")
+        return f"DECIMAL({arrow_type.precision},{arrow_type.scale})"
+    if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
+        return f"ARRAY<{_spark_type_for_arrow(arrow_type.value_type)}>"
+    if pa.types.is_map(arrow_type):
+        return (
+            f"MAP<{_spark_type_for_arrow(arrow_type.key_type)},"
+            f"{_spark_type_for_arrow(arrow_type.item_type)}>"
         )
-        cursor.execute(sql)
-        return intermediate_views
+    if pa.types.is_struct(arrow_type):
+        fields = ", ".join(
+            f"{_spark_identifier(field.name)}:{_spark_type_for_arrow(field.type)}"
+            for field in arrow_type
+        )
+        return f"STRUCT<{fields}>"
+    raise RuntimeError(f"unsupported Parquet-to-Spark type {arrow_type}")
 
-    if os.environ.get("SUPERTABLE_SPARK_GLOB_VIEW", "").lower() in ("1", "true", "yes"):
-        pattern = _spark_glob_pattern(files)
-        if pattern is not None:
-            # One exact-file relation replaces the per-file views and unions.
-            # Opt-in because the legacy path explicitly unions files with
-            # different/missing columns; a glob is only for a compatible layout.
-            cursor.execute(
-                f"CREATE OR REPLACE TEMPORARY VIEW {table_name} "
-                f"USING parquet OPTIONS (path '{escape_parquet_path(pattern)}')"
-            )
-            return intermediate_views
 
-    batch_size = settings.SUPERTABLE_SPARK_BATCH_SIZE
-    batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)]
+def _spark_create_parquet_view(
+        cursor,
+        table_name: str,
+        files: List[str],
+        *,
+        storage=None,
+        original_files: Optional[Sequence[str]] = None,
+        column_types: Optional[Dict[str, str]] = None,
+        schema_cache: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Create one name-aligned, schema-checked Spark temporary view.
 
-    # Discover every physical schema before writing any union. Each file is
-    # then projected onto the same logical names and order; only that explicit
-    # projection is unioned by position. This works on Spark versions that do
-    # not support UNION ALL BY NAME and fills missing columns with typed NULLs.
-    batch_parts: List[List[str]] = []
-    batch_schemas: List[List[Dict[str, str]]] = []
-    logical_types: Dict[str, str] = {}
-    for batch_idx, batch in enumerate(batches):
-        part_views: List[str] = []
-        schemas: List[Dict[str, str]] = []
-        for file_idx, f in enumerate(batch):
-            part_name = f"__{table_name}_b{batch_idx}p{file_idx}__"
-            cursor.execute(
-                f"CREATE OR REPLACE TEMPORARY VIEW {part_name} "
-                f"USING parquet "
-                f"OPTIONS (path '{escape_parquet_path(f)}')"
-            )
-            part_views.append(part_name)
-            intermediate_views.append(part_name)
-
-            cursor.execute(f"DESCRIBE {part_name}")
-            schema: Dict[str, str] = {}
-            for row in cursor.fetchall():
-                if not row:
-                    continue
-                name = str(row[0])
-                if not name or name.startswith("#"):
-                    continue
-                kind = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
-                if not kind:
-                    raise RuntimeError(f"Spark described {name!r} without a type")
-                schema[name] = kind
-                logical_types.setdefault(name, kind)
-            schemas.append(schema)
-        batch_parts.append(part_views)
-        batch_schemas.append(schemas)
-
-    if not logical_types:
-        raise RuntimeError(f"Spark described no columns for {table_name}")
-
-    all_batch_views: List[str] = []
-    for batch_idx, (part_views, schemas) in enumerate(zip(batch_parts, batch_schemas)):
-        projections = []
-        for part_name, schema in zip(part_views, schemas):
-            select_parts = []
-            for name, kind in logical_types.items():
-                quoted = _spark_identifier(name)
-                expression = (
-                    f"{part_name}.{quoted}" if name in schema
-                    else f"CAST(NULL AS {kind})"
-                )
-                select_parts.append(f"{expression} AS {quoted}")
-            projections.append(f"SELECT {', '.join(select_parts)} FROM {part_name}")
-
-        batch_view = f"__{table_name}_batch{batch_idx}__"
-        union_sql = " UNION ALL ".join(projections)
+    Every file uses the same canonical column order. Missing columns get typed
+    NULLs, name variants get explicit aliases, and footer-confirmed nanosecond
+    timestamps are restored before an ordinary positional union. No per-file or
+    batch views are created.
+    """
+    if not files:
+        projection = _spark_empty_projection(column_types or {})
         cursor.execute(
-            f"CREATE OR REPLACE TEMPORARY VIEW {batch_view} AS {union_sql}"
+            f"CREATE OR REPLACE TEMPORARY VIEW {table_name} AS "
+            f"SELECT {projection} WHERE FALSE"
         )
-        all_batch_views.append(batch_view)
-        intermediate_views.append(batch_view)
+        return []
 
-    # Every batch now has exactly the same logical columns in the same order.
-    if len(all_batch_views) == 1:
-        union_sql = f"SELECT * FROM {all_batch_views[0]}"
-    else:
-        union_sql = " UNION ALL ".join(f"SELECT * FROM {v}" for v in all_batch_views)
+    originals = list(files if original_files is None else original_files)
+    if len(originals) != len(files):
+        raise ValueError("Spark original and resolved file lists must have equal length")
+    cache = schema_cache if schema_cache is not None else {}
+    prepared = []
+    order = []
+    canonical_names = {}
+    canonical_types = {}
+    for original, resolved in zip(originals, files):
+        if original not in cache:
+            try:
+                cache[original] = _read_parquet_schema(storage, original)
+            except Exception as error:
+                raise RuntimeError(
+                    "Cannot prepare a Spark view because a Parquet footer could "
+                    f"not be read: {redact_diagnostic(original)}"
+                ) from error
+        schema = cache[original]
+        if schema is None:
+            raise RuntimeError(
+                "Cannot prepare a Spark view because a Parquet footer could "
+                f"not be read: {redact_diagnostic(original)}"
+            )
+        if not len(schema):
+            raise RuntimeError("Cannot create a Spark view from a Parquet schema with no columns")
+
+        fields = {}
+        for field in schema:
+            key = fold_column_name(field.name)
+            if key in fields:
+                raise RuntimeError(
+                    f"Ambiguous Parquet column spellings in one file: "
+                    f"{fields[key].name!r} and {field.name!r}"
+                )
+            fields[key] = field
+            if key not in canonical_names:
+                order.append(key)
+                canonical_names[key] = field.name
+                canonical_types[key] = field.type
+            elif pa.types.is_null(canonical_types[key]) and not pa.types.is_null(field.type):
+                canonical_types[key] = field.type
+        prepared.append((resolved, fields))
+
+    for key in order:
+        expected = canonical_types[key]
+        variants = [fields[key].type for _path, fields in prepared if key in fields]
+        complex_type = any(
+            pa.types.is_struct(kind) or pa.types.is_list(kind) or pa.types.is_map(kind)
+            for kind in [expected, *variants]
+        )
+        if complex_type and any(kind != expected for kind in variants):
+            raise RuntimeError(
+                f"Spark cannot safely align nested schema variants for column "
+                f"{canonical_names[key]!r}"
+            )
+
+    projections = []
+    for resolved, fields in prepared:
+        columns = []
+        for key in order:
+            target_name = canonical_names[key]
+            field = fields.get(key)
+            if field is None:
+                columns.append(
+                    f"CAST(NULL AS {_spark_type_for_arrow(canonical_types[key])}) "
+                    f"AS {_spark_identifier(target_name)}"
+                )
+            elif pa.types.is_timestamp(field.type) and field.type.unit == "ns":
+                columns.append(_ts_to_timestamp_expr(field.name, "ns", alias=target_name))
+            else:
+                source = _spark_identifier(field.name)
+                columns.append(
+                    source if field.name == target_name
+                    else f"{source} AS {_spark_identifier(target_name)}"
+                )
+        relation = "parquet." + _spark_identifier(resolved)
+        projections.append(f"SELECT {', '.join(columns)} FROM {relation}")
 
     cursor.execute(
-        f"CREATE OR REPLACE TEMPORARY VIEW {table_name} AS {union_sql}"
+        f"CREATE OR REPLACE TEMPORARY VIEW {table_name} AS "
+        + " UNION ALL ".join(projections)
     )
-
-    # Do NOT drop batch views — the target view references them lazily.
-    # Return them so the caller drops them after the query completes.
-    return intermediate_views
+    return []
 
 
 def _spark_create_rbac_view(
@@ -417,19 +467,19 @@ def _spark_create_tombstone_view(
 
     user_cols = [c for c in src_cols if c not in _SPARK_SYSTEM_COLS]
     if user_cols:
-        select_cols = ", ".join(f"src.{_spark_identifier(c)}" for c in user_cols)
+        select_cols = ", ".join(
+            f"src.{_spark_identifier(c)}" for c in user_cols
+        )
     else:
-        # Can't introspect — fall back to SELECT * (system columns may leak).
-        select_cols = "src.*"
+        raise RuntimeError(f"cannot hide system columns from {source_table}: no user columns")
 
     tomb_path = getattr(tombstone_def, "tombstone_path", None) if tombstone_def else None
     has_rowid = "__rowid__" in src_cols
 
     # A reflection without __rowid__ is read without the vector, and that is
-    # the whole answer: it holds no row the vector names.  The reflection is
-    # the query's files unioned by position and named by the first
-    # (``_spark_create_parquet_view``), so it lacks the column when its files
-    # were written before row ids existed, and the writer makes a pair of the
+    # the whole answer: it holds no row the vector names. Name-aligned unions
+    # give pre-row-id files a NULL in that column when newer files have it;
+    # NULL does not match the anti-join. The writer makes a pair of the
     # vector only from a row it reads with its row id (a file without the
     # column is passed over by ``identify_deleted_rowids`` and
     # ``identify_all_rowids``).  DuckDB reads such files the same way
@@ -466,7 +516,7 @@ def _spark_create_tombstone_view(
 
 
 # ---------------------------------------------------------------------------
-# Timestamp-cast wrapper: detect timestamp columns by PARQUET logical type
+# Timestamp conversion: detect timestamp columns by PARQUET logical type
 # ---------------------------------------------------------------------------
 #
 # When ``spark.sql.legacy.parquet.nanosAsLong=true`` Spark reads a
@@ -481,78 +531,65 @@ def _spark_create_tombstone_view(
 
 
 def _read_parquet_schema(storage, original_path: str):
-    """Read one parquet file's schema (footer only); return a ``pyarrow.Schema``.
-
-    Returns ``None`` if the schema can't be read.  *original_path* is a snapshot
-    file path (``sup.files`` — a local path, an ``s3://``/``s3a://`` URL, or a
-    presigned ``http(s)://`` URL), NOT the s3a form handed to Spark.
-
-      * Local file   → footer-only read straight from disk.
-      * Object store → the bucket/key is recovered from the path (reusing
-        :func:`_to_s3a_path`, which drops any presign query string and decodes
-        percent-escapes) and the object is pulled through *storage*, which holds
-        the endpoint/credentials.  The whole object is fetched (the storage
-        abstraction exposes no range read), but only once per table.
-    """
+    """Read one Parquet footer, using local I/O or bounded object-store ranges."""
     if not original_path:
         raise RuntimeError("A Parquet footer is required to establish timestamp types")
     try:
-        import pyarrow as pa
         import pyarrow.parquet as pq
     except Exception as error:
         raise RuntimeError("Parquet footer support is unavailable") from error
 
-    s3a = _to_s3a_path(original_path)
-    if not s3a.startswith("s3a://"):
-        # Local filesystem path: pyarrow reads only the footer from the path.
-        try:
-            return pq.read_schema(original_path)
-        except Exception as error:
-            raise RuntimeError("Could not read the local Parquet footer") from error
-
-    if storage is None:
-        raise RuntimeError("Object-store footer reads require storage")
-    # s3a://bucket/full_key  →  bucket + object key (key already includes any
-    # base_prefix).  ``storage.read_bytes`` re-applies base_prefix and uses its
-    # own bucket, so strip base_prefix from the key here to avoid doubling it.
-    rest = s3a[len("s3a://"):]
-    _bucket, _, full_key = rest.partition("/")
-    if not full_key:
-        raise RuntimeError("The object-store footer path has no key")
-    base = (getattr(storage, "base_prefix", "") or "").strip("/")
-    rel_key = full_key
-    if base and full_key.startswith(base + "/"):
-        rel_key = full_key[len(base) + 1:]
     try:
-        data = storage.read_bytes(rel_key)
-        return pq.read_schema(pa.BufferReader(data))
+        if os.path.isfile(original_path):
+            return pq.read_schema(original_path)
+
+        s3a = _to_s3a_path(original_path)
+        if s3a.startswith("s3a://"):
+            if storage is None:
+                return None
+            rest = s3a[len("s3a://"):]
+            _bucket, _, full_key = rest.partition("/")
+            if not full_key:
+                return None
+            base = (getattr(storage, "base_prefix", "") or "").strip("/")
+            rel_key = full_key
+            if base and full_key.startswith(base + "/"):
+                rel_key = full_key[len(base) + 1:]
+        elif storage is not None and not urlparse(original_path).scheme:
+            rel_key = original_path
+        else:
+            return None
+
+        with pq.ParquetFile(StorageRangeReader(storage, rel_key)) as parquet:
+            return parquet.schema_arrow
     except Exception as error:
-        raise RuntimeError("Could not read the object-store Parquet footer") from error
+        logger.debug(
+            "[spark.thrift] Parquet footer read failed for %s: %s",
+            redact_diagnostic(original_path), redact_diagnostic(str(error)),
+        )
+        return None
+
+
+def _parquet_timestamp_units_from_schema(schema) -> Dict[str, str]:
+    units: Dict[str, str] = {}
+    for field in schema:
+        if pa.types.is_timestamp(field.type):
+            units[field.name] = getattr(field.type, "unit", "us") or "us"
+    return units
 
 
 def _parquet_timestamp_units(storage, original_path: str) -> Optional[Dict[str, str]]:
-    """Map ``column -> parquet timestamp unit`` ('s'/'ms'/'us'/'ns') for every
-    column whose PARQUET logical type is a timestamp.
-
-    Returns ``None`` when the footer can't be read — the caller then casts only
-    ``__timestamp__`` (never the name heuristic).
-    """
+    """Return footer-confirmed timestamp units, or ``None`` after an I/O error."""
     schema = _read_parquet_schema(storage, original_path)
     if schema is None:
         raise RuntimeError("Parquet footer metadata is unavailable")
     try:
-        import pyarrow.types as patypes
-        units: Dict[str, str] = {}
-        for i in range(len(schema)):
-            field = schema.field(i)
-            if patypes.is_timestamp(field.type):
-                units[field.name] = getattr(field.type, "unit", "us") or "us"
-        return units
-    except Exception as error:
-        raise RuntimeError("Could not interpret Parquet timestamp footer metadata") from error
+        return _parquet_timestamp_units_from_schema(schema)
+    except Exception:
+        return None
 
 
-def _ts_to_timestamp_expr(col_name: str, unit: str) -> str:
+def _ts_to_timestamp_expr(col_name: str, unit: str, alias: Optional[str] = None) -> str:
     """Spark expression reinterpreting a BIGINT epoch column as TIMESTAMP.
 
     Uses the explicit ``timestamp_seconds/millis/micros`` builtins rather than
@@ -569,30 +606,22 @@ def _ts_to_timestamp_expr(col_name: str, unit: str) -> str:
         expr = f"timestamp_millis({q})"
     elif unit == "us":
         expr = f"timestamp_micros({q})"
-    else:  # 'ns' or unknown: nanoseconds is the only unit Spark surfaces as BIGINT
+    elif unit == "ns":
         expr = f"timestamp_micros({q} DIV 1000)"
-    return f"{expr} AS {q}"
+    else:
+        raise ValueError(f"unsupported Parquet timestamp unit: {unit!r}")
+    return f"{expr} AS {_spark_identifier(col_name if alias is None else alias)}"
 
 
 def _build_tscast_select(desc_rows, ts_units: Optional[Dict[str, str]]):
-    """Build the projection for the timestamp-cast wrapper view.
+    """Build a footer-confirmed timestamp projection.
 
-    *desc_rows* is Spark ``DESCRIBE`` output (rows whose first two items are the
-    column name and Spark type).  *ts_units* maps each genuine parquet-timestamp
-    column to its unit, or is ``None`` when the footer couldn't be read.
-
-    A column is converted back to TIMESTAMP iff Spark surfaces it as BIGINT AND
-    it is a genuine parquet timestamp (under ``nanosAsLong`` only NANOS columns
-    appear as BIGINT); every other column passes through untouched.  When
-    *ts_units* is ``None`` the only column treated as a timestamp is the system
-    column ``__timestamp__`` (assumed nanoseconds — a non-nanos timestamp would
-    already read as TIMESTAMP, not BIGINT), never the name heuristic, so
-    epoch-integer columns are always left as BIGINT.
-
-    Returns ``(select_parts, cast_cols)``.
+    ``None`` for *ts_units* is refused. A column is converted only when Spark
+    surfaces it as BIGINT and the footer identifies a timestamp; epoch-integer
+    columns remain BIGINT. Returns ``(select_parts, cast_cols)``.
     """
     if ts_units is None:
-        raise RuntimeError("Spark timestamp metadata is unavailable; refusing to guess")
+        raise ValueError("Parquet footer timestamp units are unavailable")
     select_parts: List[str] = []
     cast_cols: List[str] = []
     for row in desc_rows or []:
@@ -732,13 +761,20 @@ def _configure_spark_s3(cursor, cluster: Optional[Dict] = None) -> None:
     if not settings:
         logger.debug("[spark.thrift] no S3 overrides in cluster config; using spark-submit defaults")
 
+    sensitive_values = [
+        value for key, value in settings
+        if any(word in key.lower() for word in ("key", "secret", "token", "password", "credential"))
+    ]
     for key, value in settings:
         try:
             sql = f"SET {key}={value}"
-            logger.debug("[spark.thrift] %s", redact_text(sql))
+            logger.debug("[spark.thrift] SET %s=<redacted>", key)
             cursor.execute(sql)
         except Exception as e:
-            logger.debug("[spark.thrift] SET %s failed: %s", key, redact_text(e))
+            logger.debug(
+                "[spark.thrift] SET %s failed: %s",
+                key, redact_diagnostic(str(e), secrets=sensitive_values),
+            )
 
 
 def _write_spark_plan(query_manager, spark_plan) -> None:
@@ -819,9 +855,10 @@ def _execute_with_stmt_timeout(
         raise RuntimeError("Query already timed out")
 
     def _on_timeout():
+        fingerprint = hashlib.sha256(sql.encode("utf-8")).hexdigest()[:16]
         logger.error(
             f"{log_prefix}[spark.thrift] statement timeout after {stmt_timeout_s}s — "
-            f"closing connection: {redact_text(sql[:120])}"
+            f"closing connection; SQL sha256={fingerprint}"
         )
         timed_out_event.set()
         _shutdown_socket(_thrift_socket(conn))
@@ -1237,8 +1274,7 @@ class SparkThriftExecutor:
                     cursor.execute(f"SET {_tw_key}={_tw_val}")
                 except Exception as _tw_err:
                     raise RuntimeError(
-                        f"Spark required timestamp setting {_tw_key} failed: "
-                        f"{redact_text(_tw_err)}"
+                        f"Required Spark timestamp setting {_tw_key} could not be applied"
                     ) from _tw_err
 
             # 4. Register reflection tables
@@ -1248,11 +1284,12 @@ class SparkThriftExecutor:
             }
             table_defs = parser.get_table_tuples()
             alias_to_table_name: Dict[str, str] = dict(session.query_map) if session is not None else {}
-            # table_name -> every ORIGINAL (pre-s3a) snapshot file. Timestamp
-            # discovery is complete only when every physical footer was read.
+            # Kept for session compatibility; the remote schema-checked view
+            # builder receives original files directly and needs no second pass.
             table_original_files: Dict[str, List[str]] = (
                 dict(session.original_files) if session is not None else {}
             )
+            parquet_schema_cache: Dict[str, Any] = {}
 
             # An existing session already owns the base file and batch views.
             # Timestamp conversion and deletion/RBAC views are still built below.
@@ -1266,10 +1303,6 @@ class SparkThriftExecutor:
                     sup.super_name, sup.simple_name, sup.simple_version,
                 )
 
-                # Keep every original path for the footer reads in step 4a.
-                if table_name not in table_original_files:
-                    table_original_files[table_name] = list(sup.files or [])
-
                 # Resolve to Spark's access form: direct s3a:// by default, or
                 # presigned URLs when SUPERTABLE_SPARK_PRESIGNED is on (handles
                 # s3://, presigned HTTP URLs and bare keys either way).
@@ -1279,13 +1312,18 @@ class SparkThriftExecutor:
                     f"{log_prefix}[spark.thrift] creating view {table_name} "
                     f"({len(files)} file(s))"
                 )
-                intermediates = _spark_create_parquet_view(cursor, table_name, files)
+                intermediates = _spark_create_parquet_view(
+                    cursor, table_name, files,
+                    storage=self.storage,
+                    original_files=sup.files,
+                    column_types=getattr(sup, "column_types", {}),
+                    schema_cache=parquet_schema_cache,
+                )
                 if os.environ.get("SUPERTABLE_SPARK_CACHE_SNAPSHOTS", "").lower() in ("1", "true", "yes"):
-                    # Cache only the immutable base snapshot.  The deletion-vector
-                    # view remains outside this cache and is rebuilt per query.
+                    # Cache only the immutable base snapshot. Deletion and RBAC
+                    # layers remain keyed by the complete session identity.
                     cursor.execute(f"CACHE TABLE {table_name}")
                 created_tables.append(table_name)
-                # Track intermediate views (part + batch) for cleanup after query
                 created_views.extend(intermediates)
                 alias_to_table_name[td.alias] = table_name
 
@@ -1307,68 +1345,9 @@ class SparkThriftExecutor:
 
             timer_capture("CREATING_REFLECTION")
 
-            # 4a. Wrap parquet views to convert nanosecond-epoch BIGINT columns
-            #     back to TIMESTAMP.  When nanosAsLong=true, Spark reads
-            #     TIMESTAMP(NANOS) parquet columns as BIGINT (epoch nanoseconds);
-            #     genuine micros/millis timestamps already read as TIMESTAMP and
-            #     need no wrapper.  Downstream queries expect DATE/TIMESTAMP
-            #     semantics (e.g. WHERE stat_date >= CURRENT_DATE - INTERVAL '7'
-            #     DAYS), so we wrap the view to convert the BIGINT-surfaced ones.
-            #     Conversion targets are detected by ACTUAL parquet logical type
-            #     (read once per table from the file footer), never by name — so
-            #     epoch-integer columns named like timestamps (created_at,
-            #     source_ts_ms) stay BIGINT.  If the footer can't be read we
-            #     convert only the system column __timestamp__ (never the name
-            #     heuristic).  The wrapper replaces the view name in
-            #     alias_to_table_name so all downstream logic (RBAC, dedup,
-            #     tombstone, user query) sees proper TIMESTAMP columns.
-            _ts_units_cache: Dict[str, Optional[Dict[str, str]]] = {}
-            for alias, table_name in ([] if session is not None else list(alias_to_table_name.items())):
-                try:
-                    cursor.execute(f"DESCRIBE {table_name}")
-                    desc_rows = cursor.fetchall()
-
-                    if table_name not in _ts_units_cache:
-                        merged_units: Dict[str, str] = {}
-                        for original_file in table_original_files.get(table_name, []):
-                            file_units = _parquet_timestamp_units(self.storage, original_file)
-                            for column, unit in file_units.items():
-                                previous = merged_units.get(column)
-                                if previous is not None and previous != unit:
-                                    raise RuntimeError(
-                                        f"Spark timestamp column {column!r} has different physical "
-                                        "units across files; use DuckDB for this layout"
-                                    )
-                                merged_units[column] = unit
-                        _ts_units_cache[table_name] = merged_units
-                    ts_units = _ts_units_cache[table_name]
-
-                    select_parts, cast_cols = _build_tscast_select(desc_rows, ts_units)
-
-                    if cast_cols:
-                        wrapper_name = f"__{table_name}_tscast__"
-                        wrapper_sql = (
-                            f"CREATE OR REPLACE TEMPORARY VIEW {wrapper_name} AS "
-                            f"SELECT {', '.join(select_parts)} FROM {table_name}"
-                        )
-                        cursor.execute(wrapper_sql)
-                        created_views.append(wrapper_name)
-                        alias_to_table_name[alias] = wrapper_name
-
-                        logger.debug(
-                            f"{log_prefix}[spark.thrift] timestamp wrapper for {table_name}: "
-                            f"converted {len(cast_cols)} parquet-timestamp column(s) "
-                            f"{cast_cols} back to TIMESTAMP"
-                        )
-                except Exception as cast_err:
-                    raise RuntimeError(
-                        f"Spark timestamp adaptation failed for {table_name}: "
-                        f"{redact_text(cast_err)}"
-                    ) from cast_err
-
             logger.info(
                 f"{log_prefix}[spark.thrift] registered {len(alias_to_table_name)} table(s), "
-                f"{len(created_views)} intermediate views"
+                f"{len(created_views)} dependent views"
             )
 
             # 5. Create RBAC views
@@ -1421,8 +1400,12 @@ class SparkThriftExecutor:
                 row_cap=row_cap_of(parser),
             )
             parser.executing_query = executing_query
+            result_schema = _spark_query_schema(cursor, executing_query)
+            query_fingerprint = hashlib.sha256(executing_query.encode("utf-8")).hexdigest()[:16]
 
-            logger.debug(f"{log_prefix}[spark.thrift] SQL: {redact_text(executing_query)}")
+            logger.debug(
+                f"{log_prefix}[spark.thrift] SQL sha256={query_fingerprint}"
+            )
 
             # 6a. Capture Spark query plan via EXPLAIN EXTENDED.
             #     Runs the Catalyst optimizer without executing the query
@@ -1456,13 +1439,19 @@ class SparkThriftExecutor:
                 if current_lines:
                     plan_sections[current_section] = "\n".join(current_lines)
 
-                spark_plan = {
+                spark_plan = redact_diagnostic({
                     "engine": "spark_sql",
                     "parsed_logical_plan": plan_sections.get("parsed_logical_plan", ""),
                     "analyzed_logical_plan": plan_sections.get("analyzed_logical_plan", ""),
                     "optimized_logical_plan": plan_sections.get("optimized_logical_plan", ""),
                     "physical_plan": plan_sections.get("physical_plan", ""),
-                }
+                }, secrets=[
+                    value for key, value in cluster.items()
+                    if isinstance(value, str) and any(
+                        word in str(key).lower()
+                        for word in ("key", "secret", "token", "password", "credential")
+                    )
+                ])
 
                 # Write to the local plan path so plan_extender finds it.
                 if query_manager and query_manager.query_plan_path:
@@ -1475,13 +1464,13 @@ class SparkThriftExecutor:
                     except Exception as plan_write_err:
                         logger.debug(
                             f"{log_prefix}[spark.thrift] failed to write plan JSON: "
-                            f"{redact_text(plan_write_err)}"
+                            f"{redact_diagnostic(str(plan_write_err))}"
                         )
             except Exception as explain_err:
                 # EXPLAIN failure must never block the actual query.
                 logger.debug(
                     f"{log_prefix}[spark.thrift] EXPLAIN EXTENDED failed (non-fatal): "
-                    f"{redact_text(explain_err)}"
+                    f"{redact_diagnostic(str(explain_err))}"
                 )
 
             _execute_with_stmt_timeout(
@@ -1500,7 +1489,7 @@ class SparkThriftExecutor:
                 handle = SparkStreamHandle(
                     cursor=cursor, connection=conn, views=created_views,
                     tables=created_tables, batch_rows=stream_batch_rows,
-                    log_prefix=log_prefix, fetch_timeout=stmt_timeout,
+                    log_prefix=log_prefix, schema=result_schema, fetch_timeout=stmt_timeout,
                     preserve_names=_quoted_dotted_result_names(parser),
                     release=_release_session,
                 )
@@ -1518,15 +1507,27 @@ class SparkThriftExecutor:
                 return handle
 
             # Buffered fallback. Executor always streams, but execute() is
-            # called directly too, so it uses the same fail-closed type check.
-            schema = _spark_arrow_schema(
-                _spark_description(cursor, conn),
-                preserve_names=_quoted_dotted_result_names(parser),
-            )
-            columns = schema.names if schema else []
+            # called directly too; both paths use the same Arrow conversions.
             rows = cursor.fetchall()
-            result = (pl.DataFrame(rows, schema=columns, orient="row")
-                      if columns else pl.DataFrame())
+            if result_schema is None:
+                result_schema = _spark_arrow_schema(
+                    _spark_description(cursor, conn),
+                    preserve_names=_quoted_dotted_result_names(parser),
+                )
+            if result_schema is not None:
+                if any(len(row) != len(result_schema) for row in rows):
+                    raise RuntimeError("Spark row width differs from the result schema")
+                arrays = [
+                    _arrow_array([row[index] for row in rows], field.type)
+                    for index, field in enumerate(result_schema)
+                ]
+                from supertable.engine.arrow_result import batches_to_polars
+                batch = pa.RecordBatch.from_arrays(arrays, schema=result_schema)
+                result = batches_to_polars([batch], result_schema)
+                columns = result_schema.names
+            else:
+                columns = [d[0] for d in cursor.description] if cursor.description else []
+                result = pl.DataFrame()
 
             logger.info(
                 f"{log_prefix}[spark.thrift] query complete: "
@@ -1574,12 +1575,11 @@ class SparkThriftExecutor:
 #: Python type: Spark sends these in a typed Thrift column, or PyHive converts
 #: them (TIMESTAMP to datetime). DATE comes as its text, '2024-01-01', and is
 #: parsed (see _arrow_array). DECIMAL takes its precision and scale from the
-#: server (see _spark_description). Spark sends every other type as text —
-#: ARRAY, MAP and STRUCT as JSON, intervals as '1 00:00:00.000000000' — so any
-#: name not here is a string column. The schema is therefore fixed from the
-#: description before the first batch, and every batch shares it; inferring
-#: per batch would let an all-NULL column in one batch disagree with a typed
-#: column in the next, and pyarrow would then refuse to build the table.
+#: server (see _spark_description). Complex values and intervals arrive as
+#: text and require the complete schema obtained by DESCRIBE <query>. The
+#: fallback description is accepted only for the known primitive types here.
+#: Every batch shares the schema fixed before its first row; per-batch inference
+#: would let an all-NULL batch disagree with the next typed batch.
 class UnsupportedSparkResultType(RuntimeError):
     """The Spark wire result has no lossless Arrow representation here."""
 
@@ -1668,15 +1668,107 @@ def _quoted_dotted_result_names(parser) -> set:
     }
 
 
-def _spark_arrow_schema(description, preserve_names=()) -> Optional[pa.Schema]:
-    """Arrow schema from a cursor description, or None without a result set.
+def _spark_type_node_to_arrow(node) -> pa.DataType:
+    from sqlglot import exp
 
-    Every column gets a type (see ``_HIVE_TO_ARROW``). A DECIMAL is
-    ``decimal128`` of its own precision and scale, read from slots 4 and 5 as
-    ``_spark_description`` fills them; without them it raises, because no one
-    decimal type holds every value: DECIMAL(38,0) needs 38 integer digits and
-    DECIMAL(38,20) 20 fraction digits.
-    """
+    if isinstance(node, exp.Interval):
+        return pa.month_day_nano_interval()
+    if isinstance(node, exp.DataType) and isinstance(node.this, exp.Interval):
+        return pa.month_day_nano_interval()
+    if not isinstance(node, exp.DataType):
+        raise RuntimeError(f"unsupported Spark result type: {node.sql(dialect='spark')}")
+
+    types = exp.DataType.Type
+    simple = {
+        types.BOOLEAN: pa.bool_(),
+        types.TINYINT: pa.int8(),
+        types.SMALLINT: pa.int16(),
+        types.INT: pa.int32(),
+        types.BIGINT: pa.int64(),
+        types.FLOAT: pa.float32(),
+        types.DOUBLE: pa.float64(),
+        types.TEXT: pa.string(),
+        types.VARCHAR: pa.string(),
+        types.CHAR: pa.string(),
+        types.DATE: pa.date32(),
+        types.TIMESTAMP: pa.timestamp("us"),
+        types.TIMESTAMPTZ: pa.timestamp("us"),
+        types.TIMESTAMPLTZ: pa.timestamp("us"),
+        types.TIMESTAMPNTZ: pa.timestamp("us"),
+        types.BINARY: pa.binary(),
+        types.VARBINARY: pa.binary(),
+    }
+    if node.this in simple:
+        return simple[node.this]
+    if node.this == types.DECIMAL:
+        if len(node.expressions) != 2:
+            raise RuntimeError("Spark DECIMAL result has no precision and scale")
+        try:
+            precision, scale = (int(param.sql()) for param in node.expressions)
+            return pa.decimal128(precision, scale)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("invalid Spark DECIMAL precision or scale") from error
+    if node.this == types.ARRAY and len(node.expressions) == 1:
+        return pa.list_(_spark_type_node_to_arrow(node.expressions[0]))
+    if node.this == types.MAP and len(node.expressions) == 2:
+        key, value = (_spark_type_node_to_arrow(part) for part in node.expressions)
+        return pa.map_(key, value)
+    if node.this == types.STRUCT:
+        fields = []
+        for member in node.expressions:
+            if not isinstance(member, exp.ColumnDef) or member.kind is None:
+                raise RuntimeError("invalid Spark STRUCT field description")
+            fields.append(pa.field(
+                member.this.name, _spark_type_node_to_arrow(member.kind),
+            ))
+        return pa.struct(fields)
+    if getattr(types, "NULL", None) == node.this:
+        return pa.null()
+    raise RuntimeError(f"unsupported Spark result type: {node.sql(dialect='spark')}")
+
+
+def _spark_type_to_arrow(type_text: str) -> pa.DataType:
+    from sqlglot import exp
+
+    if type_text.strip().lower() == "null":
+        return pa.null()
+    try:
+        cast = sqlglot.parse_one(f"CAST(NULL AS {type_text})", read="spark")
+        if not isinstance(cast, exp.Cast):
+            raise ValueError("not a type")
+        return _spark_type_node_to_arrow(cast.to)
+    except Exception as error:
+        raise RuntimeError(f"unsupported Spark result type {type_text!r}") from error
+
+
+def _spark_schema_from_describe(rows) -> Optional[pa.Schema]:
+    if not rows:
+        return None
+    fields = []
+    for row in rows:
+        if len(row) < 2 or not row[0] or not row[1]:
+            raise RuntimeError("Spark returned an incomplete result-column description")
+        fields.append(pa.field(str(row[0]), _spark_type_to_arrow(str(row[1]))))
+    return pa.schema(fields)
+
+
+def _spark_query_schema(cursor, executing_query: str) -> Optional[pa.Schema]:
+    """Analyze the statement without executing it and retain its complete types."""
+    try:
+        cursor.execute(f"DESCRIBE {executing_query}")
+        return _spark_schema_from_describe(cursor.fetchall())
+    except Exception as error:
+        logger.debug(
+            "[spark.thrift] full result schema unavailable; complex results will be refused: %s",
+            redact_diagnostic(str(error)),
+        )
+        return None
+
+
+def _spark_arrow_schema(description, preserve_names=(), described_rows=None) -> Optional[pa.Schema]:
+    """Build an Arrow schema without assigning string types to unknown values."""
+    if described_rows is not None:
+        return _spark_schema_from_describe(described_rows)
     if not description:
         return None
     fields = []
@@ -1688,26 +1780,274 @@ def _spark_arrow_schema(description, preserve_names=()) -> Optional[pa.Schema]:
                 raise RuntimeError(
                     f"Spark sent no precision and scale for DECIMAL column {name!r}")
             arrow_type = pa.decimal128(precision, scale)
+        elif type_name in _HIVE_TO_ARROW:
+            arrow_type = _HIVE_TO_ARROW[type_name]
         else:
-            try:
-                arrow_type = _HIVE_TO_ARROW[type_name]
-            except KeyError:
-                raise UnsupportedSparkResultType(
-                    f"Spark cannot preserve result column {name!r} of wire type "
-                    f"{type_name or 'unknown'}; use DuckDB"
-                ) from None
+            raise UnsupportedSparkResultType(
+                f"Spark cannot preserve result column {name!r} of wire type "
+                f"{type_name or 'unknown'}; it requires a complete result schema; use DuckDB"
+            )
         output_name = name if name in preserve_names else name.split(".")[-1]
         fields.append(pa.field(output_name, arrow_type))
     return pa.schema(fields)
 
 
-def _arrow_array(values, arrow_type) -> pa.Array:
-    """One column of PyHive values as *arrow_type*.
+def _nested_scalar(value, arrow_type):
+    if value is None:
+        return None
+    if pa.types.is_string(arrow_type):
+        if not isinstance(value, str):
+            raise TypeError(f"expected JSON string, got {type(value).__name__}")
+        return value
+    if pa.types.is_boolean(arrow_type):
+        if not isinstance(value, bool):
+            raise TypeError("expected JSON boolean")
+        return value
+    if pa.types.is_integer(arrow_type):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise TypeError("expected JSON integer")
+        return value
+    if pa.types.is_floating(arrow_type):
+        if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+            raise TypeError("expected JSON number")
+        return float(value)
+    if pa.types.is_decimal(arrow_type):
+        if isinstance(value, bool):
+            raise TypeError("expected JSON decimal")
+        try:
+            return value if isinstance(value, Decimal) else Decimal(str(value))
+        except Exception as error:
+            raise TypeError("expected JSON decimal") from error
+    if pa.types.is_date32(arrow_type):
+        return datetime.date.fromisoformat(value) if isinstance(value, str) else value
+    if pa.types.is_timestamp(arrow_type):
+        if isinstance(value, datetime.datetime):
+            return value
+        if isinstance(value, str):
+            text = value[:-1] + "+00:00" if value.endswith("Z") else value
+            if text.endswith("UTC"):
+                text = text[:-3] + "+00:00"
+            return datetime.datetime.fromisoformat(text)
+        raise TypeError("expected JSON timestamp")
+    if pa.types.is_binary(arrow_type):
+        if not isinstance(value, str):
+            raise TypeError("expected base64 JSON binary value")
+        return base64.b64decode(value, validate=True)
+    if arrow_type == pa.month_day_nano_interval():
+        return _spark_interval_value(value)
+    if pa.types.is_null(arrow_type):
+        raise TypeError("non-null value in a NULL column")
+    raise TypeError(f"unsupported nested Arrow type {arrow_type}")
 
-    A DATE arrives as its text, which pyarrow turns into a date only by
-    casting from string; every other value already has the Python type its
-    Arrow type is built from.
-    """
+
+def _nested_map_key(value, arrow_type):
+    if not isinstance(value, str):
+        return _nested_scalar(value, arrow_type)
+    try:
+        if pa.types.is_integer(arrow_type):
+            return _nested_scalar(int(value), arrow_type)
+        if pa.types.is_floating(arrow_type):
+            return _nested_scalar(float(value), arrow_type)
+        if pa.types.is_decimal(arrow_type):
+            return _nested_scalar(Decimal(value), arrow_type)
+        if pa.types.is_boolean(arrow_type) and value.lower() in ("true", "false"):
+            return _nested_scalar(value.lower() == "true", arrow_type)
+    except ValueError as error:
+        raise TypeError(f"invalid Spark map key {value!r}") from error
+    return _nested_scalar(value, arrow_type)
+
+
+def _decode_nested(value, arrow_type):
+    if value is None:
+        return None
+    if pa.types.is_list(arrow_type):
+        if not isinstance(value, list):
+            raise TypeError("expected JSON array")
+        return [_decode_nested(item, arrow_type.value_type) for item in value]
+    if pa.types.is_map(arrow_type):
+        entries = value.items() if isinstance(value, dict) else value
+        if not isinstance(value, (dict, list, tuple)):
+            raise TypeError("expected JSON object for a map")
+        return [
+            (_nested_map_key(key, arrow_type.key_type),
+             _decode_nested(item, arrow_type.item_type))
+            for key, item in entries
+        ]
+    if pa.types.is_struct(arrow_type):
+        if not isinstance(value, dict):
+            raise TypeError("expected JSON object for a struct")
+        expected = {field.name for field in arrow_type}
+        if set(value) != expected:
+            raise ValueError(
+                f"Spark struct fields differ from its schema: expected {sorted(expected)!r}, "
+                f"got {sorted(value)!r}"
+            )
+        return {
+            field.name: _decode_nested(value[field.name], field.type)
+            for field in arrow_type
+        }
+    return _nested_scalar(value, arrow_type)
+
+
+def _spark_interval_value(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    year_month = re.fullmatch(r"(?P<sign>-)?(?P<years>\d+)-(?P<months>\d+)", text)
+    if year_month:
+        sign = -1 if year_month.group("sign") else 1
+        months = sign * (int(year_month.group("years")) * 12 + int(year_month.group("months")))
+        return months, 0, 0
+    day_time = re.fullmatch(
+        r"(?P<sign>-)?(?:(?P<days>\d+)\s+)?"
+        r"(?P<hours>\d+):(?P<minutes>\d+):(?P<seconds>\d+)"
+        r"(?:\.(?P<fraction>\d{1,9}))?",
+        text,
+    )
+    if not day_time:
+        raise ValueError(f"invalid Spark interval value {text!r}")
+    sign = -1 if day_time.group("sign") else 1
+    days = int(day_time.group("days") or 0)
+    seconds = (
+        int(day_time.group("hours")) * 3600
+        + int(day_time.group("minutes")) * 60
+        + int(day_time.group("seconds"))
+    )
+    nanos = int((day_time.group("fraction") or "").ljust(9, "0") or 0)
+    return 0, sign * days, sign * (seconds * 1_000_000_000 + nanos)
+
+
+def _spark_top_level_parts(text: str, delimiter: str, maxsplit: int = 0) -> List[str]:
+    parts = []
+    start = 0
+    square = 0
+    curly = 0
+    quoted = False
+    escaped = False
+    for index, char in enumerate(text):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+            continue
+        if char == '"':
+            quoted = True
+        elif char == "[":
+            square += 1
+        elif char == "]":
+            square -= 1
+        elif char == "{":
+            curly += 1
+        elif char == "}":
+            curly -= 1
+        elif char == delimiter and square == 0 and curly == 0 and (not maxsplit or len(parts) < maxsplit):
+            parts.append(text[start:index])
+            start = index + 1
+        if square < 0 or curly < 0:
+            raise ValueError("unbalanced Spark nested value")
+    if quoted or escaped or square or curly:
+        raise ValueError("unterminated Spark nested value")
+    parts.append(text[start:])
+    return parts
+
+
+def _parse_spark_nested(text: str, arrow_type):
+    text = text.strip()
+    if text == "null":
+        return None
+    if pa.types.is_list(arrow_type):
+        if len(text) < 2 or text[0] != "[" or text[-1] != "]":
+            raise ValueError("invalid Spark array value")
+        inside = text[1:-1].strip()
+        if not inside:
+            return []
+        return [
+            _parse_spark_nested(part, arrow_type.value_type)
+            for part in _spark_top_level_parts(inside, ",")
+        ]
+    if pa.types.is_struct(arrow_type):
+        if len(text) < 2 or text[0] != "{" or text[-1] != "}":
+            raise ValueError("invalid Spark struct value")
+        inside = text[1:-1].strip()
+        if not inside:
+            if len(arrow_type):
+                raise ValueError("Spark struct fields are missing")
+            return {}
+        result = {}
+        for entry in _spark_top_level_parts(inside, ","):
+            pair = _spark_top_level_parts(entry, ":", maxsplit=1)
+            if len(pair) != 2:
+                raise ValueError("invalid Spark struct field")
+            name = json.loads(pair[0].strip())
+            if not isinstance(name, str) or name in result:
+                raise ValueError("invalid or duplicate Spark struct field")
+            field = arrow_type.get_field_index(name)
+            if field < 0:
+                raise ValueError("unexpected Spark struct field")
+            result[name] = _parse_spark_nested(pair[1], arrow_type.field(field).type)
+        if set(result) != {field.name for field in arrow_type}:
+            raise ValueError("Spark struct fields differ from their schema")
+        return result
+    if pa.types.is_map(arrow_type):
+        if len(text) < 2 or text[0] != "{" or text[-1] != "}":
+            raise ValueError("invalid Spark map value")
+        inside = text[1:-1].strip()
+        if not inside:
+            return []
+        result = []
+        for entry in _spark_top_level_parts(inside, ","):
+            pieces = _spark_top_level_parts(entry, ":")
+            matches = []
+            for index in range(1, len(pieces)):
+                try:
+                    matches.append((
+                        _parse_spark_nested(":".join(pieces[:index]), arrow_type.key_type),
+                        _parse_spark_nested(":".join(pieces[index:]), arrow_type.item_type),
+                    ))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            if len(matches) != 1:
+                raise ValueError("invalid or ambiguous Spark map entry")
+            result.append(matches[0])
+        return result
+    if pa.types.is_string(arrow_type) or pa.types.is_binary(arrow_type):
+        return _nested_scalar(json.loads(text), arrow_type)
+    if text.startswith('"'):
+        text = json.loads(text)
+        if not isinstance(text, str):
+            raise ValueError("invalid quoted Spark scalar")
+    if pa.types.is_integer(arrow_type):
+        if not re.fullmatch(r"-?\d+", text):
+            raise ValueError("invalid Spark integer")
+        return _nested_scalar(int(text), arrow_type)
+    if pa.types.is_floating(arrow_type) or pa.types.is_decimal(arrow_type):
+        return _nested_scalar(Decimal(text), arrow_type)
+    if pa.types.is_boolean(arrow_type):
+        if text not in ("true", "false"):
+            raise ValueError("invalid Spark boolean")
+        return text == "true"
+    if pa.types.is_date32(arrow_type) or pa.types.is_timestamp(arrow_type):
+        value = json.loads(text) if text.startswith('"') else text
+        return _nested_scalar(value, arrow_type)
+    return _nested_scalar(text, arrow_type)
+
+
+def _arrow_array(values, arrow_type) -> pa.Array:
+    if pa.types.is_list(arrow_type) or pa.types.is_map(arrow_type) or pa.types.is_struct(arrow_type):
+        decoded = []
+        for value in values:
+            if value is None:
+                decoded.append(None)
+            elif isinstance(value, str):
+                decoded.append(_parse_spark_nested(value, arrow_type))
+            else:
+                decoded.append(_decode_nested(value, arrow_type))
+        return pa.array(decoded, type=arrow_type)
+    if arrow_type == pa.month_day_nano_interval():
+        return pa.array([_spark_interval_value(value) for value in values], type=arrow_type)
     if pa.types.is_date32(arrow_type):
         return pa.array(values, type=pa.string()).cast(arrow_type)
     return pa.array(values, type=arrow_type)
@@ -1752,11 +2092,14 @@ class SparkStreamHandle:
         self.rows_streamed = 0
         self.on_close = None
         self._release = release
-        self.schema = schema or _spark_arrow_schema(
-            _spark_description(cursor, connection), preserve_names=preserve_names)
+        self.schema = (schema if schema is not None else _spark_arrow_schema(
+            _spark_description(cursor, connection), preserve_names=preserve_names))
 
     def _to_batch(self, rows) -> pa.RecordBatch:
-        # Rows arrive as tuples; Arrow wants columns, built as the schema says.
+        if self.schema is None:
+            raise RuntimeError("Spark returned no result schema")
+        if any(len(row) != len(self.schema) for row in rows):
+            raise RuntimeError("Spark row width differs from the result schema")
         arrays = [_arrow_array(list(col), field.type)
                   for col, field in zip(zip(*rows), self.schema)]
         return pa.RecordBatch.from_arrays(arrays, schema=self.schema)

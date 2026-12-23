@@ -18,7 +18,7 @@ from minio.commonconfig import CopySource
 from minio.deleteobjects import DeleteObject
 from minio.error import S3Error
 
-from supertable.storage.storage_interface import StorageInterface, _logical_object_key, json_text
+from supertable.storage.storage_interface import StorageInterface, StorageRangeReader, _logical_object_key, json_text
 
 
 class MinioStorage(StorageInterface):
@@ -327,20 +327,16 @@ class MinioStorage(StorageInterface):
         )
 
     def read_parquet(self, path: str, columns: Optional[List[str]] = None) -> pa.Table:
-        path = self._with_base(path)
         try:
-            data = self._get_object_safe(path)
+            with pq.ParquetFile(StorageRangeReader(self, path)) as parquet:
+                proj = self._project_columns(parquet.schema_arrow.names, columns)
+                return parquet.read(columns=proj) if proj else parquet.read()
         except S3Error as e:
             if e.code in ("NoSuchKey", "NotFound"):
                 raise FileNotFoundError(f"Parquet file not found: {path}") from e
             raise
-        try:
-            buf = io.BytesIO(data)
-            proj = None
-            if columns:
-                proj = self._project_columns(pq.read_schema(buf).names, columns)
-                buf.seek(0)
-            return pq.read_table(buf, columns=proj) if proj else pq.read_table(buf)
+        except FileNotFoundError:
+            raise
         except Exception as e:
             raise RuntimeError(f"Failed to read Parquet at '{path}': {e}")
 
@@ -365,6 +361,29 @@ class MinioStorage(StorageInterface):
             if e.code in ("NoSuchKey", "NotFound"):
                 raise FileNotFoundError(f"File not found: {path}") from e
             raise
+
+    def read_range(self, path: str, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative")
+        if length == 0:
+            return b""
+        path = self._with_base(path)
+        try:
+            response = self.client.get_object(
+                self.bucket_name, path, offset=offset, length=length,
+            )
+        except S3Error as e:
+            if e.code in ("NoSuchKey", "NotFound"):
+                raise FileNotFoundError(f"File not found: {path}") from e
+            raise
+        try:
+            data = response.read()
+        finally:
+            response.close()
+            response.release_conn()
+        if len(data) != length:
+            raise IOError(f"Short ranged read at {path}: expected {length}, got {len(data)}")
+        return data
 
     def write_text(self, path: str, text: str, encoding: str = "utf-8") -> None:
         self.write_bytes(path, text.encode(encoding))

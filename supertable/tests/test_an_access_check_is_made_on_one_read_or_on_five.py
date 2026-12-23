@@ -658,7 +658,7 @@ def test_the_four_reads_of_a_query_are_what_they_were():
     assert _Doubles(role=dict(READER, enabled="0")).read() == _refused("Role 'analyst' is disabled.")
     refusing = _Doubles(role=redis.exceptions.TimeoutError("Timeout"))
     assert refusing.read() == (
-        "raised", "TimeoutError", "Could not read the role from Redis. Retry the request.",
+        "raised", "TimeoutError", "Could not read the role from Redis. Retry the request."
     )
     assert refusing.calls == FOUR_READS
 

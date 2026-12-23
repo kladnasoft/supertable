@@ -63,6 +63,12 @@ def _polars_df(data: dict) -> pl.DataFrame:
     return pl.DataFrame(data)
 
 
+def _redis_catalog_mock():
+    catalog = MagicMock()
+    catalog.commit_leaf_and_bump_root.return_value = (1, 2)
+    return catalog
+
+
 def _dummy_snapshot(
     simple_name: str = "tbl",
     resources: list | None = None,
@@ -515,7 +521,7 @@ class TestSimpleTableInit:
     def test_init_when_leaf_exists_skips_bootstrap(self, mock_access, mock_gen, mock_catalog_cls):
         from supertable.simple_table import SimpleTable
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -535,7 +541,7 @@ class TestSimpleTableInit:
     def test_init_when_leaf_not_exists_bootstraps(self, mock_access, mock_gen, mock_catalog_cls):
         from supertable.simple_table import SimpleTable
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = False
         mock_catalog_cls.return_value = mock_catalog
 
@@ -564,7 +570,7 @@ class TestSimpleTableGetSnapshot:
         from supertable.simple_table import SimpleTable
 
         payload = _dummy_snapshot("tbl", resources=[_resource_entry("f.parquet")])
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = True
         mock_catalog.get_leaf.return_value = {"path": "snap.json", "payload": payload}
         mock_catalog_cls.return_value = mock_catalog
@@ -586,7 +592,7 @@ class TestSimpleTableGetSnapshot:
     def test_falls_back_to_storage_when_no_payload(self, mock_access, mock_catalog_cls):
         from supertable.simple_table import SimpleTable
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = True
         mock_catalog.get_leaf.return_value = {"path": "snap.json", "payload": None}
         mock_catalog_cls.return_value = mock_catalog
@@ -608,7 +614,7 @@ class TestSimpleTableGetSnapshot:
     def test_raises_when_no_path(self, mock_access, mock_catalog_cls):
         from supertable.simple_table import SimpleTable
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = True
         mock_catalog.get_leaf.return_value = {"path": None}
         mock_catalog_cls.return_value = mock_catalog
@@ -630,7 +636,7 @@ class TestSimpleTableGetSnapshot:
         inner_snap = _dummy_snapshot("tbl", resources=[_resource_entry("f.parquet")])
         payload = {"snapshot": inner_snap}
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = True
         mock_catalog.get_leaf.return_value = {"path": "snap.json", "payload": payload}
         mock_catalog_cls.return_value = mock_catalog
@@ -663,7 +669,7 @@ class TestSimpleTableUpdate:
             version=1,
         )
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = True
         mock_catalog.get_leaf.return_value = {"path": "snap_v1.json", "payload": payload}
         mock_catalog_cls.return_value = mock_catalog
@@ -702,7 +708,7 @@ class TestSimpleTableDelete:
         """
         from supertable.simple_table import SimpleTable
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = True
         mock_catalog.acquire_simple_lock.return_value = "lease"
         mock_catalog_cls.return_value = mock_catalog
@@ -728,7 +734,7 @@ class TestSimpleTableDelete:
     def test_delete_handles_missing_storage(self, mock_access, mock_catalog_cls):
         from supertable.simple_table import SimpleTable
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.leaf_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -760,7 +766,7 @@ class TestSuperTableInit:
         mock_storage = MagicMock()
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -781,7 +787,7 @@ class TestSuperTableInit:
         mock_storage = MagicMock()
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = False
         mock_catalog_cls.return_value = mock_catalog
 
@@ -806,7 +812,7 @@ class TestSuperTableReadSnapshot:
         mock_storage.read_json.return_value = {"resources": []}
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -825,7 +831,7 @@ class TestSuperTableReadSnapshot:
         mock_storage.exists.return_value = False
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -845,7 +851,7 @@ class TestSuperTableReadSnapshot:
         mock_storage.size.return_value = 0
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -863,7 +869,7 @@ class TestSuperTableReadSnapshot:
         mock_storage = MagicMock()
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -903,7 +909,7 @@ class TestSuperTableDelete:
         )
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -925,7 +931,7 @@ class TestSuperTableDelete:
         mock_storage.delete = MagicMock(side_effect=FileNotFoundError("gone"))
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -944,7 +950,7 @@ class TestSuperTableDelete:
         mock_storage = FakeObjectStore()  # prefix lists nothing
         mock_get_storage.return_value = mock_storage
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -965,7 +971,7 @@ class TestSuperTableDirectoryLayout:
         from supertable.super_table import SuperTable
 
         mock_get_storage.return_value = MagicMock()
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.root_exists.return_value = True
         mock_catalog_cls.return_value = mock_catalog
 
@@ -1097,7 +1103,7 @@ class TestDataWriterWrite:
         mock_super_cls.return_value = mock_super
 
         # Setup RedisCatalog mock
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.acquire_simple_lock.return_value = "lock_token_123"
         mock_catalog.release_simple_lock.return_value = True
         mock_catalog.reserve_rowids.return_value = 0
@@ -1150,7 +1156,7 @@ class TestDataWriterWrite:
         mock_super.organization = "test_org"
         mock_super_cls.return_value = mock_super
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.acquire_simple_lock.return_value = None  # lock failed
         mock_catalog.reserve_rowids.return_value = 0
         mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
@@ -1173,7 +1179,7 @@ class TestDataWriterWrite:
         mock_super.organization = "test_org"
         mock_super_cls.return_value = mock_super
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog_cls.return_value = mock_catalog
 
         dw = DataWriter("test_super", "test_org")
@@ -1214,7 +1220,7 @@ class TestDataWriterWrite:
         mock_super.organization = "test_org"
         mock_super_cls.return_value = mock_super
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.acquire_simple_lock.return_value = "token_abc"
         mock_catalog.reserve_rowids.return_value = 0
         mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
@@ -1267,7 +1273,7 @@ class TestDataWriterWrite:
         mock_super.organization = "test_org"
         mock_super_cls.return_value = mock_super
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.acquire_simple_lock.return_value = "tok"
         mock_catalog.release_simple_lock.return_value = True
         mock_catalog.reserve_rowids.return_value = 0
@@ -1337,13 +1343,14 @@ class TestDataWriterWrite:
         mock_super.organization = "test_org"
         mock_super_cls.return_value = mock_super
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.acquire_simple_lock.return_value = "tok"
         mock_catalog.release_simple_lock.return_value = True
         mock_catalog.reserve_rowids.return_value = 0
-        mock_catalog.commit_leaf_and_bump_root.return_value = (2, 3)
-        # Legacy CAS methods are armed to fail if the atomic path wrongly uses them.
-        mock_catalog.set_leaf_payload_cas.side_effect = Exception("not supported")
+        from supertable.redis_catalog import LeafPayloadNotStorable
+        mock_catalog.commit_leaf_and_bump_root.side_effect = [
+            LeafPayloadNotStorable("payload cannot be stored"), (1, 2),
+        ]
         mock_catalog_cls.return_value = mock_catalog
 
         mock_simple = MagicMock()
@@ -1366,8 +1373,8 @@ class TestDataWriterWrite:
         result = dw.write("user_hash", "my_table", arrow, ["x"])
 
         assert result is not None
-        mock_catalog.commit_leaf_and_bump_root.assert_called_once()
-        mock_catalog.set_leaf_payload_cas.assert_not_called()
+        assert mock_catalog.commit_leaf_and_bump_root.call_count == 2
+        assert mock_catalog.commit_leaf_and_bump_root.call_args_list[1].kwargs["path_only"] is True
         mock_catalog.set_leaf_path_cas.assert_not_called()
 
     @patch("supertable.data_writer.MonitoringWriter")
@@ -1400,7 +1407,7 @@ class TestDataWriterWrite:
         mock_super.organization = "test_org"
         mock_super_cls.return_value = mock_super
 
-        mock_catalog = MagicMock()
+        mock_catalog = _redis_catalog_mock()
         mock_catalog.acquire_simple_lock.return_value = "tok"
         mock_catalog.release_simple_lock.return_value = True
         mock_catalog.reserve_rowids.return_value = 0

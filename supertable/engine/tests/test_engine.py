@@ -1683,27 +1683,34 @@ class TestSparkTableName:
 
 class TestSparkCreateParquetView:
 
-    def test_single_file(self):
+    @staticmethod
+    def _write(path, columns):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        pq.write_table(pa.table(columns), str(path))
+        return str(path)
+
+    def test_single_file(self, tmp_path):
+        path = self._write(tmp_path / "f.parquet", {"id": [1]})
         cursor = MagicMock()
-        _spark_create_parquet_view(cursor, "tbl", ["/data/f.parquet"])
+        _spark_create_parquet_view(cursor, "tbl", [path])
         cursor.execute.assert_called_once()
         sql = cursor.execute.call_args[0][0]
         assert "CREATE OR REPLACE TEMPORARY VIEW tbl" in sql
-        assert "USING parquet" in sql
+        assert "SELECT `id` FROM parquet." in sql
 
-    def test_multiple_files_creates_union(self):
+    def test_multiple_files_creates_name_aligned_union(self, tmp_path):
+        first = self._write(tmp_path / "a.parquet", {"id": [1], "value": ["a"]})
+        second = self._write(tmp_path / "b.parquet", {"value": ["b"], "id": [2]})
+        third = self._write(tmp_path / "c.parquet", {"id": [3]})
         cursor = MagicMock()
-        cursor.fetchall.return_value = [("id", "bigint")]
-        _spark_create_parquet_view(cursor, "tbl", ["/a.parquet", "/b.parquet"])
+        intermediates = _spark_create_parquet_view(cursor, "tbl", [first, second, third])
         all_sql = [c[0][0] for c in cursor.execute.call_args_list]
-        assert any("UNION ALL" in s for s in all_sql)
-
-    def test_multiple_files_returns_intermediates(self):
-        cursor = MagicMock()
-        cursor.fetchall.return_value = [("id", "bigint")]
-        intermediates = _spark_create_parquet_view(cursor, "tbl", ["/a.parquet", "/b.parquet"])
-        # Intermediate views are returned for caller cleanup, not dropped inline
-        assert len(intermediates) >= 2
+        assert len(all_sql) == 1
+        assert " UNION ALL " in all_sql[0]
+        assert all_sql[0].count("SELECT `id`, `value` FROM parquet.") == 2
+        assert "SELECT `id`, CAST(NULL AS STRING) AS `value` FROM parquet." in all_sql[0]
+        assert intermediates == []
 
 
 class TestSparkCreateRbacView:
@@ -1813,7 +1820,10 @@ class TestSparkThriftExecutor:
         mock_cluster.return_value = {"cluster_id": "c1", "thrift_host": "h"}
         fake_cursor = MagicMock()
         fake_cursor.description = []
-        fake_cursor.fetchall.return_value = []
+        def fetchall():
+            sql = fake_cursor.execute.call_args[0][0]
+            return [("id", "bigint")] if sql.startswith("DESCRIBE spark_") else []
+        fake_cursor.fetchall.side_effect = fetchall
         fake_conn = MagicMock()
         fake_conn.cursor.return_value = fake_cursor
         mock_conn.return_value = fake_conn
@@ -1894,11 +1904,9 @@ class TestSparkTimestampCast:
         assert cast == []
         assert parts == ["`source_ts_ms`", "`transaction_created_at`"]
 
-    def test_footer_unreadable_casts_only_system_col(self):
-        # Unknown timestamp metadata now refuses the read instead of guessing.
-        desc = [("__timestamp__", "bigint"), ("created_at", "bigint"),
-                ("stat_date", "bigint")]
-        with pytest.raises(RuntimeError, match="timestamp metadata"):
+    def test_footer_unreadable_is_refused(self):
+        desc = [("__timestamp__", "bigint"), ("created_at", "bigint")]
+        with pytest.raises(ValueError, match="footer timestamp units are unavailable"):
             _build_tscast_select(desc, None)
 
     def test_non_bigint_timestamp_not_cast(self):
@@ -1947,8 +1955,7 @@ class TestSparkTimestampCast:
         assert _parquet_timestamp_units(None, p) == {"__timestamp__": "ns"}
 
     def test_read_schema_missing_local_returns_none(self, tmp_path):
-        with pytest.raises(RuntimeError, match="footer"):
-            _read_parquet_schema(None, str(tmp_path / "nope.parquet"))
+        assert _read_parquet_schema(None, str(tmp_path / "nope.parquet")) is None
 
     def test_read_schema_via_storage_strips_base_prefix(self, tmp_path):
         # Object-store path: bytes come through storage; base_prefix must be
@@ -1960,13 +1967,20 @@ class TestSparkTimestampCast:
 
         class _FakeStorage:
             base_prefix = "org/warehouse"
-            def read_bytes(self, key):
+            def size(self, key):
                 seen["key"] = key
-                return raw
+                return len(raw)
+            def read_range(self, key, offset, length):
+                seen["key"] = key
+                seen.setdefault("ranges", []).append((offset, length))
+                return raw[offset:offset + length]
+            def read_bytes(self, key):
+                raise AssertionError("footer reads must not download the whole object")
 
         units = _parquet_timestamp_units(
             _FakeStorage(), "s3://bucket/org/warehouse/t/data.parquet")
         assert seen["key"] == "t/data.parquet"
+        assert seen["ranges"]
         assert units == {"__timestamp__": "ns"}
 
     def test_read_schema_presigned_url_via_storage(self, tmp_path):
@@ -1979,9 +1993,14 @@ class TestSparkTimestampCast:
 
         class _FakeStorage:
             base_prefix = ""
-            def read_bytes(self, key):
+            def size(self, key):
                 seen["key"] = key
-                return raw
+                return len(raw)
+            def read_range(self, key, offset, length):
+                seen["key"] = key
+                return raw[offset:offset + length]
+            def read_bytes(self, key):
+                raise AssertionError("footer reads must not download the whole object")
 
         url = ("https://minio:9000/bucket/t/data.parquet"
                "?X-Amz-Signature=abc&X-Amz-Expires=3600")
@@ -1991,96 +2010,36 @@ class TestSparkTimestampCast:
     def test_storage_failure_returns_none(self):
         class _BoomStorage:
             base_prefix = ""
-            def read_bytes(self, key):
+            def size(self, key):
                 raise RuntimeError("network down")
 
         with pytest.raises(RuntimeError, match="footer"):
             _parquet_timestamp_units(_BoomStorage(), "s3://b/k.parquet")
 
-    # ── end-to-end execute flow ────────────────────────────────────
+    # ── real view projection ───────────────────────────────────────
 
-    @patch.object(SparkThriftExecutor, "_select_cluster")
-    @patch.object(SparkThriftExecutor, "_get_connection")
-    @patch("supertable.engine.spark_thrift._configure_spark_s3")
-    @patch("supertable.engine.spark_thrift._spark_create_parquet_view")
-    @patch("supertable.engine.spark_thrift._spark_rewrite_query", return_value="SELECT 1")
-    def test_execute_wraps_nanos_not_epoch_int(
-        self, mock_rewrite, mock_view, mock_s3, mock_conn, mock_cluster, tmp_path,
-    ):
-        # Real parquet: nanos __timestamp__ + epoch-int created_at (the repro).
-        f = str(tmp_path / "data.parquet")
-        _write_ts_parquet(f, ts_unit="ns")
+    def test_view_converts_nanos_but_not_epoch_int(self, tmp_path):
+        path = str(tmp_path / "data.parquet")
+        _write_ts_parquet(path, ts_unit="ns")
+        cursor = MagicMock()
+        _spark_create_parquet_view(cursor, "tbl", [path])
 
-        mock_cluster.return_value = {"cluster_id": "c1", "thrift_host": "h", "thrift_port": 10000}
-        fake_cursor = MagicMock()
-        fake_cursor.description = [("col_name",), ("data_type",)]
-        fake_cursor.fetchall.return_value = [
-            ("__timestamp__", "bigint"), ("__rowid__", "bigint"),
-            ("created_at", "bigint"), ("user_id", "bigint"), ("name", "string"),
-        ]
-        fake_conn = MagicMock()
-        fake_conn.cursor.return_value = fake_cursor
-        mock_conn.return_value = fake_conn
-
-        parser = MagicMock()
-        parser.original_query = "SELECT * FROM t"
-        parser.get_table_tuples.return_value = [TableDefinition("s", "t", "t_alias")]
-        reflection = Reflection(
-            storage_type="local", reflection_bytes=100, total_reflections=1,
-            supers=[SuperSnapshot("s", "t", 1, [f], {"user_id", "created_at"})],
-        )
-        with patch("supertable.engine.spark_thrift._spark_description", return_value=None):
-            SparkThriftExecutor(storage=MagicMock()).execute(
-                reflection, parser, MagicMock(), lambda e: None,
-            )
-
-        all_sql = [c[0][0] for c in fake_cursor.execute.call_args_list]
-        tscast = [s for s in all_sql if "_tscast__" in s and "CREATE OR REPLACE" in s]
-        assert tscast, f"no tscast wrapper view created; SQL issued: {all_sql}"
-        sql = tscast[0]
-        # __timestamp__ (nanos) converted; created_at (epoch int64) left as BIGINT.
+        sql = cursor.execute.call_args[0][0]
         assert "timestamp_micros(`__timestamp__` DIV 1000) AS `__timestamp__`" in sql
         assert "`created_at`" in sql
         assert "timestamp_micros(`created_at`" not in sql
+        assert "_tscast__" not in sql
 
-    @patch.object(SparkThriftExecutor, "_select_cluster")
-    @patch.object(SparkThriftExecutor, "_get_connection")
-    @patch("supertable.engine.spark_thrift._configure_spark_s3")
-    @patch("supertable.engine.spark_thrift._spark_create_parquet_view")
-    @patch("supertable.engine.spark_thrift._spark_rewrite_query", return_value="SELECT 1")
-    def test_execute_no_wrapper_for_micros_timestamp(
-        self, mock_rewrite, mock_view, mock_s3, mock_conn, mock_cluster, tmp_path,
-    ):
-        # Micros __timestamp__ reads natively as TIMESTAMP (Spark DESCRIBE shows
-        # 'timestamp'); with no BIGINT parquet-timestamp column, NO wrapper view.
-        f = str(tmp_path / "data.parquet")
-        _write_ts_parquet(f, ts_unit="us")
+    def test_view_leaves_native_micros_timestamp_alone(self, tmp_path):
+        path = str(tmp_path / "data.parquet")
+        _write_ts_parquet(path, ts_unit="us")
+        cursor = MagicMock()
+        _spark_create_parquet_view(cursor, "tbl", [path])
 
-        mock_cluster.return_value = {"cluster_id": "c1", "thrift_host": "h"}
-        fake_cursor = MagicMock()
-        fake_cursor.description = [("col_name",), ("data_type",)]
-        fake_cursor.fetchall.return_value = [
-            ("__timestamp__", "timestamp"), ("created_at", "bigint"),
-            ("user_id", "bigint"), ("name", "string"),
-        ]
-        fake_conn = MagicMock()
-        fake_conn.cursor.return_value = fake_cursor
-        mock_conn.return_value = fake_conn
-
-        parser = MagicMock()
-        parser.original_query = "SELECT * FROM t"
-        parser.get_table_tuples.return_value = [TableDefinition("s", "t", "t_alias")]
-        reflection = Reflection(
-            storage_type="local", reflection_bytes=100, total_reflections=1,
-            supers=[SuperSnapshot("s", "t", 1, [f], {"user_id", "created_at"})],
-        )
-        with patch("supertable.engine.spark_thrift._spark_description", return_value=None):
-            SparkThriftExecutor(storage=MagicMock()).execute(
-                reflection, parser, MagicMock(), lambda e: None,
-            )
-        all_sql = [c[0][0] for c in fake_cursor.execute.call_args_list]
-        assert not any("_tscast__" in s for s in all_sql), \
-            f"unexpected tscast wrapper for a native micros timestamp: {all_sql}"
+        sql = cursor.execute.call_args[0][0]
+        assert "`__timestamp__`" in sql
+        assert "timestamp_micros" not in sql
+        assert "_tscast__" not in sql
 
 
 # ═══════════════════════════════════════════════════════════

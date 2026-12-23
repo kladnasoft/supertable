@@ -9,7 +9,7 @@ then that string is what the log says.
 
 from __future__ import annotations
 
-from supertable.utils.diagnostic_redaction import safe_exception_type
+from supertable.utils.diagnostic_redaction import redact_diagnostic, safe_exception_type
 
 
 def test_builtin_exceptions_report_their_own_name():
@@ -51,3 +51,22 @@ def test_it_falls_back_to_the_nearest_usable_base():
 
 def test_base_exception_is_handled():
     assert safe_exception_type(KeyboardInterrupt()) == "KeyboardInterrupt"
+
+
+def test_diagnostic_values_hide_urls_credentials_and_explicit_secrets():
+    value = redact_diagnostic({
+        "signed": "https://bucket.invalid/key?X-Amz-Signature=signature-value",
+        "connection": "redis://user:password-value@localhost:6379/0",
+        "auth": "Bearer bearer-value",
+        "message": "failed with secret-value",
+    }, secrets=["secret-value"])
+
+    assert "signature-value" not in value["signed"]
+    assert "password-value" not in value["connection"]
+    assert "bearer-value" not in value["auth"]
+    assert "secret-value" not in value["message"]
+
+
+def test_diagnostic_redaction_preserves_ordinary_text_and_structure():
+    value = {"message": "table is empty", "count": 0, "flags": [True, None]}
+    assert redact_diagnostic(value) == value

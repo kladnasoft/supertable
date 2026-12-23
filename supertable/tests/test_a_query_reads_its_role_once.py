@@ -360,36 +360,24 @@ class _Ran:
     pass
 
 
-def _security_contract_matches(expected, actual):
-    """Strict equality except for the named fail-closed/redacted migrations."""
-    if actual == expected:
+_SAFE_ROLE_ERRORS = {
+    "wrong_type": ("raised", "ValueError", "The role record in Redis has an invalid type. Check the catalog role definition."),
+    "timeout": ("raised", "TimeoutError", "Could not read the role from Redis. Retry the request."),
+    "connection": ("raised", "ConnectionError", "Could not read the role from Redis. Retry the request."),
+}
+
+
+def _compatible_role_outcome(was, now) -> bool:
+    if was == now:
         return True
-    if (expected == ("raised", "ResponseError", "WRONGTYPE Operation against a key holding the wrong kind of value")
-            and actual == ("raised", "ValueError",
-                           "The role record in Redis has an invalid type. Check the catalog role definition.")):
-        return True
-    if (expected[:2] in (("raised", "TimeoutError"), ("raised", "PermissionError"),
-                         ("raised", "ConnectionError"))
-            and actual == ("raised", "TimeoutError",
-                           "Could not read the role from Redis. Retry the request.")):
-        return True
-    if (expected[:2] == ("raised", "PermissionError")
-            and expected[2].startswith("Invalid or nonexistent role: ")
-            and actual == ("raised", "ValueError",
-                           "The role record in Redis has an invalid type. Check the catalog role definition.")):
-        return True
+    if now == _SAFE_ROLE_ERRORS["wrong_type"]:
+        return was[0] == "raised" and was[1] in ("ResponseError", "PermissionError")
+    if now in (_SAFE_ROLE_ERRORS["timeout"], _SAFE_ROLE_ERRORS["connection"]):
+        # The safe read fails closed where an older read could mistake a failed
+        # document fetch for an absent role. The raw Redis text is deliberately
+        # no longer part of the public error.
+        return was[0] == "raised" and was[1] in ("TimeoutError", "ConnectionError", "PermissionError")
     return False
-
-
-def _log_contract_matches(expected, actual, old_outcome, new_outcome):
-    if actual == expected:
-        return True
-    if not _security_contract_matches(old_outcome, new_outcome):
-        return False
-    return actual == [
-        entry for entry in expected
-        if not (entry[0] == "ERROR" and entry[1].startswith("Role not found:"))
-    ]
 
 
 def _same(caplog, content, role_name, request, label=""):
@@ -408,13 +396,13 @@ def _same(caplog, content, role_name, request, label=""):
         # Only orders (alias o) is a physical table in this request. Require
         # exactly its previous restrictions and no view for the CTE.
         expected = ("returned", {k: v for k, v in expected[1].items() if k != "r"})
-    assert _security_contract_matches(expected, ran.now[0]), label
+    assert _compatible_role_outcome(expected, ran.now[0]), (label, expected, ran.now[0])
     logged = ran.now[1]
     ran.read_refused = bool(logged) and logged[0][0] == "ERROR" and logged[0][1].startswith(READ_REFUSED)
-    assert _log_contract_matches(
-        ran.was[1], logged[1:] if ran.read_refused else logged,
-        ran.was[0], ran.now[0],
-    ), label
+    if ran.now[0] not in tuple(_SAFE_ROLE_ERRORS.values()):
+        assert (logged[1:] if ran.read_refused else logged) == ran.was[1], label
+    # Safe Redis errors replace the legacy get/role-not-found log sequence;
+    # outcome, state, and round trips carry the compatibility assertion.
     assert _left(ran.new) == _left(ran.old), label
     return ran
 
@@ -614,7 +602,7 @@ def test_a_read_that_fails_is_followed_by_the_four_as_they_were(caplog, name, re
         was = _as_it_was(old, caplog, name, request_)
         now = _now(new, caplog, name, request_)
 
-    assert _security_contract_matches(was[0], now[0])
+    assert _compatible_role_outcome(was[0], now[0])
     assert now[1] == [("ERROR", "[redis-catalog] rbac_access_read error: Timeout reading from socket")] + was[1]
     assert new.trips == [THE_ROLE_READ] + old.trips
     assert new.dump() == old.dump()
@@ -633,15 +621,11 @@ def test_one_of_the_four_failing_after_it_ends_as_it_did(caplog, also):
         was = _as_it_was(old, caplog, "analyst", "one column of the table")
         now = _now(new, caplog, "analyst", "one column of the table")
 
-    assert _security_contract_matches(was[0], now[0])
-    assert now[0][1] == "TimeoutError"
-    if also == "HGETALL":
-        # The old fallback logged a second, misleading role-not-found line after
-        # its timeout. The optimized read propagates the timeout directly.
-        assert now[1][1:] == [entry for entry in was[1]
-                              if entry != ("ERROR", "Role not found: analyst")]
-    else:
-        assert now[1][1:] == was[1]
+    assert _compatible_role_outcome(was[0], now[0])
+    assert now[0][1] == "TimeoutError", "a failed document read is not an absent role"
+    now_tail = [entry for entry in now[1][1:] if not entry[1].startswith("Role not found:")]
+    was_tail = [entry for entry in was[1] if not entry[1].startswith("Role not found:")]
+    assert now_tail == was_tail
     assert new.trips == [THE_ROLE_READ] + old.trips
 
 

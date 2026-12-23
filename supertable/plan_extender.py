@@ -8,7 +8,7 @@ from supertable.query_plan_manager import QueryPlanManager
 from supertable.engine.plan_stats import PlanStats
 from supertable.monitoring.partitions import MONITORING_SINK_TABLES
 from supertable.monitoring_writer import MonitoringWriter
-from supertable.utils.diagnostic_redaction import redact_data, redact_text
+from supertable.utils.diagnostic_redaction import redact_data, redact_diagnostic, redact_text
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +95,7 @@ def _monitor_sql(query_plan_manager: QueryPlanManager) -> str:
     organization = getattr(query_plan_manager, "organization", "") or ""
     if not _monitor_sql_raw_allowed(organization):
         sql = _sql_shape(sql)
+    sql = redact_diagnostic(sql)
     limit = _monitor_sql_max_chars()
     if limit > 0 and len(sql) > limit:
         return sql[:limit]
@@ -166,7 +167,7 @@ def extend_execution_plan(
     plan_path = getattr(query_plan_manager, "query_plan_path", None) if query_plan_manager else None
     try:
         if plan_path and os.path.isfile(plan_path):
-            base_plan = _read_local_json(plan_path)
+            base_plan = redact_diagnostic(_read_local_json(plan_path))
         elif plan_path:
             logger.debug("Plan JSON does not exist at %s", plan_path)
     except Exception as e:  # noqa: BLE001

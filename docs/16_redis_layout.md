@@ -99,6 +99,7 @@ The stage's data-file index is a storage JSON file, `<org>/<sup>/staging/<stage>
 | --- | --- | --- |
 | `auth_tokens` | `S:auth:tokens` | Hash: SHA-256 token ID → JSON token metadata |
 | `audit_stream` | `S:audit:stream` | Redis stream of audit event field maps |
+| `audit_event_dedup` | `S:audit:stream:dedup:<sha256(event_id)>` | Expiring idempotency marker for one audit event |
 | `audit_chain_head` | `S:audit:chain_head:doc:<instance_id>` | Hash: `head`, `batch_count`, `updated_ms` |
 | `audit_config` | `S:audit:config` | Hash: audit setting overrides |
 | `audit_legal_hold` | `S:audit:legal_hold` | String `1` or `0` |
@@ -164,6 +165,7 @@ These names come from [quality configuration](../supertable/quality/config.py), 
 | Builder | Key | Redis type / contents |
 | --- | --- | --- |
 | `monitor_partition` | `M:<type>:doc:<YYYY-MM-DD>` | List of JSON monitoring entries |
+| `monitor_metric_dedup` | `M:<type>:dedup:<YYYY-MM-DD>:<monitor_id>` | Expiring idempotency marker, outside partition scan patterns |
 | `monitor_partition_drain` | `M:<type>:doc:<YYYY-MM-DD>:_drain` | Temporary list used while draining a partition |
 
 Accepted types are `plans`, `writes`, `mcp`, `odata`, `errors`, `locks`, and `compact`. The date validator checks the shape `YYYY-MM-DD`; it does not validate calendar correctness. `parse_monitor_partition_key()` accepts the six-part primary partition key and rejects a drain key with its additional suffix. Partition processing and retention are described in [monitoring](14_monitoring.md).

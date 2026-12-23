@@ -9,9 +9,9 @@ of the vector.  It learns the reflection's columns from ``DESCRIBE``, and a
 out.
 
 A reflection without ``__rowid__`` is read without the vector, and that is
-the right answer, not a gap.  The reflection is the query's files unioned by
-position and named by the first, so it has no ``__rowid__`` when its files
-were written before row ids existed; the writer makes a pair of the vector
+the right answer, not a gap. Canonical projections align files by name; a file
+written before row ids existed gets NULL for ``__rowid__`` when newer files
+have it, and NULL does not match the anti-join. The writer makes a pair of the vector
 only from a row it reads with its row id, so no row of such a file is named
 by it.  (Refusing such a read, which this file's first version asked for,
 would have failed a correct one.)

@@ -147,9 +147,10 @@ def test_only_the_chunk_that_needs_it_is_laid_out_anew(monkeypatch):
     monkeypatch.setattr(pl, "read_ipc_stream", lambda source, *a, **k: seen.append(1) or read(source, *a, **k))
     held = COLUMNS["a struct of a date"]
     in_chunks = pl.concat([anew(held.slice(0, 9)), held.slice(9), anew(held.slice(0, 4))], rechunk=False)
+    raw_arrays = list(in_chunks.to_frame().to_arrow().column(0).chunks)
+    needs_relayout = sum(schema._offset_inside(array) for array in raw_arrays)
     arrays = list(schema.polars_arrow_chunks(in_chunks))
-    expected = sum(bool(schema._offset_inside(chunk.to_arrow())) for chunk in in_chunks.get_chunks())
-    assert len(seen) == expected
+    assert len(seen) == needs_relayout, "only an array with a nested offset is laid out anew"
     assert [len(array) for array in arrays] == [9, 12, 4]
 
 

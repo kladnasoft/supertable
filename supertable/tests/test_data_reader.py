@@ -1338,11 +1338,7 @@ class TestQuerySqlError:
 # ====================================================================
 
 class TestQuerySqlNullSanitization:
-    """Nulls and NaN must both reach the caller as None.
-
-    polars keeps them distinct where pandas conflated them, so null is native
-    and NaN is folded deliberately — `NaN` is not valid JSON.
-    """
+    """NULL reaches the caller as None and NaN remains a float NaN."""
 
 
     @patch(f"{_MOD}.DataReader")
@@ -1363,7 +1359,7 @@ class TestQuerySqlNullSanitization:
 
     @patch(f"{_MOD}.DataReader")
     @patch(f"{_MOD}._ensure_sql_limit")
-    def test_nan_reaches_caller_as_none(self, mock_ensure, MockDR):
+    def test_nan_reaches_caller_as_nan(self, mock_ensure, MockDR):
         mock_ensure.return_value = "SELECT * FROM t"
 
         from supertable.data_reader import Status

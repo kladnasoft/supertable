@@ -35,9 +35,9 @@ before this one, or commits are missing from it) is replaced by a new one that
 begins at 0, under a new table id: to a reader that knew the old log this is
 another table, and it is.
 
-No checkpoint is written, so a reader reads every commit of the log; and the
-copies of files that left the table are deleted when the commit that removes
-them is in, so a version before the newest cannot be read.  Both as before.
+Every tenth version writes a Parquet checkpoint. Commit files remain in the
+log, and copies of files that left the table are deleted when the commit that
+removes them is in, so a version before the newest cannot be read.
 """
 
 from __future__ import annotations
@@ -46,6 +46,9 @@ import json
 import os
 import re
 import uuid
+import io
+import pyarrow as pa
+import pyarrow.parquet as pq
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -175,32 +178,11 @@ def _stable_table_id(organization: str, super_name: str, table_name: str) -> str
 
 
 def _binary_copy_if_possible(storage, src_path: str, dst_path: str) -> bool:
-    """Copy bytes from src_path to dst_path as efficiently as the backend allows.
+    """Copy through the backend so logical keys and base prefixes stay intact.
 
-    For MinIO, prefer server-side copy_object using CopySource (no download/upload).
-    Falls back to storage.copy(), then read_bytes/write_bytes.
+    MinioStorage.copy() is itself a server-side copy. Other backends use their
+    own copy implementation, with a byte-copy fallback.
     """
-
-    # --- MinIO fast-path (server-side copy) ---------------------------------
-    client = getattr(storage, "client", None)
-    if client is not None and hasattr(client, "copy_object"):
-        bucket = (
-            getattr(storage, "bucket", None)
-            or getattr(storage, "bucket_name", None)
-            or getattr(storage, "_bucket", None)
-            or getattr(storage, "_bucket_name", None)
-        )
-        if isinstance(bucket, str) and bucket:
-            try:
-                from minio.commonconfig import CopySource  # type: ignore
-
-                storage.makedirs(os.path.dirname(dst_path))
-                client.copy_object(bucket, dst_path, CopySource(bucket, src_path))
-                return True
-            except Exception as e:
-                logger.warning(f"[mirror][minio] copy_object failed ({src_path} -> {dst_path}): {e}")
-
-    # --- Generic backend copy ------------------------------------------------
     if hasattr(storage, "copy"):
         try:
             storage.makedirs(os.path.dirname(dst_path))
@@ -363,6 +345,106 @@ def _tidy(storage, files_dir: str, holds: Dict[str, Any], files: Dict[str, Any])
     mirror_common.tidy_copies(storage, files_dir, holds, files, _binary_copy_if_possible, "commit", "[mirror][delta]")
 
 
+_CHECKPOINT_EVERY = 10
+
+
+def _checkpoint_path(log_dir: str, version: int) -> str:
+    return os.path.join(log_dir, f"{_pad_version(version)}.checkpoint.parquet")
+
+
+def _write_checkpoint(storage, base: str, state: Dict[str, Any], version: int) -> None:
+    """Write the current Delta state as a standard Parquet checkpoint."""
+    add_type = pa.struct([
+        pa.field("path", pa.string()),
+        pa.field("partitionValues", pa.map_(pa.string(), pa.string())),
+        pa.field("size", pa.int64()),
+        pa.field("modificationTime", pa.int64()),
+        pa.field("dataChange", pa.bool_()),
+        pa.field("stats", pa.string()),
+        pa.field("tags", pa.map_(pa.string(), pa.string())),
+    ])
+    remove_type = pa.struct([
+        pa.field("path", pa.string()),
+        pa.field("deletionTimestamp", pa.int64()),
+        pa.field("dataChange", pa.bool_()),
+        pa.field("extendedFileMetadata", pa.bool_()),
+        pa.field("partitionValues", pa.map_(pa.string(), pa.string())),
+        pa.field("size", pa.int64()),
+    ])
+    metadata_type = pa.struct([
+        pa.field("id", pa.string()),
+        pa.field("name", pa.string()),
+        pa.field("description", pa.string()),
+        pa.field("format", pa.struct([
+            pa.field("provider", pa.string()),
+            pa.field("options", pa.map_(pa.string(), pa.string())),
+        ])),
+        pa.field("schemaString", pa.string()),
+        pa.field("partitionColumns", pa.list_(pa.string())),
+        pa.field("createdTime", pa.int64()),
+        pa.field("configuration", pa.map_(pa.string(), pa.string())),
+    ])
+    protocol_type = pa.struct([
+        pa.field("minReaderVersion", pa.int32()),
+        pa.field("minWriterVersion", pa.int32()),
+        pa.field("readerFeatures", pa.list_(pa.string())),
+        pa.field("writerFeatures", pa.list_(pa.string())),
+    ])
+    transaction_type = pa.struct([
+        pa.field("appId", pa.string()),
+        pa.field("version", pa.int64()),
+        pa.field("lastUpdated", pa.int64()),
+    ])
+    schema = pa.schema([
+        pa.field("add", add_type), pa.field("remove", remove_type),
+        pa.field("metaData", metadata_type), pa.field("protocol", protocol_type),
+        pa.field("txn", transaction_type),
+    ])
+    moment = _now_ms()
+    rows = [{
+        "protocol": state.get("protocol") or dict(_PROTOCOL),
+    }, {
+        "metaData": {
+            "id": state["id"],
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": state.get("schema") or "",
+            "partitionColumns": [],
+            "createdTime": int(state.get("created") or moment),
+            "configuration": dict(_CONFIGURATION),
+        },
+    }]
+    for name, record in (state.get("files") or {}).items():
+        rows_count = int(record[1])
+        add = {
+            "path": f"files/{name}",
+            "partitionValues": {},
+            "size": int(record[0]),
+            "modificationTime": moment,
+            "dataChange": True,
+            "tags": {},
+        }
+        if rows_count >= 0:
+            add["stats"] = json.dumps({"numRecords": rows_count}, separators=(",", ":"))
+        rows.append({"add": add})
+
+    buffer = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), buffer, compression="snappy")
+    mirror_common.put_whole(storage, _checkpoint_path(os.path.join(base, "_delta_log"), version),
+                            buffer.getvalue())
+
+
+def _checkpoint_if_due(storage, base: str, state: Dict[str, Any]) -> None:
+    version = int(state.get("version", -1))
+    if version <= 0 or version % _CHECKPOINT_EVERY:
+        return
+    path = _checkpoint_path(os.path.join(base, "_delta_log"), version)
+    if storage.exists(path):
+        return
+    _write_checkpoint(storage, base, state, version)
+    state["checkpoint_version"] = version
+    mirror_common.write_state(storage, base, state)
+
+
 def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> None:
     """
     Bring the Delta mirror of *table_name* to *simple_snapshot*: one commit
@@ -436,6 +518,7 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
         if mirror_common.record_snapshot(state, snapshot_version) or taken.learned:
             state.update(shapes=taken.shapes, files=holds, left_out=left)
             mirror_common.write_state(storage, base, state)
+        _checkpoint_if_due(storage, base, state)
         logger.info(f"[mirror][delta] '{table_name}': nothing changed since commit {state['version']}; no commit")
         return
 
@@ -545,6 +628,7 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
     )
     mirror_common.record_snapshot(state, snapshot_version)
     mirror_common.write_state(storage, base, state)
+    _checkpoint_if_due(storage, base, state)
 
     # After the commit: until it is in, the commit before it names them.
     for name in to_remove:

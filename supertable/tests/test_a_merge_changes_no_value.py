@@ -238,15 +238,13 @@ def test_a_file_without_a_row_counts_towards_the_bound_as_it_did(tmp_path, at):
     assert written == {0: [[0, 1, 2]], 1: [[0], [1, 2]], 3: [[0, 1, 2]]}[at]
 
 
-def test_one_file_alone_is_written_again_when_nothing_disagreed(tmp_path):
-    """As before: an explicit compaction of one small file rewrites it.  A
-    file is left as it is only for want of a like, among files that
-    disagreed."""
+def test_one_file_alone_is_left_unchanged_when_nothing_disagreed(tmp_path):
+    """A one-file small-file merge cannot reduce the file count."""
     table = _Table(tmp_path, [_file(1, pl.Int64, 1)])
 
     considered, rows, new, sunset = table.merge()
 
-    assert (considered, rows, len(new)) == (1, 1, 1)
+    assert (considered, rows, len(new)) == (0, 0, 0)
 
 
 # ---------------------------------------------------------------------------

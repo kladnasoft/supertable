@@ -11,12 +11,12 @@ This package exposes the **drain side** as pure functions that an
 external service (yours) calls from its own scheduling. The SDK does
 not spawn background threads or run loops on its own; it just answers
 "what is drainable?" and "give me this partition's contents (and
-delete it)".
+acknowledge it after persistence)".
 
 Typical drain orchestration::
 
     from supertable.monitoring import (
-        list_drainable_partitions, drain_partition,
+        list_drainable_partitions, drain_partition, acknowledge_monitoring_drain,
     )
 
     for part in list_drainable_partitions(catalog, organization="acme"):
@@ -30,6 +30,12 @@ Typical drain orchestration::
         #   plans  -> __reads__
         #   writes -> __writes__
         #   mcp    -> __mcp__
+        acknowledge_monitoring_drain(
+            catalog,
+            organization=part.organization,
+            monitor_type=part.monitor_type,
+            date=part.date,
+        )
 
 Read the live tail (e.g. for a "recent N" UI)::
 
@@ -45,6 +51,7 @@ from supertable.monitoring.partitions import (
     MONITORING_SINK_TABLE_FOR,
     MONITORING_SINK_TABLES,
     MonitorPartition,
+    acknowledge_monitoring_drain,
     drain_partition,
     iter_partition_chunks,
     list_drainable_partitions,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -12,6 +13,9 @@ from supertable.config.defaults import logger
 from supertable.storage.storage_factory import get_storage
 from supertable.redis_catalog import RedisCatalog
 from supertable.rbac.access_control import check_write_access, check_meta_access
+from supertable.errors import LockLostError
+from supertable.locking.redis_lock import RedisLocking
+from supertable.storage.storage_interface import before_change
 from supertable import redis_keys as RK
 
 
@@ -84,6 +88,8 @@ class Staging:
 
         self.storage = get_storage()
         self.catalog = RedisCatalog()
+        self._stage_locker = getattr(self.catalog, "_locker", None) or RedisLocking(self.catalog.r)
+        self._stage_local = threading.local()
 
         # Validate supertable existence
         if not self.catalog.root_exists(self.organization, self.super_name):
@@ -187,28 +193,37 @@ class Staging:
                 "Call .open(staging_name) first."
             )
 
+    def _assert_stage_lock(self) -> None:
+        local = getattr(self, "_stage_local", None)
+        if local is None:
+            return
+        held = getattr(local, "held", None)
+        if held is None:
+            raise RuntimeError("Stage mutation attempted without its lease")
+        key, token = held
+        if not self._stage_locker.is_held(key, token):
+            raise LockLostError(self.organization, self.super_name, self.staging_name)
+
     def _with_lock(self, fn):
         self._require_stage_mode()
         lock_key = RK.lock_stage(self.organization, self.super_name, self.staging_name)
         token = uuid.uuid4().hex
-
-        # Acquire lock (30s TTL)
-        acquired = self.catalog.r.set(lock_key, token, nx=True, ex=30)
+        acquired = self._stage_locker.acquire(
+            lock_key, ttl_s=30, timeout_s=0, token=token,
+        )
         if not acquired:
             raise RuntimeError(f"Stage {self.staging_name} is currently locked by another process.")
 
+        self._stage_local.held = (lock_key, token)
+        claimed = before_change.set(self._assert_stage_lock)
         try:
-            return fn()
+            result = fn()
+            self._assert_stage_lock()
+            return result
         finally:
-            # Release lock via Lua script
-            lua = """
-            if redis.call("get", KEYS[1]) == ARGV[1] then
-                return redis.call("del", KEYS[1])
-            else
-                return 0
-            end
-            """
-            self.catalog.r.eval(lua, 1, lock_key, token)
+            before_change.reset(claimed)
+            self._stage_local.held = None
+            self._stage_locker.release(lock_key, token)
 
     def _init_stage(self) -> None:
         self._require_stage_mode()
@@ -253,7 +268,9 @@ class Staging:
             file_name = f"{clean_name}_{ts_ns}.parquet"
             file_path = os.path.join(self.stage_dir, file_name)
 
+            self._assert_stage_lock()
             self.storage.write_parquet(arrow_table, file_path)
+            self._assert_stage_lock()
 
             current_index = self.storage.read_json(self.files_index_path) or []
             current_index.append(
@@ -261,6 +278,7 @@ class Staging:
                  "source": source, "duration_ms": round(duration_ms) if duration_ms else None,
                  "pipe_name": pipe_name or None, "pipe_id": pipe_id or None, "status": "ok"}
             )
+            self._assert_stage_lock()
             self.storage.write_json(self.files_index_path, current_index)
 
             logger.info(f"[staging] saved {file_name} and updated index at {self.files_index_path}")
@@ -323,6 +341,7 @@ class Staging:
                 self.storage.delete(self.files_index_path)
 
             # Storage is provably gone — only now drop the Redis meta.
+            self._assert_stage_lock()
             self.catalog.delete_staging_meta(
                 self.organization,
                 self.super_name,

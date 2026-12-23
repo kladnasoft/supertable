@@ -15,7 +15,7 @@ from botocore.exceptions import ClientError
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from supertable.storage.storage_interface import StorageInterface, _logical_object_key, json_text
+from supertable.storage.storage_interface import StorageInterface, StorageRangeReader, _logical_object_key, json_text
 
 
 class S3Storage(StorageInterface):
@@ -650,22 +650,18 @@ class S3Storage(StorageInterface):
                    )
 
     def read_parquet(self, path: str, columns: Optional[List[str]] = None) -> pa.Table:
-        path = self._with_base(path)
         self._ensure_bucket_region()
         try:
-            data = self._get_object_safe(path)
+            with pq.ParquetFile(StorageRangeReader(self, path)) as parquet:
+                proj = self._project_columns(parquet.schema_arrow.names, columns)
+                return parquet.read(columns=proj) if proj else parquet.read()
         except ClientError as e:
             code = e.response.get("Error", {}).get("Code")
             if code in ("NoSuchKey", "404"):
                 raise FileNotFoundError(f"Parquet file not found: {path}") from e
             raise
-        try:
-            buf = io.BytesIO(data)
-            proj = None
-            if columns:
-                proj = self._project_columns(pq.read_schema(buf).names, columns)
-                buf.seek(0)
-            return pq.read_table(buf, columns=proj) if proj else pq.read_table(buf)
+        except FileNotFoundError:
+            raise
         except Exception as e:
             raise RuntimeError(f"Failed to read Parquet at '{path}': {e}")
 
@@ -689,6 +685,32 @@ class S3Storage(StorageInterface):
             if code in ("NoSuchKey", "404"):
                 raise FileNotFoundError(f"File not found: {path}") from e
             raise
+
+    def read_range(self, path: str, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative")
+        if length == 0:
+            return b""
+        path = self._with_base(path)
+        self._ensure_bucket_region()
+        try:
+            response = self._call(
+                "get_object", Bucket=self.bucket_name, Key=path,
+                Range=f"bytes={offset}-{offset + length - 1}",
+            )
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code")
+            if code in ("NoSuchKey", "404"):
+                raise FileNotFoundError(f"File not found: {path}") from e
+            raise
+        body = response["Body"]
+        try:
+            data = body.read()
+        finally:
+            body.close()
+        if len(data) != length:
+            raise IOError(f"Short ranged read at {path}: expected {length}, got {len(data)}")
+        return data
 
     def write_text(self, path: str, text: str, encoding: str = "utf-8") -> None:
         self.write_bytes(path, text.encode(encoding))

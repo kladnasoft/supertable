@@ -27,13 +27,13 @@ When missing, the logger adds `recorded_at=time.time()` and `instance_id="<hostn
 
 ## 2. Queue and lifetime behavior
 
-`SUPERTABLE_MONITORING_ENABLED=true` by default. When false, the factory returns `NullMonitoringLogger`, whose `log_metric` only increments `total_received` and does not ship the payload. `SUPERTABLE_MONITOR_CACHE_MAX=256` limits cached loggers, keyed by organization and metric type. Reusing a cache key reuses the first logger and its Redis connector. Cache eviction removes the oldest inserted entry and signals its worker to stop without a final drain.
+`SUPERTABLE_MONITORING_ENABLED=true` by default. When false, the factory returns `NullMonitoringLogger`, whose `log_metric` only increments `total_received` and does not ship the payload. `SUPERTABLE_MONITOR_CACHE_MAX=256` limits cached loggers, keyed by organization and metric type. Reusing a cache key reuses the first logger and its Redis connector and marks it most recently used. Cache eviction removes the least-recently-used entry, requests a two-second flush, and then signals its worker to stop.
 
-An active logger has a daemon worker and a queue of 10,000 payloads. `log_metric` enqueues without blocking; a full queue drops the new metric. The worker sends batches of up to 200 and gathers additional items for up to 50 ms. It attempts a Redis pipeline first, then attempts individual sends if the pipeline raises. Partial pipeline success followed by retries can duplicate entries. Failed individual sends are dropped.
+An active logger has a daemon worker and a queue of 10,000 payloads. `log_metric` enqueues without blocking; a full queue drops the new metric. The worker sends batches of up to 200 and gathers additional items for up to 50 ms. It attempts a Redis pipeline first, then attempts individual sends if the pipeline raises. Every enqueue receives a private `_monitor_id`; Redis scripts use its expiring dedup key so ambiguous or partial retries do not append duplicates. The private ID is removed from the JSON payload. Failed individual sends are dropped.
 
 If no Redis connector is available, shipping falls back to a debug log and counts the metric as processed. `total_processed` therefore does not always mean Redis persistence. Queue statistics are available through `queue_stats`, guarded by `queue_stats_lock`: `total_received`, `total_processed`, `total_dropped`, and `current_size`. `current_batch` exposes the batch being shipped.
 
-`request_flush(timeout_s=2.0)` drains at most one batch under the shipping lock. Its timeout bounds draining after acquiring that lock, not all waiting or Redis I/O. Context-manager exit also attempts one batch; it does not stop the cached worker or guarantee an empty queue. Metric delivery is best effort and does not determine whether a table operation succeeds.
+`request_flush(timeout_s=2.0)` drains at most one batch under the shipping lock. Waiting for the lock is bounded by the timeout; Redis I/O is separately bounded by `SUPERTABLE_REDIS_TIMEOUT`. Context-manager exit also attempts one batch; it does not stop the cached worker or guarantee an empty queue. Metric delivery does not determine whether a table operation succeeds.
 
 ## 3. Built-in metrics and recursion guards
 
@@ -60,7 +60,7 @@ With prefix `supertable`, the list key is:
 supertable:<organization>:monitor:<type>:doc:YYYY-MM-DD
 ```
 
-The date is UTC shipping time, not the event's `recorded_at` field. Each batch appends JSON records with `RPUSH` and sets absolute expiration to midnight UTC on the partition date plus seven days. Repeated writes do not extend a partition's lifetime beyond that date-based expiration. The seven-day lifetime is a module constant.
+The date is UTC shipping time, not the event's `recorded_at` field. Each batch appends JSON records through an idempotency script and sets absolute expiration to midnight UTC on the partition date plus seven days. Dedup markers use the same absolute expiration under `monitor:<type>:dedup:<date>:<monitor_id>`, outside partition-listing patterns. Repeated writes do not extend a partition's lifetime beyond that date-based expiration. The seven-day lifetime is a module constant.
 
 ```python
 from supertable import RedisCatalog
@@ -77,13 +77,13 @@ recent = read_recent(
 closed_days = list_drainable_partitions(catalog, organization="acme")
 ```
 
-`read_recent` is nondestructive and returns newest appended records first, visiting today and then older days. Ordering is based on list position and partition date, not payload timestamps. `limit` is capped at 1,000,000; `max_days_back` is clamped to 1–90. Nonpositive limits return an empty list. Malformed JSON and non-object entries are skipped.
+`read_recent` is nondestructive and returns newest appended records first, visiting today and then older days. Ordering is based on list position and partition date, not payload timestamps. `limit` is capped at 1,000,000; `max_days_back` is clamped to 1–90. Nonpositive limits return an empty list. Malformed JSON and non-object entries raise `ValueError` rather than silently omitting data.
 
 `list_drainable_partitions(catalog, *, organization, monitor_type=None)` returns sorted `MonitorPartition(organization, monitor_type, date)` records for existing date partitions strictly older than today. It does not return the current UTC day, future dates, or `:_drain` keys. An empty organization, invalid type, missing Redis client, or scan failure returns an empty list.
 
 ## 5. Drain a completed partition
 
-`drain_partition(catalog, *, organization, monitor_type, date)` attempts `RENAMENX` from the daily list to the same key with `:_drain` appended, reads that drain list in full, and deletes it before returning the parsed records. If a prior drain handle exists it reads that handle instead. A read failure leaves the handle; a delete failure can redeliver entries on a later call.
+`drain_partition(catalog, *, organization, monitor_type, date)` attempts `RENAMENX` from the daily list to the same key with `:_drain` appended and reads that drain list in full. By default it retains the handle after returning records. Persist them, then call `acknowledge_monitoring_drain(...)` to delete the handle and that date's dedup markers. `acknowledge=True` selects the legacy immediate-delete mode for callers that explicitly accept its crash window. Read/parse failures leave the handle intact for recovery.
 
 For a bounded in-memory read, use:
 
@@ -102,7 +102,7 @@ for rows in iter_partition_chunks(
 
 `completed_utc_date` is a selected past `YYYY-MM-DD` date; `persist_rows` is the caller's durable sink. `chunk_size` defaults to 10,000 and is clamped to 1–1,000,000. The iterator reads slices of a renamed list and deletes the handle only after full iteration. Closing it early or encountering a read failure leaves the handle for a retry, which starts at the beginning and can redeliver earlier chunks.
 
-Neither drain function validates that its supplied date is complete. Neither implements a destination commit or acknowledges successful archival. The whole-list helper can lose data between deleting Redis entries and saving its return value. The chunk helper can redeliver after partial persistence, and concurrent drainers can read the same handle. Callers must coordinate one drainer, make the destination idempotent, and include leftover drain handles in recovery: the ordinary partition-listing function does not discover them. No automatic archival, recovery scheduler, or exactly-once delivery is implemented here.
+Neither drain function validates that its supplied date is complete. The whole-list helper's default acknowledgment protocol prevents deletion before durable persistence. The chunk helper deletes after full iteration and can redeliver after partial persistence. Concurrent drainers can read the same handle. Callers must coordinate one drainer, make destination writes idempotent, and include leftover drain handles in recovery: the ordinary partition-listing function does not discover them. No automatic archival scheduler is installed.
 
 ## 6. Start quality scheduling explicitly
 
@@ -114,7 +114,7 @@ from supertable.quality import start_scheduler
 from supertable.quality.config import DQConfig
 
 catalog = RedisCatalog()
-quality = DQConfig(catalog.r, "acme", "warehouse")
+quality = DQConfig(catalog.r, "acme", "warehouse", actor_role_name="superadmin")
 schedule = quality.get_schedule()
 schedule["enabled"] = True
 quality.set_schedule(schedule)
@@ -157,4 +157,4 @@ The first mode that runs can prevent subsequent modes from running during the sa
 
 Quick and deep checks execute as the built-in `superadmin` profiler role. They read schema and query the table, then update latest results, per-column results, anomalies, and attempted history records. Custom rules execute using their persisted `created_by_role`; rules lacking that field are skipped. Generated queries mark their plan source as `system`. Quality checks do not reject or roll back the ingest that triggered them.
 
-[quality/history.py](../supertable/quality/history.py) attempts to append history rows to the lake's `__data_quality__` table as `superadmin`. Rows include check type, score/status, counts, execution time, and JSON fields for anomalies, column statistics, and rule results. If that write fails, the scheduler calls `write_history_via_sql`; despite its name, that fallback prepends JSON to a Redis list and retains at most 1,000 entries. There is no implemented replay from that fallback list into the history table.
+[quality/history.py](../supertable/quality/history.py) attempts to append history rows to the lake's `__data_quality__` table as `superadmin`. Rows include check type, score/status, counts, execution time, and JSON fields for anomalies, column statistics, and rule results. If that write fails, the scheduler calls `write_history_via_sql`; despite its name, that fallback prepends JSON to a Redis list and retains at most 1,000 entries. `replay_history_fallback(organization, super_name)` moves them through a fixed recovery handle and writes native history with a stable `dq_id` upsert. It deletes the handle only after every row succeeds; failed and malformed rows remain for retry. Its `remaining` result counts all records retained on the source and recovery keys, including new arrivals left for the next pass. The quality scheduler invokes replay when fallback keys exist, and hosts can also call it explicitly during maintenance.

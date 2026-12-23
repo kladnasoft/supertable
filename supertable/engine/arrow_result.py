@@ -94,15 +94,12 @@ INSIDE A LIST, A STRUCT, A MAP
     than returned on a guess.
 
 A TYPE FOR A WHOLE COLUMN
-    ``materialize`` holds the whole result before it makes a frame, and
-    settles each column's type on all of its values: Int64 where every
-    value fits, the exact decimal otherwise.  It used to be handed batches
-    a stream had already cast, and a stream declares its types on its first
-    batch: a result whose first value past 2**63 lay in a later batch was an
-    error from ``execute`` and an answer when the rows came in another
-    order.  A consumer that reads batch by batch (``stream``) still has its
-    types from the first batch; it cannot have them from what it has not
-    read.
+    ``materialize`` converts ordinary batches as they arrive and the returned
+    frame holds the result's rows. Scale-zero decimals are first replayed from
+    anonymous IPC storage, so every value decides the column's one type: Int64
+    where every value fits, the exact decimal otherwise. A consumer that reads
+    batch by batch (``stream``) still has its types from the first batch; it
+    cannot have them from what it has not read.
 """
 
 from __future__ import annotations
@@ -558,19 +555,24 @@ def conform_column(column, target: pa.DataType, name: str = ""):
     return column.cast(target)
 
 
-def normalize_arrow_schema(schema: pa.Schema, *, for_pandas: bool = False):
+def normalize_arrow_schema(
+        schema: pa.Schema, *, for_pandas: bool = False, scale_zero_int64=None,
+):
     """Apply the type rule to a schema alone. Returns ``(schema, changed)``.
 
     Split out so the buffered and streamed paths cannot drift: a stream must
     declare its schema before it has seen any data, so it needs the rule
     without a table to apply it to, and every batch is then cast to what this
     returned. See :func:`normalize_arrow_types` for the rule itself.
+    ``scale_zero_int64`` carries materialize's whole-result decision per column;
+    ``None`` applies the ordinary schema-only rule.
     """
     fields, changed = [], False
-    for field in schema:
+    for position, field in enumerate(schema):
         target = field.type
         if pa.types.is_decimal(field.type):
-            if field.type.scale == 0:
+            if field.type.scale == 0 and (
+                    scale_zero_int64 is None or scale_zero_int64[position]):
                 target = pa.int64()
                 changed = True
             elif for_pandas:
@@ -587,7 +589,7 @@ def normalize_arrow_schema(schema: pa.Schema, *, for_pandas: bool = False):
 
 
 def normalize_arrow_types(table: pa.Table, *, for_pandas: bool = False,
-                          unsigned=()) -> pa.Table:
+                          unsigned=(), scale_zero_int64=None) -> pa.Table:
     """Cast columns whose Arrow type converts badly to the target frame.
 
     *unsigned* are the positions of the columns DuckDB typed UHUGEINT.  A
@@ -608,7 +610,9 @@ def normalize_arrow_types(table: pa.Table, *, for_pandas: bool = False,
     if table.num_columns == 0:
         return table
 
-    target_schema, changed = normalize_arrow_schema(table.schema, for_pandas=for_pandas)
+    target_schema, changed = normalize_arrow_schema(
+        table.schema, for_pandas=for_pandas, scale_zero_int64=scale_zero_int64,
+    )
     fields = list(target_schema)
     if not changed:
         return table
@@ -692,7 +696,8 @@ def deduplicate_column_names(table: pa.Table) -> pa.Table:
 
 
 def batches_to_polars(batches: List[pa.RecordBatch],
-                      schema: Optional[pa.Schema] = None, unsigned=(), unsigned_inside=()):
+                      schema: Optional[pa.Schema] = None, unsigned=(), unsigned_inside=(),
+                      _scale_zero_int64=None):
     """Assemble streamed batches into one polars frame.
 
     An empty result still needs its columns, which is why the schema is passed
@@ -710,13 +715,19 @@ def batches_to_polars(batches: List[pa.RecordBatch],
             return pl.DataFrame()
         _refuse_union_for_frame(schema)
         return _as_frame(deduplicate_column_names(
-            normalize_arrow_types(schema.empty_table(), for_pandas=False)))
+            normalize_arrow_types(
+                schema.empty_table(), for_pandas=False,
+                scale_zero_int64=_scale_zero_int64,
+            )))
     table = pa.Table.from_batches(batches, schema=schema)
     _refuse_union_for_frame(table.schema)
     # The numbers inside a column, before anything is made of the table:
     # ``normalize_arrow_types`` asks about the columns that are numbers.
     refuse_wide_numbers_inside(table, unsigned_inside)
-    table = normalize_arrow_types(table, for_pandas=False, unsigned=unsigned)
+    table = normalize_arrow_types(
+        table, for_pandas=False, unsigned=unsigned,
+        scale_zero_int64=_scale_zero_int64,
+    )
     return _as_frame(deduplicate_column_names(table))
 
 
@@ -747,17 +758,66 @@ def _as_frame(table: pa.Table):
         ) from None
 
 
+def _assemble_frames_incrementally(
+        batches, schema, unsigned, unsigned_inside, scale_zero_int64=None,
+):
+    frame = None
+    for batch in batches:
+        if schema is None:
+            schema = batch.schema
+        piece = batches_to_polars(
+            [batch], schema, unsigned=unsigned, unsigned_inside=unsigned_inside,
+            _scale_zero_int64=scale_zero_int64,
+        )
+        if frame is None:
+            frame = piece
+        else:
+            frame.vstack(piece, in_place=True)
+    if frame is None:
+        return batches_to_polars(
+            [], schema, unsigned=unsigned, unsigned_inside=unsigned_inside,
+            _scale_zero_int64=scale_zero_int64,
+        )
+    return frame
+
+
+def _materialize_with_decimal_replay(batches, schema, unsigned, unsigned_inside, positions):
+    """Spool raw batches to anonymous IPC storage while settling decimal casts."""
+    import tempfile
+    import pyarrow.compute as pc
+
+    fits_int64 = [True] * len(schema)
+    with tempfile.TemporaryFile() as spool:
+        with pa.ipc.new_stream(spool, schema) as writer:
+            for batch in batches:
+                for position in unsigned:
+                    refuse_unsigned_past_the_sign(
+                        batch.column(position), schema.names[position],
+                    )
+                refuse_wide_numbers_inside(batch, unsigned_inside)
+                for position in positions:
+                    column = batch.column(position)
+                    name = schema.names[position]
+                    refuse_more_digits_than_held(column, name)
+                    ends = pc.min_max(column).as_py()
+                    for value in (ends.get("min"), ends.get("max")):
+                        if value is not None and not -2 ** 63 <= value < 2 ** 63:
+                            fits_int64[position] = False
+                writer.write_batch(batch)
+        spool.seek(0)
+        reader = pa.ipc.open_stream(spool)
+        return _assemble_frames_incrementally(
+            reader, schema, unsigned, unsigned_inside, fits_int64,
+        )
+
+
 def materialize(handle):
-    """Drain a stream handle into a DataFrame, always closing it.
+    """Drain a stream into a DataFrame without retaining its Arrow batch list.
 
-    This is what makes ``execute`` a thin wrapper over ``stream`` rather than a
-    second implementation: there is one way to read, and buffering is just a
-    consumer that keeps everything.
-
-    A handle that can hand its batches over as the engine gave them
-    (``batches_as_read``) is asked for those, with the schema they have: each
-    column's type is then settled here on all of its values, and not on the
-    first batch as a stream has to settle it.
+    Scale-zero decimals require a whole-result decision: every value must fit
+    int64 before any batch casts to it. Those results are replayed from an
+    anonymous IPC temporary file; other results are converted one batch at a
+    time. The returned Polars frame still holds the result's own rows.
     """
     import polars as pl
 
@@ -770,13 +830,23 @@ def materialize(handle):
         inside = getattr(handle, "unsigned_inside", None)
         inside = tuple(inside) if isinstance(inside, (tuple, list)) else ()
         schema = getattr(handle, "schema_as_read", None)
-        if callable(as_read) and isinstance(schema, pa.Schema):
+        use_as_read = callable(as_read) and isinstance(schema, pa.Schema)
+        if not use_as_read:
+            schema = getattr(handle, "schema", None)
+        if isinstance(schema, pa.Schema):
             _refuse_union_for_frame(schema)
-            batches = list(as_read())
-            return batches_to_polars(batches, schema, unsigned=unsigned, unsigned_inside=inside)
-        batches = list(handle.batches())
-        return batches_to_polars(batches, getattr(handle, "schema", None), unsigned=unsigned,
-                                 unsigned_inside=inside)
+            refuse_types_no_result_holds(schema)
+        batches = as_read() if use_as_read else handle.batches()
+        if isinstance(schema, pa.Schema):
+            positions = tuple(
+                position for position, field in enumerate(schema)
+                if pa.types.is_decimal(field.type) and field.type.scale == 0
+            )
+            if positions:
+                return _materialize_with_decimal_replay(
+                    batches, schema, unsigned, inside, positions,
+                )
+        return _assemble_frames_incrementally(batches, schema, unsigned, inside)
     finally:
         handle.close()
 

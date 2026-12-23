@@ -275,21 +275,23 @@ class TestAChunkIsClosedOnItsDecodedSize:
         _, _, written, _ = compact_resources(
             snapshot={"resources": files}, data_dir=lake.data_dir,
             compression_level=1, table_config=config)
-        assert [w["rows"] for w in written] == [20_000, 20_000, 5000]
-        closed, remainder = written[:2], written[2]
+        assert [w["rows"] for w in written] == [20_000, 20_000]
+        closed = written
+        remainder = files[-1]  # The unchanged one-file remainder is not rewritten.
         for w in written:
-            assert w["file_size"] < _small_file_threshold(100_000), "small on disk, all three"
-        assert [_is_small_file(w, 100_000) for w in written] == [False, False, True]
+            assert w["file_size"] < _small_file_threshold(100_000)
+        assert [_is_small_file(w, 100_000) for w in written] == [False, False]
+        assert _is_small_file(remainder, 100_000) is True
         lake.reads.clear()
 
         considered, _, again, sunset = compact_resources(
-            snapshot={"resources": written}, data_dir=lake.data_dir,
+            snapshot={"resources": closed + [remainder]}, data_dir=lake.data_dir,
             compression_level=1, table_config=config)
 
-        assert lake.reads == [remainder["file"]], "the closed files are never opened"
-        assert sunset == {remainder["file"]}
-        assert considered == 1
-        assert sorted(_ids(closed + again)) == list(range(45_000))
+        assert set(lake.reads) <= {remainder["file"]}, "closed chunks are never reopened"
+        assert sunset == set()
+        assert considered == 0 and again == []
+        assert sorted(_ids(closed + [remainder])) == list(range(45_000))
         assert should_compact_small_files(closed * 100, config) is False
 
     def test_the_bound_counts_columns_as_well_as_rows(self, lake):
@@ -301,8 +303,8 @@ class TestAChunkIsClosedOnItsDecodedSize:
             snapshot={"resources": files}, data_dir=lake.data_dir,
             compression_level=1, table_config=SMALL_CHUNK)
 
-        assert rows == 2500
-        assert [w["rows"] for w in written] == [1000, 1000, 500]
+        assert rows == 2000  # The unchanged final 500-row file is retained.
+        assert [w["rows"] for w in written] == [1000, 1000]
 
     def test_stored_bytes_still_close_a_chunk_first_when_they_are_reached_first(self, lake):
         """Four files of 50 rows recorded at 6,000 stored bytes, in a table

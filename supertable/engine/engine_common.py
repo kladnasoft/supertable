@@ -1042,6 +1042,19 @@ def _struct_type_for_polars(inside: str, *, strict: bool) -> Optional[str]:
     return "STRUCT(" + ", ".join(fields) + ")"
 
 
+@lru_cache(maxsize=1)
+def _duckdb_supports_time_ns() -> bool:
+    """Probe the active engine; TIME_NS was added after the oldest supported release."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("SELECT CAST(NULL AS TIME_NS)")
+        return True
+    except duckdb.CatalogException:
+        return False
+    finally:
+        con.close()
+
+
 def duckdb_type_for_polars(polars_type: Optional[str], *, strict: bool = False) -> str:
     """Translate a declared polars type name into a DuckDB type.
 
@@ -1115,6 +1128,8 @@ def duckdb_type_for_polars(polars_type: Optional[str], *, strict: bool = False) 
         unit = re.search(r"time_unit\s*=\s*'(\w+)'", text)
         return "TIMESTAMP_NS" if unit and unit.group(1) == "ns" else "TIMESTAMP"
 
+    if base == "time":
+        return "TIME_NS" if _duckdb_supports_time_ns() else "TIME"
     if base in _DUCKDB_TYPE_BY_POLARS_BASE:
         return _DUCKDB_TYPE_BY_POLARS_BASE[base]
     return unknown()

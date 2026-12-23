@@ -24,7 +24,7 @@ assert storage.read_json("examples/run.json")["state"] == "ready"
 | `AZURE` | `AzureBlobStorage` | `supertable[azure]` | Blob endpoint/account, container, credentials, prefix |
 | `GCS` or `GCP` | `GCSStorage` | `supertable[gcp]` | Bucket, service-account credentials or default credentials, project, prefix |
 
-Unknown kinds raise `ValueError`. Missing provider dependencies raise an installation error. With no keyword arguments, the factory caches backend instances using backend and storage settings as the key. `reset_storage_cache()` clears that cache; it is also registered to run in forked children. Passing keyword arguments bypasses the cache and calls the backend constructor directly. Keyword arguments are constructor arguments, not environment-variable names.
+Unknown kinds raise `ValueError`. Missing provider dependencies raise an installation error. With no keyword arguments, the factory caches backend instances using backend and storage settings as the key. `reset_storage_cache()` clears that cache and registered module-level references, including Processing's backend slot; it is also registered to run in forked children. Passing keyword arguments bypasses the cache and calls the backend constructor directly. Keyword arguments are constructor arguments, not environment-variable names.
 
 ## Paths and physical layout
 
@@ -50,7 +50,7 @@ Object backends prepend `SUPERTABLE_PREFIX`, if set, to the logical path. For ex
 
 Before backend I/O, `_logical_object_key()` rejects NULs, absolute paths, URI/drive-qualified values, and any `..` segment on either separator. The configured base prefix is validated by the same rules, and `_without_base()` refuses a listed object outside that prefix. These are containment checks, not filename normalization performed after access.
 
-LOCAL storage resolves relative paths under the application home regardless of the process working directory. `LocalStorage.absolute_path()` requires the resolved real path to remain under the configured root, a root explicitly supplied through `allowed_roots`, or a directory in `SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES`; this rejects absolute paths outside those locations and symlink escapes. Every process that uses a LOCAL lake should configure the same `SUPERTABLE_HOME`. Tools that need a separate root can pass `LocalStorage(root=...)`. If a process falls back to the system temporary directory because its configured home is unwritable, it refuses relative LOCAL mutations. Restore files misplaced by an older process to the relative paths named in its snapshot under the intended root.
+LOCAL storage resolves relative paths under the application home regardless of the process working directory. In default application-home mode with no explicit allow-list, absolute caller paths remain accepted for compatibility. `LocalStorage.absolute_path()` otherwise requires the resolved path to remain under the configured root, a root explicitly supplied through `allowed_roots`, or a directory in `SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES`; this rejects absolute paths outside those locations, traversal, and symlink escapes. Atomic-replace mutations can retain a final symlink's name while containing its parent. Every process that uses a LOCAL lake should configure the same `SUPERTABLE_HOME`. Tools that need a separate root can pass `LocalStorage(root=...)`. If a process falls back to the system temporary directory because its configured home is unwritable, it refuses relative LOCAL mutations. Restore files misplaced by an older process to the relative paths named in its snapshot under the intended root.
 
 ## Common operations
 
@@ -58,7 +58,8 @@ LOCAL storage resolves relative paths under the application home regardless of t
 | --- | --- |
 | `read_json(path)`, `write_json(path, data)` | Load/store JSON; absent reads raise `FileNotFoundError`; empty or invalid JSON produces an error. Every backend stores the text of `storage_interface.json_text(data)`: one line, no indentation, text outside ASCII as itself. A reader parses that and an indented document written by an earlier release to the same value |
 | `read_bytes`, `write_bytes`, `read_text`, `write_text` | Read/store a complete payload; text defaults to UTF-8 |
-| `read_parquet(path, columns=None)` | Return a PyArrow table; optionally project columns |
+| `read_parquet(path, columns=None)` | Return a PyArrow table; optionally project columns using footer and ranged reads |
+| `read_range(path, offset, length)` | Read exactly a bounded byte range; backends without support raise `NotImplementedError` |
 | `write_parquet(table, path)` | Write a PyArrow table using `pyarrow.parquet.write_table` |
 | `exists(path)` | Filesystem existence locally; exact object existence remotely |
 | `size(path)` | File or object bytes; missing resources raise `FileNotFoundError` |
@@ -71,7 +72,7 @@ LOCAL storage resolves relative paths under the application home regardless of t
 
 Projection deliberately intersects requested names with available columns. If that intersection is empty, the implementation reads all columns. Passing `[]` also reads all columns. Callers needing strict schema validation must handle it before this method.
 
-The remote `read_parquet` implementations download the complete object into memory before applying the PyArrow projection. Their `write_parquet` implementations also construct an in-memory Parquet buffer. These adapter methods do not provide streaming range reads. Query engines can use a separate direct path or signed URL where supported.
+Remote `read_parquet` uses `StorageRangeReader` and each backend's `size()`/`read_range()` methods. PyArrow reads the footer and selected column chunks without downloading the complete object into the adapter. `write_parquet` still constructs an in-memory Parquet buffer. Explicit `read_bytes` remains a complete-payload operation.
 
 Remote listings remove the configured base prefix before returning paths. Their results are logical paths and can be passed back to `exists()`, read, write, or delete methods, which apply the prefix themselves. `_without_base()` performs this conversion and refuses an object outside the configured prefix. `delete_tree()` reconstructs logical descendant paths from the relative names in `get_directory_structure()`.
 

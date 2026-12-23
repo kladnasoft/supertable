@@ -45,6 +45,15 @@ def _to_jsonlines(events: List[Dict[str, Any]]) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def _spreadsheet_safe(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip(" \t\r")
+    if stripped.startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r")):
+        return "'" + value
+    return value
+
+
 def _to_csv(events: List[Dict[str, Any]]) -> bytes:
     if not events:
         return b""
@@ -53,7 +62,7 @@ def _to_csv(events: List[Dict[str, Any]]) -> bytes:
     writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for event in events:
-        writer.writerow(event)
+        writer.writerow({key: _spreadsheet_safe(value) for key, value in event.items()})
     return buf.getvalue().encode("utf-8")
 
 
@@ -144,42 +153,37 @@ def export_soc2_evidence(
         },
     }
 
-    spec = criteria_map.get(criteria, {"category": None, "actions": []})
+    spec = criteria_map.get(criteria)
+    if spec is None:
+        raise ValueError(f"Unsupported SOC 2 criterion: {criteria!r}")
+
     category_filter = spec.get("category")
-    action_filter_set = set(spec.get("actions", []))
-    multi_categories = set(spec.get("categories", []))
+    categories = set(spec.get("categories", []))
+    if not categories:
+        categories = {category_filter}
+    actions = set(spec.get("actions", [])) or {None}
 
     from supertable.audit.reader import query_audit_log
 
-    if multi_categories:
-        # Criteria spanning multiple categories: query each separately, merge
-        all_events: List[Dict[str, Any]] = []
-        seen_ids: set = set()
-        for cat in multi_categories:
-            cat_events = query_audit_log(
+    events: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    for category in categories:
+        for action in actions:
+            matches = query_audit_log(
                 organization,
                 start_ms=period_start_ms,
                 end_ms=period_end_ms,
-                category=cat,
+                category=category,
+                action=action,
                 limit=50000,
             )
-            for ev in cat_events:
-                eid = ev.get("event_id", "")
-                if eid not in seen_ids:
-                    seen_ids.add(eid)
-                    all_events.append(ev)
-        events = all_events
-    else:
-        events = query_audit_log(
-            organization,
-            start_ms=period_start_ms,
-            end_ms=period_end_ms,
-            category=category_filter,
-            limit=50000,
-        )
+            for event in matches:
+                event_id = event.get("event_id", "")
+                if event_id and event_id in seen_ids:
+                    continue
+                if event_id:
+                    seen_ids.add(event_id)
+                events.append(event)
 
-    # Apply action-level filtering if the criterion specifies specific actions
-    if action_filter_set:
-        events = [e for e in events if e.get("action", "") in action_filter_set]
-
+    events.sort(key=lambda event: int(event.get("timestamp_ms", 0) or 0), reverse=True)
     return export_events(events, output_format)

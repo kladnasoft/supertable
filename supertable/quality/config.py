@@ -163,6 +163,7 @@ class DQConfig:
         }
 
     def set_global_config(self, config: Dict[str, Any], updated_by: str = "") -> bool:
+        self._require_table_authority("*", "change global quality configuration")
         try:
             config["updated_by"] = updated_by
             config["updated_at"] = _now_iso()
@@ -184,6 +185,7 @@ class DQConfig:
         return None
 
     def set_table_config(self, table: str, config: Dict[str, Any], updated_by: str = "") -> bool:
+        self._require_table_authority(table, "change table quality configuration")
         try:
             config["updated_by"] = updated_by
             config["updated_at"] = _now_iso()
@@ -194,6 +196,7 @@ class DQConfig:
             return False
 
     def delete_table_config(self, table: str) -> bool:
+        self._require_table_authority(table, "delete table quality configuration")
         try:
             self.r.delete(self._key("config", table))
             return True
@@ -363,6 +366,7 @@ class DQConfig:
         }
 
     def set_schedule(self, schedule: Dict[str, Any]) -> bool:
+        self._require_table_authority("*", "change the global quality schedule")
         try:
             schedule["updated_at"] = _now_iso()
             self.r.set(self._key("schedule"), json.dumps(schedule, default=str))
@@ -391,6 +395,7 @@ class DQConfig:
         return None
 
     def set_table_schedule(self, table: str, schedule: Dict[str, Any]) -> bool:
+        self._require_table_authority(table, "change a table quality schedule")
         try:
             schedule["updated_at"] = _now_iso()
             self.r.set(self._key("schedule", table), json.dumps(schedule, default=str))
@@ -401,6 +406,7 @@ class DQConfig:
 
     def delete_table_schedule(self, table: str) -> bool:
         """Remove a per-table schedule override (reverts to global)."""
+        self._require_table_authority(table, "delete a table quality schedule")
         try:
             self.r.delete(self._key("schedule", table))
             return True

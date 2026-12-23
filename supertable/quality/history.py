@@ -35,8 +35,11 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+import redis
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+from supertable.quality.config import _dq_key
 
 logger = logging.getLogger(__name__)
 
@@ -88,13 +91,13 @@ def build_history_row(
             col_stats[col_name]["max"] = col_data.get("max")
 
     return {
-        "dq_id": str(uuid.uuid4()),
+        "dq_id": str(latest.get("dq_id") or uuid.uuid4()),
         "checked_at": latest.get("checked_at", _now_iso()),
         "table_name": table_name,
         "check_type": check_type,
         "quality_score": latest.get("quality_score", 0),
         "status": latest.get("status", "ok"),
-        "row_count": parsed.get("total", latest.get("row_count", 0)),
+        "row_count": parsed.get("total") or latest.get("row_count") or 0,
         "total_checks": latest.get("total_checks", 0),
         "passed": latest.get("passed", 0),
         "warnings": latest.get("warnings", 0),
@@ -114,6 +117,7 @@ def write_history(
     check_type: str,
     latest: Dict[str, Any],
     execution_ms: int = 0,
+    _record: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """
     Append a check result row to the __data_quality__ system table.
@@ -132,7 +136,9 @@ def write_history(
         return False
 
     try:
-        row = build_history_row(table_name, check_type, latest, execution_ms)
+        row = _record if _record is not None else build_history_row(
+            table_name, check_type, latest, execution_ms,
+        )
 
         # Build Polars DataFrame with explicit schema for type safety
         df = pl.DataFrame({
@@ -170,7 +176,7 @@ def write_history(
             role_name="superadmin",
             simple_name=HISTORY_TABLE,
             data=arrow_table,
-            overwrite_columns=[],  # append-only, no dedup
+            overwrite_columns=["dq_id"],  # idempotent replay of a stable history ID
             lineage={
                 "source_type": "dq_check",
                 "source_id": row["dq_id"],
@@ -239,3 +245,62 @@ def write_history_via_sql(
     except Exception as e:
         logger.warning(f"[dq-history] Redis history fallback failed for {table_name}: {e}")
         return False
+
+
+def replay_history_fallback(
+    org: str,
+    sup: str,
+    redis_client=None,
+) -> Dict[str, Any]:
+    """Replay the capped Redis history fallback without losing failed batches.
+
+    A fixed recovery handle makes interrupted work discoverable. New fallback
+    writes remain on the source key. The handle is deleted only after every row
+    has been written through the native history path, whose ``dq_id`` upsert
+    makes a retry idempotent. ``remaining`` is the retained backlog on both
+    keys, including rewritten rows whose handle could not yet be deleted.
+    """
+    result = {"success": False, "replayed": 0, "remaining": 0}
+    r = redis_client
+    source = _dq_key(org, sup, "history")
+    handle = _dq_key(org, sup, "history_replay")
+    try:
+        if r is None:
+            from supertable.redis_connector import create_redis_client
+            r = create_redis_client()
+        try:
+            r.renamenx(source, handle)
+        except redis.ResponseError:
+            pass
+        raw_rows = r.lrange(handle, 0, -1)
+
+        for raw in raw_rows:
+            row = json.loads(raw)
+            if not isinstance(row, dict) or not row.get("dq_id"):
+                raise ValueError("Malformed quality-history fallback record")
+            written = write_history(
+                org,
+                sup,
+                str(row.get("table_name") or ""),
+                str(row.get("check_type") or "custom"),
+                {},
+                _record=row,
+            )
+            if not written:
+                raise RuntimeError("native quality-history write failed")
+            result["replayed"] += 1
+
+        r.delete(handle)
+        result["success"] = True
+    except Exception as error:
+        logger.warning(f"[dq-history] fallback replay failed for {org}/{sup}: {error}")
+        result["error"] = str(error)
+    finally:
+        try:
+            if r is not None:
+                result["remaining"] = int(r.llen(source)) + int(r.llen(handle))
+        except Exception as error:
+            logger.warning(f"[dq-history] retained backlog count failed for {org}/{sup}: {error}")
+            result["success"] = False
+            result.setdefault("error", "could not count retained quality-history records")
+    return result

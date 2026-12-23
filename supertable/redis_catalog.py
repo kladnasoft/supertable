@@ -25,6 +25,7 @@ from supertable.locking.redis_lock import RedisLocking
 from supertable.rbac.permissions import RoleType as _RoleType
 from supertable import redis_keys as RK
 from supertable.storage.storage_interface import before_change
+from supertable.utils.spark_clusters import spark_cluster_accepts
 
 
 def _role_error(error):
@@ -1300,68 +1301,98 @@ redis.call('HSET', key, 'last_updated_ms', now)
 return v
 """
 
-    # ARGV layout:
-    #   ARGV[1] role_id
-    #   ARGV[2] now_ms (string)
-    #   ARGV[3] role_name_lower (or "")
-    #   ARGV[4] user_doc_key_prefix  (e.g. "supertable:{org}:lakes:{sup}:rbac:users:doc:")
-    # KEYS layout:
-    #   KEYS[1] role_doc_key
-    #   KEYS[2] role_index_key
-    #   KEYS[3] role_type_index_key
-    #   KEYS[4] role_meta_key
-    #   KEYS[5] user_index_key
-    #   KEYS[6] rolename_to_id_key
-    # Update a role document and, if the update changes its type, move it
-    # between the per-type index sets in the same atomic step.
-    #
-    # In Lua rather than a pipeline because the OLD type has to be read to know
-    # which index set to leave, and reading it from Python first opens a window:
-    # a concurrent type change between the read and the write would make the
-    # SREM target the wrong set, leaving the role listed under a type it no
-    # longer has. Reading it inside the script closes that window.
-    #
-    # KEYS[1] role doc, KEYS[2] role meta
-    # ARGV[1] role_id, ARGV[2] now_ms, ARGV[3] type-index key prefix,
-    # ARGV[4] new type ('' when this update does not touch the type),
-    # ARGV[5..] flattened field/value pairs for the document
-    _LUA_RBAC_UPDATE_ROLE = """
-local role_id      = ARGV[1]
-local now_ms       = ARGV[2]
-local type_prefix  = ARGV[3]
-local new_type     = ARGV[4]
-
-if redis.call('EXISTS', KEYS[1]) == 0 then
-    return 0
+    _LUA_RBAC_CREATE_ROLE = """
+local role_id = ARGV[1]
+local now_ms = ARGV[2]
+local role_name = ARGV[3]
+local role_type = ARGV[4]
+local type_prefix = ARGV[5]
+if role_name ~= '' then
+    local owner = redis.call('HGET', KEYS[3], role_name)
+    if owner and owner ~= role_id then return -2 end
 end
+if role_type == 'superadmin' then
+    for _, owner in ipairs(redis.call('SMEMBERS', KEYS[5])) do
+        if owner ~= role_id then return -3 end
+    end
+end
+local old_name = redis.call('HGET', KEYS[1], 'role_name') or ''
+local old_type = (redis.call('HGET', KEYS[1], 'role') or ''):lower()
+for i = 6, #ARGV, 2 do
+    redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+end
+redis.call('SADD', KEYS[2], role_id)
+if role_type ~= '' then redis.call('SADD', KEYS[6], role_id) end
+if old_type ~= '' and old_type ~= role_type then
+    redis.call('SREM', type_prefix .. old_type, role_id)
+end
+if role_name ~= '' then redis.call('HSET', KEYS[3], role_name, role_id) end
+if old_name ~= '' and old_name:lower() ~= role_name then
+    if redis.call('HGET', KEYS[3], old_name:lower()) == role_id then
+        redis.call('HDEL', KEYS[3], old_name:lower())
+    end
+end
+redis.call('HINCRBY', KEYS[4], 'version', 1)
+redis.call('HSET', KEYS[4], 'last_updated_ms', now_ms)
+return 1
+"""
 
-local old_type = redis.call('HGET', KEYS[1], 'role')
-if not old_type then old_type = '' end
-
-for i = 5, #ARGV, 2 do
+    _LUA_RBAC_UPDATE_ROLE = """
+local role_id = ARGV[1]
+local now_ms = ARGV[2]
+local type_prefix = ARGV[3]
+local new_type = ARGV[4]
+local rename = ARGV[5]
+local new_name = ARGV[6]
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local old_type = (redis.call('HGET', KEYS[1], 'role') or ''):lower()
+local old_name = redis.call('HGET', KEYS[1], 'role_name') or ''
+if old_type ~= 'superadmin' and new_type == 'superadmin' then return -6 end
+if old_type == 'superadmin' then
+    if new_type ~= '' and new_type ~= old_type then return -4 end
+    if rename == '1' and new_name ~= 'superadmin' then return -5 end
+    for i = 7, #ARGV, 2 do
+        if ARGV[i] == 'enabled' then
+            local enabled = ARGV[i + 1]:lower()
+            if enabled == 'false' or enabled == '0' or enabled == '' then return -7 end
+        end
+    end
+end
+if rename == '1' and new_name ~= '' and new_name ~= old_name:lower() then
+    local owner = redis.call('HGET', KEYS[3], new_name)
+    if owner and owner ~= role_id then return -2 end
+end
+for i = 7, #ARGV, 2 do
     redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
 end
 redis.call('HSET', KEYS[1], 'modified_ms', now_ms)
-
 if new_type ~= '' and new_type ~= old_type then
-    if old_type ~= '' then
-        redis.call('SREM', type_prefix .. old_type, role_id)
-    end
+    if old_type ~= '' then redis.call('SREM', type_prefix .. old_type, role_id) end
     redis.call('SADD', type_prefix .. new_type, role_id)
 end
-
+if rename == '1' then
+    if new_name ~= '' then redis.call('HSET', KEYS[3], new_name, role_id) end
+    if old_name ~= '' and old_name:lower() ~= new_name then
+        if redis.call('HGET', KEYS[3], old_name:lower()) == role_id then
+            redis.call('HDEL', KEYS[3], old_name:lower())
+        end
+    end
+end
 redis.call('HINCRBY', KEYS[2], 'version', 1)
 redis.call('HSET', KEYS[2], 'last_updated_ms', now_ms)
 return 1
 """
 
     _LUA_RBAC_DELETE_ROLE = """
-local role_id              = ARGV[1]
-local now_ms               = ARGV[2]
-local role_name_lower      = ARGV[3]
-local user_doc_key_prefix  = ARGV[4]
-
-local user_ids = redis.call('SMEMBERS', KEYS[5])
+local role_id = ARGV[1]
+local now_ms = ARGV[2]
+local user_doc_key_prefix = ARGV[3]
+local type_prefix = ARGV[4]
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local role_type = (redis.call('HGET', KEYS[1], 'role') or ''):lower()
+if role_type == 'superadmin' then return -3 end
+local role_name = redis.call('HGET', KEYS[1], 'role_name') or ''
+local user_ids = redis.call('SMEMBERS', KEYS[4])
 for _, uid in ipairs(user_ids) do
     local ukey = user_doc_key_prefix .. uid
     local roles_json = redis.call('HGET', ukey, 'roles')
@@ -1371,11 +1402,7 @@ for _, uid in ipairs(user_ids) do
             local new_roles = {}
             local changed = false
             for _, r in ipairs(roles) do
-                if r == role_id then
-                    changed = true
-                else
-                    new_roles[#new_roles + 1] = r
-                end
+                if r == role_id then changed = true else new_roles[#new_roles + 1] = r end
             end
             if changed then
                 redis.call('HSET', ukey, 'roles', cjson.encode(new_roles))
@@ -1384,15 +1411,74 @@ for _, uid in ipairs(user_ids) do
         end
     end
 end
-
--- Clean up role_name → role_id mapping atomically
-if role_name_lower and role_name_lower ~= '' then
-    redis.call('HDEL', KEYS[6], role_name_lower)
+if role_name ~= '' and redis.call('HGET', KEYS[5], role_name:lower()) == role_id then
+    redis.call('HDEL', KEYS[5], role_name:lower())
 end
-
 redis.call('DEL', KEYS[1])
 redis.call('SREM', KEYS[2], role_id)
-redis.call('SREM', KEYS[3], role_id)
+if role_type ~= '' then redis.call('SREM', type_prefix .. role_type, role_id) end
+redis.call('HINCRBY', KEYS[3], 'version', 1)
+redis.call('HSET', KEYS[3], 'last_updated_ms', now_ms)
+return 1
+"""
+
+    _LUA_RBAC_CREATE_USER = """
+local user_id = ARGV[1]
+local now_ms = ARGV[2]
+local username = ARGV[3]
+local owner = redis.call('HGET', KEYS[3], username)
+if owner == user_id then return 2 end
+if owner then return -2 end
+if redis.call('EXISTS', KEYS[1]) == 1 then return -3 end
+for i = 4, #ARGV, 2 do
+    redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+end
+redis.call('SADD', KEYS[2], user_id)
+redis.call('HSET', KEYS[3], username, user_id)
+redis.call('HINCRBY', KEYS[4], 'version', 1)
+redis.call('HSET', KEYS[4], 'last_updated_ms', now_ms)
+return 1
+"""
+
+    _LUA_RBAC_UPDATE_USER = """
+local user_id = ARGV[1]
+local now_ms = ARGV[2]
+local rename = ARGV[3]
+local new_username = ARGV[4]
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local old_username = redis.call('HGET', KEYS[1], 'username') or ''
+if rename == '1' and new_username ~= old_username:lower() then
+    local owner = redis.call('HGET', KEYS[2], new_username)
+    if owner and owner ~= user_id then return -2 end
+end
+for i = 5, #ARGV, 2 do
+    redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+end
+redis.call('HSET', KEYS[1], 'modified_ms', now_ms)
+if rename == '1' then
+    redis.call('HSET', KEYS[2], new_username, user_id)
+    if old_username ~= '' and old_username:lower() ~= new_username then
+        if redis.call('HGET', KEYS[2], old_username:lower()) == user_id then
+            redis.call('HDEL', KEYS[2], old_username:lower())
+        end
+    end
+end
+redis.call('HINCRBY', KEYS[3], 'version', 1)
+redis.call('HSET', KEYS[3], 'last_updated_ms', now_ms)
+return 1
+"""
+
+    _LUA_RBAC_DELETE_USER = """
+local user_id = ARGV[1]
+local now_ms = ARGV[2]
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local username = redis.call('HGET', KEYS[1], 'username') or ''
+if username:lower() == 'superuser' then return -3 end
+if username ~= '' and redis.call('HGET', KEYS[3], username:lower()) == user_id then
+    redis.call('HDEL', KEYS[3], username:lower())
+end
+redis.call('DEL', KEYS[1])
+redis.call('SREM', KEYS[2], user_id)
 redis.call('HINCRBY', KEYS[4], 'version', 1)
 redis.call('HSET', KEYS[4], 'last_updated_ms', now_ms)
 return 1
@@ -1728,6 +1814,34 @@ return generation
             logger.error(f"[redis-catalog] get_root error: {e}")
             raise
 
+    def _update_json_cas(
+            self, key: str, default: Callable[[], Dict[str, Any]], update: Callable,
+            attempts: int = 16,
+    ):
+        """Apply one JSON-document mutation without losing concurrent updates."""
+        for attempt in range(attempts):
+            try:
+                with self.r.pipeline(transaction=True) as pipe:
+                    pipe.watch(key)
+                    raw = pipe.get(key)
+                    document = json.loads(raw) if raw else default()
+                    if not isinstance(document, dict):
+                        raise ValueError(f"Catalog document {key!r} is not a JSON object")
+                    updated, result = update(document)
+                    if updated is None:
+                        pipe.unwatch()
+                        return result
+                    pipe.multi()
+                    pipe.set(key, json.dumps(updated, default=str))
+                    pipe.execute()
+                    return result
+            except redis.exceptions.WatchError:
+                if attempt + 1 < attempts:
+                    time.sleep(0.001 * (attempt + 1))
+        raise RuntimeError(
+            f"Concurrent catalog update for {key!r} did not settle after {attempts} attempts"
+        )
+
     def update_root_flags(self, org: str, sup: str, flags: Dict[str, Any]) -> bool:
         """Merge *flags* into the existing meta:root JSON document.
 
@@ -1737,12 +1851,13 @@ return generation
         ``False``, which a caller ignoring the result took for success.
         """
         key = RK.meta_root(org, sup)
+        def update(document):
+            document.update(flags)
+            return document, True
         try:
-            raw = self.r.get(key)
-            doc = json.loads(raw) if raw else {"version": 0, "ts": _now_ms()}
-            doc.update(flags)
-            self.r.set(key, json.dumps(doc))
-            return True
+            return self._update_json_cas(
+                key, lambda: {"version": 0, "ts": _now_ms()}, update,
+            )
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] update_root_flags error: {e}")
             raise
@@ -2387,21 +2502,34 @@ return 0
             raise
 
     def enable_mirror(self, org: str, sup: str, fmt: str) -> List[str]:
-        cur = self.get_mirrors(org, sup)
         fu = str(getattr(fmt, "value", fmt)).upper()
         if fu not in ("DELTA", "ICEBERG", "PARQUET", "PARQUET_MANIFEST"):
-            return cur
-        if fu in cur:
-            return cur
-        return self.set_mirrors(org, sup, cur + [fu])
+            return self.get_mirrors(org, sup)
+
+        def update(document):
+            current = self._mirrors_from_raw(json.dumps(document))
+            if fu in current:
+                return None, current
+            current.append(fu)
+            return {"formats": current, "ts": _now_ms()}, current
+
+        return self._update_json_cas(
+            RK.meta_mirrors(org, sup), dict, update,
+        )
 
     def disable_mirror(self, org: str, sup: str, fmt: str) -> List[str]:
-        cur = self.get_mirrors(org, sup)
         fu = str(getattr(fmt, "value", fmt)).upper()
-        nxt = [x for x in cur if x != fu]
-        if nxt == cur:
-            return cur
-        return self.set_mirrors(org, sup, nxt)
+
+        def update(document):
+            current = self._mirrors_from_raw(json.dumps(document))
+            remaining = [item for item in current if item != fu]
+            if remaining == current:
+                return None, current
+            return {"formats": remaining, "ts": _now_ms()}, remaining
+
+        return self._update_json_cas(
+            RK.meta_mirrors(org, sup), dict, update,
+        )
 
     # ------------- User and Role Management (RBAC, UUID-based) ------------- #
 
@@ -2572,19 +2700,37 @@ return 0
                     f"There is exactly one per SuperTable and it is created at "
                     f"initialisation."
                 )
-        key = RK.rbac_role_doc(org, sup, role_id)
-        redis_data = {k: self._rbac_serialize(v) for k, v in role_data.items()}
-        pipe = self.r.pipeline()
-        pipe.hset(key, mapping=redis_data)
-        pipe.sadd(RK.rbac_role_index(org, sup), role_id)
-        role_type = role_data.get("role", "")
-        if role_type:
-            pipe.sadd(RK.rbac_role_type_index(org, sup, role_type), role_id)
-        role_name = role_data.get("role_name", "")
-        if role_name:
-            pipe.hset(RK.rbac_rolename_to_id(org, sup), role_name.lower(), role_id)
-        pipe.execute()
-        self._rbac_bump(RK.rbac_role_meta(org, sup))
+        role_type = str(role_data.get("role") or "").strip().lower()
+        role_name = str(role_data.get("role_name") or "")
+        role_data = dict(role_data)
+        if "role" in role_data:
+            role_data["role"] = role_type
+        args: List[str] = [
+            role_id,
+            str(_now_ms()),
+            role_name.lower(),
+            role_type,
+            RK.rbac_role_type_index_prefix(org, sup),
+        ]
+        for field, value in role_data.items():
+            args.extend((str(field), self._rbac_serialize(value)))
+        result = self._claim_script(self._LUA_RBAC_CREATE_ROLE)(
+            keys=[
+                RK.rbac_role_doc(org, sup, role_id),
+                RK.rbac_role_index(org, sup),
+                RK.rbac_rolename_to_id(org, sup),
+                RK.rbac_role_meta(org, sup),
+                RK.rbac_role_type_index(org, sup, RESERVED_ROLE_TYPE),
+                RK.rbac_role_type_index(org, sup, role_type or "unknown"),
+            ],
+            args=args,
+        )
+        if result == -2:
+            raise ValueError(f"Role name {role_name!r} is already taken")
+        if result == -3:
+            raise ValueError(f"A {RESERVED_ROLE_TYPE!r} role already exists")
+        if result != 1:
+            raise redis.ResponseError(f"Unexpected role-create reply: {result!r}")
 
     def rbac_update_role(self, org: str, sup: str, role_id: str, fields: Dict[str, Any]) -> None:
         """Update specific fields of an existing role in-place.
@@ -2675,20 +2821,35 @@ return 0
             str(_now_ms()),
             RK.rbac_role_type_index_prefix(org, sup),
             new_type,
+            "1" if "role_name" in fields else "0",
+            str(fields.get("role_name") or "").lower(),
         ]
         for field, value in fields.items():
             args.append(str(field))
             args.append(self._rbac_serialize(value))
 
-        result = self._rbac_update_role(
+        result = self._claim_script(self._LUA_RBAC_UPDATE_ROLE)(
             keys=[
                 RK.rbac_role_doc(org, sup, role_id),
                 RK.rbac_role_meta(org, sup),
+                RK.rbac_rolename_to_id(org, sup),
             ],
             args=args,
         )
-        if int(result or 0) != 1:
+        if result == -2:
+            raise ValueError(f"Role name {fields.get('role_name')!r} is already taken")
+        if result == -4:
+            raise ValueError("The superadmin role's type cannot be changed")
+        if result == -5:
+            raise ValueError("The superadmin role cannot be renamed")
+        if result == -6:
+            raise ValueError(f"Role type {RESERVED_ROLE_TYPE!r} is reserved")
+        if result == -7:
+            raise ValueError("The superadmin role cannot be disabled")
+        if result == 0:
             raise ValueError(f"Role {role_id} does not exist")
+        if result != 1:
+            raise redis.ResponseError(f"Unexpected role-update reply: {result!r}")
 
     def rbac_delete_role(self, org: str, sup: str, role_id: str) -> bool:
         """Atomically delete a role, strip from users, and clean name→id mapping.
@@ -2697,24 +2858,10 @@ return 0
         already did, but this is the write path a direct caller reaches, and
         the manager's check was skippable by importing the catalog.
         """
-        key = RK.rbac_role_doc(org, sup, role_id)
-        if not self.r.exists(key):
-            return False
-        if self._role_type_of(org, sup, role_id) == RESERVED_ROLE_TYPE:
-            raise ValueError("The superadmin role cannot be deleted.")
-        role_type = self.r.hget(key, "role") or ""
-        if isinstance(role_type, bytes):
-            role_type = role_type.decode("utf-8")
-        role_name = self.r.hget(key, "role_name") or ""
-        if isinstance(role_name, bytes):
-            role_name = role_name.decode("utf-8")
-        # The Lua script appends each user_id to this prefix.
-        user_doc_key_prefix = RK.rbac_user_doc_prefix(org, sup)
-        result = self._rbac_delete_role(
+        result = self._claim_script(self._LUA_RBAC_DELETE_ROLE)(
             keys=[
-                key,
+                RK.rbac_role_doc(org, sup, role_id),
                 RK.rbac_role_index(org, sup),
-                RK.rbac_role_type_index(org, sup, role_type),
                 RK.rbac_role_meta(org, sup),
                 RK.rbac_user_index(org, sup),
                 RK.rbac_rolename_to_id(org, sup),
@@ -2722,11 +2869,15 @@ return 0
             args=[
                 role_id,
                 str(_now_ms()),
-                role_name.lower() if role_name else "",
-                user_doc_key_prefix,
+                RK.rbac_user_doc_prefix(org, sup),
+                RK.rbac_role_type_index_prefix(org, sup),
             ],
         )
-        return int(result or 0) == 1
+        if result == -3:
+            raise ValueError("The superadmin role cannot be deleted.")
+        if result in (0, 1):
+            return result == 1
+        raise redis.ResponseError(f"Unexpected role-delete reply: {result!r}")
 
     def rbac_role_exists(self, org: str, sup: str, role_id: str) -> bool:
         return bool(self.r.exists(RK.rbac_role_doc(org, sup, role_id)))
@@ -2981,14 +3132,24 @@ return 0
         """
         username = user_data["username"]
         validate_username(username)
-        key = RK.rbac_user_doc(org, sup, user_id)
-        redis_data = {k: self._rbac_serialize(v) for k, v in user_data.items()}
-        pipe = self.r.pipeline()
-        pipe.hset(key, mapping=redis_data)
-        pipe.sadd(RK.rbac_user_index(org, sup), user_id)
-        pipe.hset(RK.rbac_username_to_id(org, sup), username.lower(), user_id)
-        pipe.execute()
-        self._rbac_bump(RK.rbac_user_meta(org, sup))
+        args: List[str] = [user_id, str(_now_ms()), username.lower()]
+        for field, value in user_data.items():
+            args.extend((str(field), self._rbac_serialize(value)))
+        result = self._claim_script(self._LUA_RBAC_CREATE_USER)(
+            keys=[
+                RK.rbac_user_doc(org, sup, user_id),
+                RK.rbac_user_index(org, sup),
+                RK.rbac_username_to_id(org, sup),
+                RK.rbac_user_meta(org, sup),
+            ],
+            args=args,
+        )
+        if result == -2:
+            raise ValueError(f"Username {username!r} is already taken")
+        if result == -3:
+            raise ValueError(f"User ID {user_id!r} is already taken")
+        if result not in (1, 2):
+            raise redis.ResponseError(f"Unexpected user-create reply: {result!r}")
 
     def rbac_update_user(self, org: str, sup: str, user_id: str, fields: Dict[str, Any]) -> None:
         """Update specific fields of an existing user in-place.
@@ -3000,44 +3161,50 @@ return 0
         """
         if "username" in fields:
             validate_username(fields.get("username", ""))
-        key = RK.rbac_user_doc(org, sup, user_id)
-        if not self.r.exists(key):
+        args: List[str] = [
+            user_id,
+            str(_now_ms()),
+            "1" if "username" in fields else "0",
+            str(fields.get("username") or "").lower(),
+        ]
+        for field, value in fields.items():
+            args.extend((str(field), self._rbac_serialize(value)))
+        result = self._claim_script(self._LUA_RBAC_UPDATE_USER)(
+            keys=[
+                RK.rbac_user_doc(org, sup, user_id),
+                RK.rbac_username_to_id(org, sup),
+                RK.rbac_user_meta(org, sup),
+            ],
+            args=args,
+        )
+        if result == -2:
+            raise ValueError(f"Username {fields.get('username')!r} is already taken")
+        if result == 0:
             raise ValueError(f"User {user_id} does not exist")
-        fields["modified_ms"] = str(_now_ms())
-        redis_data = {k: self._rbac_serialize(v) for k, v in fields.items()}
-        self.r.hset(key, mapping=redis_data)
-        self._rbac_bump(RK.rbac_user_meta(org, sup))
+        if result != 1:
+            raise redis.ResponseError(f"Unexpected user-update reply: {result!r}")
 
     def rbac_rename_user(self, org: str, sup: str, user_id: str, old_username: str, new_username: str) -> None:
-        """Atomically update the username → user_id mapping.
-
-        Validates ``new_username`` — this is the third write path that can
-        touch the username index, so it must enforce the same rule as
-        ``rbac_create_user`` and ``rbac_update_user``.
-        """
-        validate_username(new_username)
-        mapping_key = RK.rbac_username_to_id(org, sup)
-        pipe = self.r.pipeline()
-        pipe.hdel(mapping_key, old_username.lower())
-        pipe.hset(mapping_key, new_username.lower(), user_id)
-        pipe.execute()
+        """Atomically rename the document and its case-insensitive index."""
+        self.rbac_update_user(org, sup, user_id, {"username": new_username})
 
     def rbac_delete_user(self, org: str, sup: str, user_id: str) -> None:
         """Delete a user document and remove from all indexes."""
-        key = RK.rbac_user_doc(org, sup, user_id)
-        raw = self.r.hgetall(key)
-        if not raw:
+        result = self._claim_script(self._LUA_RBAC_DELETE_USER)(
+            keys=[
+                RK.rbac_user_doc(org, sup, user_id),
+                RK.rbac_user_index(org, sup),
+                RK.rbac_username_to_id(org, sup),
+                RK.rbac_user_meta(org, sup),
+            ],
+            args=[user_id, str(_now_ms())],
+        )
+        if result == -3:
+            raise ValueError("Superuser cannot be deleted")
+        if result == 0:
             raise ValueError(f"User {user_id} does not exist")
-        username = raw.get("username", "")
-        if isinstance(username, bytes):
-            username = username.decode("utf-8")
-        pipe = self.r.pipeline()
-        pipe.delete(key)
-        pipe.srem(RK.rbac_user_index(org, sup), user_id)
-        if username:
-            pipe.hdel(RK.rbac_username_to_id(org, sup), username.lower())
-        pipe.execute()
-        self._rbac_bump(RK.rbac_user_meta(org, sup))
+        if result != 1:
+            raise redis.ResponseError(f"Unexpected user-delete reply: {result!r}")
 
 
     def rbac_get_user_id_by_username(self, org: str, sup: str, username: str) -> Optional[str]:
@@ -3158,15 +3325,8 @@ return 0
             return False
 
     def validate_auth_token(self, org: str, token: str) -> bool:
-        """Validate a plaintext auth token."""
-        if not token:
-            return False
-        token_id = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        try:
-            return bool(self.r.hexists(RK.auth_tokens(org), token_id))
-        except redis.RedisError as e:
-            logger.error(f"[redis-catalog] validate_auth_token error: {e}")
-            return False
+        """Validate a plaintext token, including its enabled and expiry state."""
+        return self.validate_auth_token_full(org, token) is not None
 
     def validate_auth_token_full(self, org: str, token: str) -> Optional[Dict[str, Any]]:
         """Validate a plaintext auth token and return its metadata.
@@ -3192,15 +3352,31 @@ return 0
             return None
         if not isinstance(meta, dict):
             return None
-        # enabled flag — if missing, treat as enabled (back-compat)
-        if "enabled" in meta and not bool(meta.get("enabled")):
+        enabled = meta.get("enabled", True)
+        if isinstance(enabled, str):
+            normalized = enabled.strip().lower()
+            if normalized in ("true", "1"):
+                enabled = True
+            elif normalized in ("false", "0", ""):
+                enabled = False
+            else:
+                return None
+        elif not isinstance(enabled, bool):
             return None
-        # expiry — 0 / missing means "never expires"
+        if not enabled:
+            return None
+        # Expiry is absent/zero only when explicitly represented that way.
+        raw_expiry = meta.get("expires_ms", 0)
         try:
-            exp = int(meta.get("expires_ms") or 0)
-        except (TypeError, ValueError):
-            exp = 0
-        if exp and exp < _now_ms():
+            if isinstance(raw_expiry, bool):
+                return None
+            if raw_expiry is None or (isinstance(raw_expiry, str) and not raw_expiry.strip()):
+                exp = 0
+            else:
+                exp = int(raw_expiry)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if exp and exp <= _now_ms():
             return None
         return meta
 
@@ -4519,8 +4695,6 @@ return ARGV[1]
         4. Among the clusters that can take the job, pick one at **random** so
            load spreads evenly across the eligible fleet.
         """
-        from supertable.engine.spark_eligibility import spark_cluster_eligible
-
         clusters = self.list_spark_clusters(org)
         candidates = []
 
@@ -4528,9 +4702,9 @@ return ARGV[1]
             if force:
                 if not isinstance(c, dict) or c.get("status") != "active":
                     continue
-            elif not spark_cluster_eligible(c, job_bytes):
-                continue
-            candidates.append(c)
+                candidates.append(c)
+            elif spark_cluster_accepts(c, job_bytes):
+                candidates.append(c)
 
         if not candidates:
             return None
@@ -4670,7 +4844,6 @@ return ARGV[1]
         try:
             from supertable.engine.engine_config import normalize_memory_size
 
-            doc = self.get_engine_config(org) or {}
             # Whitelist recognised DuckDB fields only for this engine section.
             section = {
                 k: config[k]
@@ -4692,13 +4865,12 @@ return ARGV[1]
                     section["duckdb_external_cache_size"] = normalized_cache
                 else:
                     section.pop("duckdb_external_cache_size")
-            doc[engine] = section
-            doc["modified_ms"] = _now_ms()
-            self.r.set(
-                RK.engine_duckdb(org),
-                json.dumps(doc, default=str),
-            )
-            return True
+            def update(document):
+                document[engine] = section
+                document["modified_ms"] = _now_ms()
+                return document, True
+
+            return self._update_json_cas(RK.engine_duckdb(org), dict, update)
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] set_engine_config error: {e}")
             return False

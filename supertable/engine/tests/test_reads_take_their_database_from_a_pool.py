@@ -478,9 +478,9 @@ def test_a_setting_that_is_no_number_falls_back(monkeypatch, value, expected):
     assert engine_duckdb._setting_int("SUPERTABLE_NOT_A_SETTING", 9) == 9
 
 
-def test_the_defaults_are_a_pool_without_a_bound_and_five_minutes_idle():
+def test_the_defaults_are_a_bounded_pool_and_five_minutes_idle():
     assert real_settings.SUPERTABLE_DUCKDB_POOL_ENABLED is True
-    assert real_settings.SUPERTABLE_DUCKDB_POOL_MAX == 0
+    assert real_settings.SUPERTABLE_DUCKDB_POOL_MAX == 4
     assert real_settings.SUPERTABLE_DUCKDB_POOL_TTL_SEC == 300
 
 

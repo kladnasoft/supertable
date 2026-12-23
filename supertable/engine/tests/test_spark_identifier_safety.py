@@ -19,11 +19,10 @@ NAMES = [
     "with space",
     "árvíz",
     "select",
-    "",
     "__rowid__",
     "line\nbreak",
-    "nul\0name",
 ]
+INVALID_NAMES = ["", "nul\0name"]
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -31,7 +30,13 @@ def test_spark_identifier_escapes_the_whole_name(name):
     assert spark._spark_identifier(name) == "`" + name.replace("`", "``") + "`"
 
 
-@pytest.mark.parametrize("name", NAMES[:-2])
+@pytest.mark.parametrize("name", INVALID_NAMES)
+def test_empty_and_nul_identifiers_are_refused(name):
+    with pytest.raises(ValueError, match="non-empty and contain no NUL"):
+        spark._spark_identifier(name)
+
+
+@pytest.mark.parametrize("name", NAMES)
 def test_spark_identifier_round_trips_as_one_sql_name(name):
     rendered = spark._spark_identifier(name)
     statement = sqlglot.parse_one(f"SELECT {rendered} FROM source", read="spark")

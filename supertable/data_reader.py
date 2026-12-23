@@ -31,7 +31,7 @@ from supertable.processing import tombstone_parts
 from supertable.redis_catalog import RedisCatalog
 from supertable.system_query import classify_query, CommandKind, admit_row_predicate
 from supertable.utils.helper import fold_column_name
-from supertable.utils.diagnostic_redaction import redact_text
+from supertable.utils.diagnostic_redaction import redact_diagnostic, redact_text
 
 # The catalog as the library defines it.  The check that a query's tables exist
 # is made on one read of the catalog only where the catalog is this class
@@ -914,8 +914,8 @@ class DataReader:
             )
             status = Status.OK
         except Exception as e:
-            message = str(e)
-            logger.error(f"{log_prefix}Exception: {redact_text(e)}")
+            message = redact_diagnostic(str(e))
+            logger.error(f"{log_prefix}Exception: {message}")
             result_df = pl.DataFrame()
 
         # Extend plan + timings

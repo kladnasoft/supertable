@@ -52,20 +52,15 @@ def _is_excluded(path: str) -> bool:
 def _extract_org(request: Request) -> str:
     """Best-effort extraction of organization from request context.
 
-    Tries multiple sources in priority order:
-    1. request.state (set by session/auth middleware)
-    2. Query parameter
-    3. Global default from settings
+    Uses the authenticated request state, then the configured organization
+    for single-tenant deployments. Caller-controlled query parameters are
+    deliberately not tenant identity sources.
     """
     state = getattr(request, "state", None)
     if state:
         org = getattr(state, "session_org", None)
         if org:
             return str(org)
-
-    org = request.query_params.get("organization") or request.query_params.get("org")
-    if org:
-        return str(org).strip()
 
     try:
         from supertable.config.settings import settings
@@ -111,29 +106,45 @@ class AuditMiddleware(BaseHTTPMiddleware):
         elif status == 403:
             self._emit_authz_event(request, status, start_ms)
         elif status >= 500:
-            # Try to extract error detail from the response body
-            error_msg = ""
-            try:
-                body_chunks = []
-                async for chunk in response.body_iterator:
-                    body_chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
-                body_bytes = b"".join(body_chunks)
-                import json as _json
-                try:
-                    body_json = _json.loads(body_bytes)
-                    error_msg = str(body_json.get("detail", ""))[:500]
-                except (ValueError, AttributeError):
-                    error_msg = body_bytes[:500].decode("utf-8", errors="replace")
-
-                # Rebuild the response body iterator so the client still receives it
-                async def _replay():
-                    yield body_bytes
-                response.body_iterator = _replay()
-            except Exception:
-                pass
-            self._emit_error_event(request, status, error_msg, start_ms)
+            response.body_iterator = self._audit_error_body(
+                response.body_iterator, request, status, start_ms,
+            )
 
         return response
+
+    async def _audit_error_body(self, body_iterator, request: Request, status: int, start_ms: int):
+        captured = bytearray()
+        truncated = False
+        try:
+            async for chunk in body_iterator:
+                raw = chunk if isinstance(chunk, bytes) else (
+                    chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+                )
+                remaining = 500 - len(captured)
+                if remaining > 0:
+                    captured.extend(raw[:remaining])
+                if len(raw) > remaining:
+                    truncated = True
+                yield chunk
+        except BaseException as exc:
+            detail = captured.decode("utf-8", errors="replace")
+            if str(exc):
+                detail = f"{detail} {type(exc).__name__}: {exc}".strip()[:500]
+            self._emit_error_event(request, status, detail, start_ms)
+            raise
+
+        error_msg = ""
+        body_bytes = bytes(captured)
+        if not truncated:
+            import json as _json
+            try:
+                body_json = _json.loads(body_bytes)
+                error_msg = str(body_json.get("detail", ""))[:500]
+            except (ValueError, AttributeError):
+                error_msg = body_bytes.decode("utf-8", errors="replace")
+        else:
+            error_msg = body_bytes.decode("utf-8", errors="replace")
+        self._emit_error_event(request, status, error_msg, start_ms)
 
     def _emit_auth_event(self, request: Request, status: int, start_ms: int) -> None:
         """Emit authentication failure event."""

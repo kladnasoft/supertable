@@ -23,7 +23,7 @@ MirrorFormats.disable_with_lock(lake, "DELTA")
 
 `set_with_lock` replaces the complete list, while `enable_with_lock` and `disable_with_lock` modify one format. All return the resulting list. Names are uppercased, duplicates removed, and unknown names ignored. Pass string values, such as `"DELTA"` or `FormatMirror.DELTA.value`. Passing an empty list disables every format.
 
-The catalog stores `{"formats": [...], "ts": <milliseconds>}` at the lake's mirror key. Despite the method names, these configuration helpers do not acquire a lock or check a role. The enable/disable operations read and then replace the list, so concurrent updates can overwrite one another. These are trusted Python administration APIs.
+The catalog stores `{"formats": [...], "ts": <milliseconds>}` at the lake's mirror key. These configuration helpers do not acquire a lake lock or check a role. Enable/disable operations use bounded Redis `WATCH`/`MULTI` compare-and-swap transactions and retry conflicting updates against the latest document. These are trusted Python administration APIs.
 
 Setting a format only changes configuration. It does not copy existing tables immediately, schedule a background job, or remove files belonging to formats that have been disabled.
 
@@ -31,11 +31,11 @@ Setting a format only changes configuration. It does not copy existing tables im
 
 ## 2. Publication order
 
-After `DataWriter.write` publishes the native snapshot and catalog pointers, it calls `MirrorFormats.mirror_if_enabled` with the formats it read with the schema and table-name update. It retries an unavailable formats read. On a recovered commit that lost its lock, it acquires a new lock and refreshes outputs from the current snapshot. `DataWriter.compact` mirrors when it publishes a changed snapshot. The primary snapshot remains published if secondary-output synchronization fails, but the call raises `SecondaryOutputError` with `supertable_commit=CommitOutcome.PUBLISHED` and the snapshot path; it does not return an ordinary successful write result.
+After `DataWriter.write` publishes the native snapshot and catalog pointers, it calls `MirrorFormats.mirror_if_enabled` with the formats it read with the schema and table-name update. It retries an unavailable formats read. On a recovered commit that lost its lock, it acquires a new lock and refreshes outputs from the current snapshot. `DataWriter.compact` mirrors when it publishes a changed snapshot. The primary snapshot remains published if secondary-output synchronization fails, but the call raises `SecondaryOutputError` with `supertable_commit=CommitOutcome.PUBLISHED` and the snapshot path; it does not return an ordinary successful write result. The writer also exposes `DataWriter.last_output_status`, with `native="published"`, `secondary="failed"`, sanitized errors, and repair-record status, and atomically stores `_output_repair.json` in the table's storage root. A later successful output sync removes both repair markers. The native commit is not replayed merely because an output failed.
 
 The calls execute synchronously before the table write lock is released. The format writers run in the order Delta, Iceberg, Parquet, and versioned Parquet. Each configured writer is attempted after a format-specific failure, and the first captured error is raised after the remaining formats have been tried. `DataWriter` wraps that failure as `SecondaryOutputError`, records the failed outputs and a best-effort repair marker, and supports recovery from the published snapshot. The next viable refresh uses the current native snapshot. Delta and Iceberg write the difference between their records and the snapshot, as described in section 3.
 
-`DataWriter` hands `mirror_if_enabled` the Parquet footers of the files it wrote (`footers`), and `mirror_live` adds those of the files of live rows it makes. The Delta and the Iceberg mirror take a new file's columns from there; a file that comes without a footer (a snapshot handed over by an administrator, a file written by an earlier write that was not mirrored) is read for it.
+`DataWriter` hands `mirror_if_enabled` the Parquet footers of the files it wrote (`footers`), and `mirror_live` adds those of the files of live rows it makes. The Delta and the Iceberg mirror take a new file's columns from there; a file that comes without a footer (a snapshot handed over by an administrator, a file written by an earlier write that was not mirrored) is read for it. The shared storage footer reader uses bounded ranged reads on S3, MinIO, Azure, and GCS, with a whole-file compatibility fallback for custom backends without `read_range`.
 
 An administrator with a current snapshot dictionary can explicitly rebuild the legacy representations with the following call. Use `refresh_parquet_manifest` for versioned Parquet.
 
@@ -60,7 +60,7 @@ All paths below are relative to the storage backend root.
 | Iceberg standard writer | `<org>/<super>/iceberg/<table>/` | Copied `data/`; under `metadata/` the newest `v<version>.metadata.json` with its manifest list and manifest, those of the version before it, and `version-hint.text`; `latest.json`; `_mirror_state.json` |
 | Iceberg fallback | Same Iceberg location | `manifests/<20-digit-version>.json`, `metadata/<20-digit-version>.json`, `latest.json` |
 
-Data-copy helpers try storage copy operations and then byte reads/writes. Parquet and Delta additionally attempt a MinIO client-side `copy_object` call when that client shape is available. Destination names use the first eight hexadecimal characters of an MD5 of the source path plus its basename.
+Data-copy helpers use the backend's `copy()` operation and then byte reads/writes. MinIO copies therefore use `MinioStorage.copy()`, which is server-side and applies the configured base prefix to both logical keys; the mirror helpers no longer call the raw client themselves. Destination names use the first eight hexadecimal characters of an MD5 of the source path plus its basename.
 
 ### What a Delta or Iceberg mirror keeps of itself
 
@@ -139,7 +139,7 @@ Enabling Delta on an existing table writes commit 0 with every file the table ha
 
 The protocol declares `minReaderVersion=1` and `minWriterVersion=4`, or reader version 3 and writer version 7 with the features a `timestamp_ntz` column needs (section 3). The metadata contains an unpartitioned schema, a table ID, and configuration strings for change data feed and automatic optimization. Those strings do not cause this writer to run a change-data-feed pipeline or an optimizer. It writes no dedicated change-data-feed files. `add` and `remove` actions carry `dataChange: true`, also for the files a compaction rewrites without changing a row.
 
-An `add` gives the file's size and, as `stats`, its row count (`numRecords`), from the snapshot; a file whose row count the snapshot does not give is added without one. Files absent from the current resource set are physically removed after the commit that removes them is written. This removes data needed by older log versions; historical reads are not preserved. Checkpoint generation is not implemented, so a reader reads every commit of the log.
+An `add` gives the file's size and, as `stats`, its row count (`numRecords`), from the snapshot; a file whose row count the snapshot does not give is added without one. Files absent from the current resource set are physically removed after the commit that removes them is written. This removes data needed by older log versions; historical reads are not preserved. Every tenth commit also writes a Parquet checkpoint under `_delta_log/<20-digit-version>.checkpoint.parquet`, containing the current protocol, metadata, and file additions. Commit history is retained, and historical reads are still unavailable because files removed from the newest version are physically deleted.
 
 When the record and the log do not agree:
 

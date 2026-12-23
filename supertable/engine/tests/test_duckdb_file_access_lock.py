@@ -262,7 +262,9 @@ def test_what_the_engine_sets_per_query_can_still_be_set(lake):
 
 def test_the_connection_still_spills_and_builds_its_tables(lake):
     """A spill directory outside the home is on the list beside it, and the
-    deletion-vector cache's CREATE TABLE AS reads the lake as a view does."""
+    deletion-vector cache's CREATE TABLE AS reads the lake as a view does.
+    The 64 MB workload uses production runtime pragmas, which also reduce the
+    thread count selected on a large-CPU host."""
     spill = lake.tmp / "spill_elsewhere"
     con = _connection(lake, spill=spill)
     ec.lock_file_access(con, [lake.key])
@@ -270,7 +272,10 @@ def test_the_connection_still_spills_and_builds_its_tables(lake):
     con.execute(
         f"CREATE TABLE dv AS SELECT DISTINCT __rowid__ FROM read_parquet(['{lake.key}'])")
     assert con.execute("SELECT * FROM dv").fetchall() == [(1,)]
-    con.execute("PRAGMA memory_limit='64MB'")
+    ec.apply_runtime_pragmas(con, dataclasses.replace(
+        RUNTIME, duckdb_memory_limit="64MB", duckdb_threads=None,
+    ))
+    assert con.execute("SELECT current_setting('threads')").fetchone()[0] == 1
     assert con.execute(
         "SELECT count(*) FROM (SELECT range AS a, md5(range::varchar) AS b "
         "FROM range(1500000) ORDER BY b)").fetchone()[0] == 1500000

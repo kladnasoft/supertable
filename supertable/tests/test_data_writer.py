@@ -89,10 +89,16 @@ def sample_polars():
     return _polars_df({"id": [1, 2, 3], "value": ["a", "b", "c"]})
 
 
+def _catalog_mock():
+    cat = MagicMock(name="RedisCatalog")
+    cat.commit_leaf_and_bump_root.return_value = (1, 2)
+    return cat
+
+
 @pytest.fixture()
 def mock_catalog():
     """Pre-configured mock RedisCatalog."""
-    cat = MagicMock(name="RedisCatalog")
+    cat = _catalog_mock()
     cat.acquire_simple_lock.return_value = "lock-token-abc"
     cat.release_simple_lock.return_value = True
     cat.set_leaf_payload_cas.return_value = 1
@@ -164,7 +170,7 @@ class TestDataWriterInit:
 
         mock_st = MagicMock()
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         MockCat.return_value = mock_cat
@@ -377,7 +383,7 @@ class TestWriteHappyPath:
         # --- Setup ---
         mock_st = MagicMock(super_name="s1", organization="o1")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -427,7 +433,8 @@ class TestWriteHappyPath:
         mock_cat.acquire_simple_lock.assert_called_once()
         mock_cat.release_simple_lock.assert_called_once()
         mock_cat.commit_leaf_and_bump_root.assert_called_once()
-        mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        mock_cat.set_leaf_payload_cas.assert_not_called()
+        mock_cat.bump_root.assert_not_called()
         mock_simple.update.assert_called_once()
         mock_mon.log_metric.assert_called_once()
         MockMirror.mirror_if_enabled.assert_called_once()
@@ -449,7 +456,7 @@ class TestWriteHappyPath:
     ):
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -501,7 +508,7 @@ class TestWriteDeleteOnly:
     ):
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -550,7 +557,7 @@ class TestWriteDeleteOnly:
     ):
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -607,7 +614,7 @@ class TestWriteNewerThan:
         """When all rows are stale, write returns (cols, 0, 0, 0) without processing."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -655,7 +662,7 @@ class TestWriteNewerThan:
         """When some rows survive stale filtering, write continues to process."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -704,7 +711,7 @@ class TestWriteNewerThan:
         """newer_than filtering is only triggered if BOTH newer_than and overwrite_columns are set."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -750,7 +757,7 @@ class TestWriteLockLifecycle:
         """When acquire_simple_lock returns None, TimeoutError is raised."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = None  # Lock not acquired
@@ -781,7 +788,7 @@ class TestWriteLockLifecycle:
     ):
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -823,7 +830,7 @@ class TestWriteLockLifecycle:
         """Lock is always released in finally block, even if processing raises."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -863,7 +870,7 @@ class TestWriteLockLifecycle:
         """If lock was never acquired (token is None), release is never called."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = None
@@ -897,7 +904,7 @@ class TestWriteLockLifecycle:
         """Even if release_simple_lock raises, the exception is swallowed."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -928,7 +935,7 @@ class TestWriteLockLifecycle:
 # 7.  DataWriter.write — CAS Fallback
 # ====================================================================
 
-class TestWriteCASFallback:
+class TestWriteAtomicPayloadFallback:
 
     @patch(_PATCH_GET_MON_LOGGER)
     @patch(_PATCH_MIRROR)
@@ -939,22 +946,22 @@ class TestWriteCASFallback:
     @patch(_PATCH_POLARS_FROM_ARROW)
     @patch(_PATCH_REDIS_CATALOG)
     @patch(_PATCH_SUPER_TABLE)
-    def test_falls_back_to_set_leaf_path_cas_on_payload_error(
+    def test_retries_an_unstorable_payload_as_a_path_in_the_atomic_commit(
         self,
         MockST, MockCat, mock_from_arrow, mock_check_write,
         MockSimple, mock_find_overlap, mock_process, MockMirror, mock_get_mon,
     ):
-        """If set_leaf_payload_cas raises, write falls back to set_leaf_path_cas."""
+        """An unstorable payload never falls back to separate leaf and root writes."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
-        mock_cat.set_leaf_payload_cas.side_effect = Exception("no payload support")
-        mock_cat.commit_leaf_and_bump_root.return_value = (2, 3)
-        mock_cat.set_leaf_path_cas.return_value = 1
-        mock_cat.bump_root.return_value = 1
+        from supertable.redis_catalog import LeafPayloadNotStorable
+        mock_cat.commit_leaf_and_bump_root.side_effect = [
+            LeafPayloadNotStorable("no payload support"), (1, 2),
+        ]
         MockCat.return_value = mock_cat
 
         df = _polars_df({"id": [1]})
@@ -972,9 +979,11 @@ class TestWriteCASFallback:
         dw = DataWriter("s", "o")
         result = dw.write("admin", "tbl", _arrow_table({"id": [1]}), ["id"])
 
-        mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        assert mock_cat.commit_leaf_and_bump_root.call_count == 2
+        assert mock_cat.commit_leaf_and_bump_root.call_args_list[1].kwargs["path_only"] is True
         mock_cat.set_leaf_payload_cas.assert_not_called()
         mock_cat.set_leaf_path_cas.assert_not_called()
+        mock_cat.bump_root.assert_not_called()
         assert result is not None
 
 
@@ -1001,7 +1010,7 @@ class TestWriteMirroring:
         """MirrorFormats.mirror_if_enabled failure must not crash the write."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -1055,7 +1064,7 @@ class TestWriteMonitoring:
         """Monitoring enqueue happens AFTER finally block (lock release)."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -1111,7 +1120,7 @@ class TestWriteMonitoring:
         """Even if monitoring enqueue raises, write returns successfully."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -1152,7 +1161,7 @@ class TestWriteMonitoring:
         """If write fails before stats_payload is set, monitoring log_metric is skipped."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -1232,7 +1241,7 @@ class TestWriteAccessControl:
     ):
         mock_st = MagicMock(super_name="my_s", organization="my_o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -1286,7 +1295,7 @@ class TestWriteConversion:
         """If polars.from_arrow fails, the exception propagates before any lock."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         MockCat.return_value = mock_cat
@@ -1325,7 +1334,7 @@ class TestWriteSnapshotRead:
     ):
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -1372,7 +1381,7 @@ class TestWriteMonitoringPayload:
     ):
         mock_st = MagicMock(super_name="sup", organization="org")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -1454,7 +1463,7 @@ class TestWriteMonitoringPayload:
         Therefore log_metric must NOT be called."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -1501,7 +1510,7 @@ class TestWriteValidationErrors:
     ):
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         MockCat.return_value = mock_cat
@@ -1560,7 +1569,7 @@ class TestWriteUpdateIntegration:
         the DataFrame, and last_snapshot + last_snapshot_path."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 10
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -1610,7 +1619,7 @@ class TestWriteUpdateIntegration:
 # 16. DataWriter.write — bump_root called
 # ====================================================================
 
-class TestWriteBumpRoot:
+class TestWriteAtomicCommit:
 
     @patch(_PATCH_GET_MON_LOGGER)
     @patch(_PATCH_MIRROR)
@@ -1621,14 +1630,14 @@ class TestWriteBumpRoot:
     @patch(_PATCH_POLARS_FROM_ARROW)
     @patch(_PATCH_REDIS_CATALOG)
     @patch(_PATCH_SUPER_TABLE)
-    def test_bump_root_called_with_org_and_super(
+    def test_atomic_commit_called_with_org_and_super(
         self,
         MockST, MockCat, mock_from_arrow, mock_check_write,
         MockSimple, mock_find_overlap, mock_process, MockMirror, mock_get_mon,
     ):
         mock_st = MagicMock(super_name="mysup", organization="myorg")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -1652,9 +1661,10 @@ class TestWriteBumpRoot:
         dw.write("admin", "tbl", _arrow_table({"a": [1]}), ["a"])
 
         mock_cat.commit_leaf_and_bump_root.assert_called_once()
-        call_kwargs = mock_cat.commit_leaf_and_bump_root.call_args
-        assert call_kwargs[0][0] == "myorg"
-        assert call_kwargs[0][1] == "mysup"
+        call_args = mock_cat.commit_leaf_and_bump_root.call_args.args
+        assert call_args[0] == "myorg"
+        assert call_args[1] == "mysup"
+        mock_cat.bump_root.assert_not_called()
 
 
 # ====================================================================
@@ -1680,7 +1690,7 @@ class TestWriteEmptyDataFrame:
         """Writing an empty DataFrame with no overwrite_columns should succeed."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -1752,7 +1762,7 @@ class TestWriteReturnValue:
         """Verify the 4-tuple format: (total_columns, total_rows, inserted, deleted)."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -1817,7 +1827,7 @@ class TestWriteOverwriteResolution:
         pairs must drive the deleted-row count."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "t"
@@ -1870,7 +1880,7 @@ def _small_resources(n: int, *, size: int = 80 * 1024) -> List[Dict]:
 
 
 def _mk_compaction_catalog():
-    cat = MagicMock()
+    cat = _catalog_mock()
     cat.reserve_rowids.return_value = 0
     cat.get_table_config.return_value = None   # → default limits (100 / 16MB)
     cat.acquire_simple_lock.return_value = "t"
@@ -2162,7 +2172,7 @@ class TestLockFenceBeforeCommit:
         mock_st = MagicMock(super_name="s1", organization="o1")
         MockST.return_value = mock_st
 
-        mock_cat = MagicMock()
+        mock_cat = _catalog_mock()
         mock_cat.reserve_rowids.return_value = 0
         mock_cat.get_table_config.return_value = None
         mock_cat.acquire_simple_lock.return_value = "tok"
@@ -2200,11 +2210,10 @@ class TestLockFenceBeforeCommit:
         self, MockST, MockCat, mock_from_arrow, mock_check_write,
         MockSimple, mock_find_overlap, mock_process, MockMirror, mock_get_mon,
     ):
-        """verify_simple_lock() False => raise, and publish NOTHING.
+        """A lock refusal from the atomic script publishes nothing.
 
         The snapshot JSON may already be on storage, but it is unreferenced
-        garbage until the leaf moves — so the leaf write and the root bump
-        must both be skipped.
+        garbage until the leaf moves.
         """
         from supertable.errors import LockLostError
         from supertable.data_writer import DataWriter
@@ -2237,7 +2246,7 @@ class TestLockFenceBeforeCommit:
         self, MockST, MockCat, mock_from_arrow, mock_check_write,
         MockSimple, mock_find_overlap, mock_process, MockMirror, mock_get_mon,
     ):
-        """verify_simple_lock() True => the commit proceeds untouched."""
+        """The atomic script performs the lock check with publication."""
         from supertable.data_writer import DataWriter
 
         mock_cat, _ = self._wire(
@@ -2248,9 +2257,11 @@ class TestLockFenceBeforeCommit:
         result = dw.write("admin", "my_tbl", _arrow_table({"id": [1, 2]}), ["id"])
 
         assert result is not None
+        mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        assert mock_cat.commit_leaf_and_bump_root.call_args.kwargs["lock_token"] == "tok"
         mock_cat.verify_simple_lock.assert_not_called()
-        mock_cat.commit_leaf_and_bump_root.assert_called_once()
-        mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        mock_cat.set_leaf_payload_cas.assert_not_called()
+        mock_cat.bump_root.assert_not_called()
 
     @patch(_PATCH_GET_MON_LOGGER)
     @patch(_PATCH_MIRROR)
@@ -2261,11 +2272,11 @@ class TestLockFenceBeforeCommit:
     @patch(_PATCH_POLARS_FROM_ARROW)
     @patch(_PATCH_REDIS_CATALOG)
     @patch(_PATCH_SUPER_TABLE)
-    def test_catalog_without_verify_method_still_commits(
+    def test_atomic_catalog_does_not_need_a_separate_verify_method(
         self, MockST, MockCat, mock_from_arrow, mock_check_write,
         MockSimple, mock_find_overlap, mock_process, MockMirror, mock_get_mon,
     ):
-        """An older catalog with no verify_simple_lock must not break writes."""
+        """The commit script contains its lock check."""
         from supertable.data_writer import DataWriter
 
         mock_cat, _ = self._wire(
@@ -2278,3 +2289,4 @@ class TestLockFenceBeforeCommit:
 
         assert result is not None
         mock_cat.commit_leaf_and_bump_root.assert_called_once()
+        mock_cat.set_leaf_payload_cas.assert_not_called()

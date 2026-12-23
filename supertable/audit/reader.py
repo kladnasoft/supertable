@@ -19,9 +19,12 @@ import time
 from typing import Any, Dict, List, Optional
 
 from supertable.audit.chain import (
+    GENESIS_HASH,
     compute_batch_hash,
-    compute_chain_hash,
+    compute_content_hash,
+    verify_batch_chain,
     verify_merkle_proof,
+    verify_merkle_signature,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,21 +88,62 @@ def _apply_filters(
 # Redis (hot tier) query
 # ---------------------------------------------------------------------------
 
+def _previous_stream_id(stream_id: str) -> Optional[str]:
+    try:
+        milliseconds, sequence = (int(part) for part in stream_id.split("-", 1))
+    except (TypeError, ValueError, AttributeError):
+        raise ValueError(f"Invalid Redis stream ID: {stream_id!r}")
+    if sequence > 0:
+        return f"{milliseconds}-{sequence - 1}"
+    if milliseconds > 0:
+        return f"{milliseconds - 1}-18446744073709551615"
+    return None
+
+
 def _query_redis(
     organization: str,
     start_ms: Optional[int],
     end_ms: Optional[int],
     limit: int,
+    filters: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Query recent events from the Redis Stream."""
-    try:
-        from supertable.redis_infra import redis_client
-        from supertable.audit.writer_redis import RedisAuditWriter
-        writer = RedisAuditWriter(redis_client, organization, "", maxlen=0)
-        return writer.query(start_ms=start_ms, end_ms=end_ms, count=limit)
-    except Exception as e:
-        logger.warning("[audit-reader] Redis query failed: %s", e)
+    """Read filtered Redis pages without treating the first raw page as a limit."""
+    from supertable.redis_infra import redis_client
+    from supertable.audit.writer_redis import RedisAuditWriter
+
+    if limit <= 0:
         return []
+    writer = RedisAuditWriter(redis_client, organization, "", maxlen=0)
+    filters = dict(filters or {"limit": limit})
+    matched: List[Dict[str, Any]] = []
+    seen_ids = set()
+    before_id = None
+    while len(matched) < limit:
+        page = writer.query(
+            start_ms=start_ms,
+            end_ms=end_ms,
+            count=limit,
+            before_id=before_id,
+        )
+        if not page:
+            break
+        unique = []
+        for event in page:
+            event_id = event.get("event_id", "")
+            if event_id and event_id in seen_ids:
+                continue
+            if event_id:
+                seen_ids.add(event_id)
+            unique.append(event)
+        page_filters = dict(filters)
+        page_filters["limit"] = limit - len(matched)
+        matched.extend(_apply_filters(unique, **page_filters))
+        if len(matched) >= limit or len(page) < limit:
+            break
+        before_id = _previous_stream_id(page[-1].get("_stream_id", ""))
+        if before_id is None:
+            break
+    return _apply_filters(matched, **filters)
 
 
 # ---------------------------------------------------------------------------
@@ -111,60 +155,53 @@ def _query_parquet(
     start_ms: Optional[int],
     end_ms: Optional[int],
     limit: int,
+    filters: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Query historical events from Parquet files on storage.
+    """Stream newest-first Parquet batches until the filtered limit is met."""
+    from datetime import datetime, timedelta, timezone
+    from supertable.audit.writer_parquet import ParquetAuditWriter
 
-    Determines which day partitions to scan from the time range,
-    reads the Parquet files, and returns a flat list of event dicts.
-    """
-    from datetime import datetime, timezone
-
-    try:
-        from supertable.audit.writer_parquet import ParquetAuditWriter
-        writer = ParquetAuditWriter()
-    except Exception as e:
-        logger.warning("[audit-reader] Parquet writer init failed: %s", e)
+    if limit <= 0:
         return []
-
-    # Determine the day range to scan
+    writer = ParquetAuditWriter()
     now_ms = int(time.time() * 1000)
     eff_start_ms = start_ms if start_ms else 0
     eff_end_ms = end_ms if end_ms else now_ms
-
     start_dt = datetime.fromtimestamp(eff_start_ms / 1000, tz=timezone.utc)
     end_dt = datetime.fromtimestamp(eff_end_ms / 1000, tz=timezone.utc)
 
-    events: List[Dict[str, Any]] = []
-    current_date = start_dt.date()
-    end_date = end_dt.date()
+    matched: List[Dict[str, Any]] = []
+    seen_ids = set()
+    start_date = start_dt.date()
+    end_date = min(end_dt.date(), start_date + timedelta(days=366))
+    filters = dict(filters or {"limit": limit})
+    current_date = end_date
 
-    # Cap at 366 days to prevent unbounded scans on wide-open queries
-    from datetime import timedelta
-    max_end = current_date + timedelta(days=366)
-    if end_date > max_end:
-        end_date = max_end
-
-    while current_date <= end_date:
-        if len(events) >= limit:
-            break
-
-        batches = writer.read_batch_events(
+    while current_date >= start_date and len(matched) < limit:
+        batches = writer.iter_batch_events(
             organization,
             year=current_date.year,
             month=current_date.month,
             day=current_date.day,
+            reverse=True,
         )
         for batch in batches:
+            unique = []
             for event in batch.get("events", []):
-                events.append(event)
-                if len(events) >= limit:
-                    break
-            if len(events) >= limit:
+                event_id = event.get("event_id", "")
+                if event_id and event_id in seen_ids:
+                    continue
+                if event_id:
+                    seen_ids.add(event_id)
+                unique.append(event)
+            batch_filters = dict(filters)
+            batch_filters["limit"] = limit - len(matched)
+            matched.extend(_apply_filters(unique, **batch_filters))
+            if len(matched) >= limit:
                 break
+        current_date -= timedelta(days=1)
 
-        current_date += timedelta(days=1)
-
-    return events
+    return _apply_filters(matched, **filters)
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +235,7 @@ def query_audit_log(
     source="redis": queries Redis only (hot tier).
     source="parquet": queries Parquet only (warm tier).
     """
-    if not organization:
+    if not organization or limit <= 0:
         return []
 
     now_ms = int(time.time() * 1000)
@@ -221,11 +258,11 @@ def query_audit_log(
     results: List[Dict[str, Any]] = []
 
     if source == "redis":
-        results = _query_redis(organization, start_ms, end_ms, limit)
+        results = _query_redis(organization, start_ms, end_ms, limit, filter_kwargs)
         return _apply_filters(results, **filter_kwargs)
 
     if source == "parquet":
-        results = _query_parquet(organization, start_ms, end_ms, limit)
+        results = _query_parquet(organization, start_ms, end_ms, limit, filter_kwargs)
         return _apply_filters(results, **filter_kwargs)
 
     # source == "auto"
@@ -233,23 +270,22 @@ def query_audit_log(
 
     if query_is_recent:
         # Everything falls within the Redis hot tier
-        results = _query_redis(organization, start_ms, end_ms, limit)
+        results = _query_redis(organization, start_ms, end_ms, limit, filter_kwargs)
         return _apply_filters(results, **filter_kwargs)
 
-    # Historical query — need both tiers
-    # 1) Parquet for the historical portion (start_ms → cutoff_24h)
-    parquet_events = _query_parquet(organization, start_ms, cutoff_24h, limit)
-
-    # 2) Redis for the recent portion (cutoff_24h → end_ms)
-    remaining = limit - len(parquet_events)
+    # Read each tier up to the filtered limit so older Parquet matches cannot
+    # crowd newer Redis matches out before the final newest-first merge.
+    parquet_events = _query_parquet(
+        organization, start_ms, cutoff_24h, limit, filter_kwargs,
+    )
     redis_events: List[Dict[str, Any]] = []
-    if remaining > 0:
-        eff_end = end_ms if end_ms else now_ms
-        if eff_end > cutoff_24h:
-            redis_events = _query_redis(organization, cutoff_24h, end_ms, remaining)
+    eff_end = end_ms if end_ms else now_ms
+    if eff_end > cutoff_24h:
+        redis_events = _query_redis(
+            organization, cutoff_24h, end_ms, limit, filter_kwargs,
+        )
 
-    # Merge — Parquet events first (older), then Redis (newer)
-    combined = parquet_events + redis_events
+    combined = redis_events + parquet_events
 
     # Deduplicate by event_id (a batch may appear in both tiers
     # if it was written right around the 24h boundary)
@@ -274,54 +310,32 @@ def verify_chain_integrity(
     organization: str,
     date: str,
 ) -> Dict[str, Any]:
-    """Verify hash chain integrity for a specific day.
+    """Verify a retained day against its anchored instance-chain proof.
 
-    Reads all Parquet batch files for the given date, groups them by
-    server instance, replays the SHA-256 chain for each instance, and
-    cross-references against the stored daily Merkle proof.
-
-    Args:
-        organization: tenant organization name
-        date: date string in ``YYYY-MM-DD`` or ``YYYYMMDD`` format
-
-    Returns:
-        {
-            "valid": bool,                # overall verdict
-            "date": str,
-            "organization": str,
-            "instances": {
-                "<instance_id>": {
-                    "batches": int,
-                    "events": int,
-                    "chain_valid": bool,
-                    "gaps": [...],
-                }
-            },
-            "merkle_proof": {             # null if no proof file
-                "valid": bool,
-                "computed_root": str,
-                "recorded_root": str,
-            },
-            "total_batches": int,
-            "total_events": int,
-        }
+    A proof binds each instance's starting anchor, ending head and absolute
+    batch count.  A legacy first-day proof without explicit start fields is
+    accepted only when its ending count equals the number of retained batches,
+    which makes the genesis anchor unambiguous.
     """
     from datetime import datetime as _dt
+    from supertable.audit.events import AuditEvent
 
     result: Dict[str, Any] = {
         "valid": False,
+        "status": "invalid",
         "date": date,
         "organization": organization,
         "instances": {},
         "merkle_proof": None,
         "total_batches": 0,
         "total_events": 0,
+        "problems": [],
     }
 
     if not organization or not date:
+        result["error"] = "Organization and date are required"
         return result
 
-    # Parse date
     clean_date = date.replace("-", "")
     try:
         dt = _dt.strptime(clean_date, "%Y%m%d")
@@ -330,108 +344,158 @@ def verify_chain_integrity(
         result["error"] = f"Invalid date format: {date}"
         return result
 
-    # ── Read all Parquet batch files for this day ──
     try:
         from supertable.audit.writer_parquet import ParquetAuditWriter
         writer = ParquetAuditWriter()
         batches = writer.read_batch_events(organization, year, month, day)
     except Exception as e:
         logger.error("[audit-reader] Failed to read batch events for %s: %s", date, e)
+        result["status"] = "error"
         result["error"] = f"Failed to read Parquet files: {e}"
         return result
 
-    if not batches:
-        # No data for this day — technically valid (nothing to tamper with)
-        result["valid"] = True
-        result["info"] = "No audit data found for this date"
+    try:
+        proof = writer.load_chain_proof(organization, clean_date)
+    except Exception as e:
+        logger.error("[audit-reader] Failed to read chain proof for %s: %s", date, e)
+        result["status"] = "error"
+        result["error"] = f"Failed to read chain proof: {e}"
         return result
 
-    # ── Group batches by instance_id and sort by timestamp ──
+    if not batches:
+        result["status"] = "no_data"
+        result["info"] = "No audit data found for this date; no integrity proof was verified"
+        if proof and (proof.instances or proof.total_events):
+            result["status"] = "invalid"
+            result["problems"].append("The chain proof describes batches that are missing from storage")
+        return result
+
+    if proof is None:
+        result["status"] = "incomplete"
+        result["problems"].append("No chain proof is available")
+        return result
+
+    from supertable.config.settings import settings
+    signature_result = verify_merkle_signature(proof, settings.SUPERTABLE_AUDIT_PROOF_KEY)
+    result["signature"] = signature_result
+    merkle_result = verify_merkle_proof(proof)
+    result["merkle_proof"] = merkle_result
+    has_invalid = not merkle_result.get("valid", False) or signature_result["reason"] == "mismatch"
+    has_incomplete = signature_result["reason"] in ("missing_key", "missing_signature")
+    if proof.date.replace("-", "") != clean_date:
+        has_invalid = True
+        result["problems"].append("The proof date does not match the requested date")
+
     instance_batches: Dict[str, List[Dict[str, Any]]] = {}
     for batch in batches:
-        inst = batch.get("instance_id", "unknown")
+        inst = str(batch.get("instance_id") or "unknown")
         instance_batches.setdefault(inst, []).append(batch)
+    for inst_batches in instance_batches.values():
+        inst_batches.sort(key=lambda b: (int(b.get("min_timestamp_ms", 0)), b.get("file_path", "")))
 
-    # Sort each instance's batches by min_timestamp_ms (chronological order)
-    for inst in instance_batches:
-        instance_batches[inst].sort(key=lambda b: b.get("min_timestamp_ms", 0))
+    if set(proof.instances) != set(instance_batches):
+        has_invalid = True
+        result["problems"].append("The proof and retained data contain different instances")
 
-    # ── Replay chain for each instance ──
-    all_valid = True
-    total_batches = 0
-    total_events = 0
-
-    for inst_id, inst_batch_list in instance_batches.items():
+    for inst_id, inst_batches in instance_batches.items():
         inst_result: Dict[str, Any] = {
-            "batches": len(inst_batch_list),
-            "events": 0,
-            "chain_valid": True,
+            "batches": len(inst_batches),
+            "events": sum(len(batch.get("events") or []) for batch in inst_batches),
+            "chain_valid": False,
             "gaps": [],
         }
+        result["instances"][inst_id] = inst_result
+        record = proof.instances.get(inst_id)
+        if not isinstance(record, dict):
+            has_incomplete = True
+            inst_result["gaps"].append({"reason": "missing instance proof"})
+            continue
 
-        prev_chain_hash = ""
+        try:
+            end_count = int(record["batches"])
+            expected_head = str(record["head"])
+            if "start_head" in record and "start_batch_count" in record:
+                starting_hash = str(record["start_head"])
+                start_count = int(record["start_batch_count"])
+                if not starting_hash or start_count < 0:
+                    raise ValueError("invalid starting anchor")
+            elif "start_head" not in record and "start_batch_count" not in record and end_count == len(inst_batches):
+                starting_hash = GENESIS_HASH
+                start_count = 0
+            else:
+                raise KeyError("missing retained-range starting anchor")
+        except (KeyError, TypeError, ValueError) as e:
+            has_incomplete = True
+            inst_result["gaps"].append({"reason": str(e)})
+            continue
 
-        for i, batch in enumerate(inst_batch_list):
-            event_ids = batch.get("event_ids", [])
-            recorded_chain_hash = batch.get("chain_hash", "")
-            event_count = batch.get("event_count", 0)
-
-            inst_result["events"] += event_count
-
-            if not recorded_chain_hash:
-                # Hash chaining was disabled for this batch — skip verification
-                continue
-
-            # ── Bug fix 1: the logger calls chain.advance(event_ids) without
-            # passing a file_hash, so batch_hash is computed with file_hash="".
-            # We must match that here — NOT use the Parquet file hash.
-            expected_batch_hash = compute_batch_hash(event_ids, "")
-
-            # ── Bug fix 2: the chain is continuous across days (restored from
-            # Redis on startup).  We do NOT know what the chain head was at the
-            # start of this day.  For the first batch of each instance we accept
-            # the recorded chain_hash as the baseline.  For subsequent batches
-            # we verify that chain_hash = SHA-256(prev_recorded_chain_hash + batch_hash).
-            if i == 0 or not prev_chain_hash:
-                # First batch: we cannot verify the absolute starting point,
-                # but we record it as the baseline for verifying subsequent batches.
-                prev_chain_hash = recorded_chain_hash
-                continue
-
-            expected_chain_hash = compute_chain_hash(prev_chain_hash, expected_batch_hash)
-
-            if expected_chain_hash != recorded_chain_hash:
-                inst_result["chain_valid"] = False
+        prepared = []
+        structurally_valid = True
+        for i, batch in enumerate(inst_batches):
+            events = list(batch.get("events") or [])
+            try:
+                event_hashes = [AuditEvent.from_dict(event).event_hash() for event in events]
+                content_hash = compute_content_hash(event_hashes)
+                event_ids = sorted(str(event.get("event_id", "")) for event in events)
+                if not events or event_ids != sorted(batch.get("event_ids") or []):
+                    raise ValueError("event IDs do not match the retained events")
+                if batch.get("event_count") != len(events):
+                    raise ValueError("event count does not match the retained events")
+                recorded_hash = str(batch.get("chain_hash") or "")
+                if not recorded_hash:
+                    raise ValueError("missing batch chain hash")
+                if {str(event.get("chain_hash") or "") for event in events} != {recorded_hash}:
+                    raise ValueError("events disagree on their batch chain hash")
+                if {str(event.get("instance_id") or "") for event in events} != {inst_id}:
+                    raise ValueError("events disagree on their instance ID")
+            except Exception as e:
+                structurally_valid = False
                 inst_result["gaps"].append({
                     "batch_index": i,
                     "file_path": batch.get("file_path", ""),
-                    "expected_chain_hash": expected_chain_hash,
-                    "recorded_chain_hash": recorded_chain_hash,
-                    "event_count": event_count,
+                    "reason": str(e),
                 })
-                all_valid = False
+                content_hash = ""
+                event_ids = list(batch.get("event_ids") or [])
+                recorded_hash = str(batch.get("chain_hash") or "")
+            prepared.append({
+                "event_ids": event_ids,
+                "file_hash": content_hash,
+                "chain_hash": recorded_hash,
+            })
 
-            prev_chain_hash = recorded_chain_hash
+        verification = verify_batch_chain(
+            prepared,
+            expected_head=expected_head,
+            starting_hash=starting_hash,
+        )
+        inst_result["gaps"].extend(verification["gaps"])
+        inst_result["computed_head"] = verification["computed_head"]
+        inst_result["starting_hash"] = starting_hash
+        inst_result["ending_batch_count"] = start_count + len(inst_batches)
+        count_valid = inst_result["ending_batch_count"] == end_count
+        if not count_valid:
+            inst_result["gaps"].append({
+                "reason": "batch count mismatch",
+                "expected": end_count,
+                "computed": inst_result["ending_batch_count"],
+            })
+        inst_result["chain_valid"] = bool(
+            verification["valid"] and structurally_valid and count_valid
+        )
+        if not inst_result["chain_valid"]:
+            has_invalid = True
 
-        total_batches += inst_result["batches"]
-        total_events += inst_result["events"]
-        result["instances"][inst_id] = inst_result
+    result["total_batches"] = sum(item["batches"] for item in result["instances"].values())
+    result["total_events"] = sum(item["events"] for item in result["instances"].values())
+    if proof.total_events != result["total_events"]:
+        has_invalid = True
+        result["problems"].append({
+            "reason": "event count mismatch",
+            "expected": proof.total_events,
+            "computed": result["total_events"],
+        })
 
-    result["total_batches"] = total_batches
-    result["total_events"] = total_events
-
-    # ── Cross-reference with stored Merkle proof ──
-    try:
-        from supertable.audit.writer_parquet import ParquetAuditWriter
-        proof_writer = ParquetAuditWriter()
-        proof = proof_writer.load_chain_proof(organization, clean_date)
-        if proof:
-            merkle_result = verify_merkle_proof(proof)
-            result["merkle_proof"] = merkle_result
-            if not merkle_result.get("valid", False):
-                all_valid = False
-    except Exception as e:
-        logger.warning("[audit-reader] Merkle proof check failed: %s", e)
-
-    result["valid"] = all_valid
+    result["status"] = "invalid" if has_invalid else "incomplete" if has_incomplete else "valid"
+    result["valid"] = result["status"] == "valid"
     return result

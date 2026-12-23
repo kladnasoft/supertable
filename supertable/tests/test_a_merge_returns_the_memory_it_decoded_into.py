@@ -75,8 +75,8 @@ class TestWhenAMergeAsksForIt:
             snapshot={"resources": files}, data_dir=lake.data_dir, compression_level=1,
             table_config={"max_memory_chunk_size": 10_000})
 
-        assert len(written) == 3
-        assert lake.events == ["write", "write", "write", "release"]
+        assert len(written) == 2  # The unchanged one-file remainder is retained.
+        assert lake.events == ["write", "write", "release"]
 
     def test_not_when_there_was_nothing_to_merge(self, lake):
         large = _file(lake, "large.parquet", 0, size=50_000_000)

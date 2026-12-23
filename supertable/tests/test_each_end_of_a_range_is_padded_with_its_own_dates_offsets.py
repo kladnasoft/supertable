@@ -30,6 +30,7 @@ import random
 from datetime import datetime, timedelta, timezone
 import duckdb
 import pytest
+import duckdb
 
 from supertable.processing import (
     _widen_naive_timestamp_bounds,

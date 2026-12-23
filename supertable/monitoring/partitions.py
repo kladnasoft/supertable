@@ -26,7 +26,8 @@ SDK state — they only touch Redis. None of them spawn threads or
 loops. Your service is expected to call them on its own schedule.
 
   * :func:`list_drainable_partitions` — discover what's drainable.
-  * :func:`drain_partition` — atomic read + delete of one partition.
+  * :func:`drain_partition` — recoverable read of one partition, followed by
+    explicit acknowledgment after persistence.
   * :func:`iter_partition_chunks` — memory-bounded streaming variant
     with explicit resume semantics.
 
@@ -149,25 +150,17 @@ def _decode(v: Any) -> str:
 
 
 def _parse_entries(raw_entries: List[Any]) -> List[Dict[str, Any]]:
-    """Parse a list of JSON-serialised payloads into dicts.
-
-    Malformed entries are skipped (logged at DEBUG) so one bad row
-    cannot poison the whole drain.
-    """
+    """Parse every entry or raise, leaving a drain available for recovery."""
     out: List[Dict[str, Any]] = []
-    for raw in raw_entries or []:
-        s = _decode(raw)
+    for index, raw in enumerate(raw_entries or []):
+        value = _decode(raw)
         try:
-            obj = json.loads(s)
+            obj = json.loads(value)
         except (json.JSONDecodeError, TypeError) as e:
-            logger.debug("[monitoring.partitions] skipping malformed entry: %s", e)
-            continue
-        if isinstance(obj, dict):
-            out.append(obj)
-        else:
-            logger.debug(
-                "[monitoring.partitions] skipping non-object entry: %r", obj
-            )
+            raise ValueError(f"Malformed monitoring entry at index {index}") from e
+        if not isinstance(obj, dict):
+            raise ValueError(f"Monitoring entry at index {index} is not a JSON object")
+        out.append(obj)
     return out
 
 
@@ -260,43 +253,19 @@ def drain_partition(
     organization: str,
     monitor_type: str,
     date: str,
+    acknowledge: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Atomically take a snapshot of one partition and delete the source.
+    """Read one partition into a recoverable drain handle.
 
-    The implementation uses ``RENAMENX`` (atomic in Redis, **does not
-    overwrite**) to move the source key out from under any concurrent
-    writer in the rare day-boundary race where a writer started a batch
-    before midnight UTC. After the rename, no writer can hit the old
-    key again — they'd create a fresh empty one for the new day. We
-    then ``LRANGE 0 -1`` the renamed handle and ``DEL`` it.
+    ``RENAMENX`` moves the source without overwriting a crashed run's handle.
+    By default the handle is retained after the read. The caller persists the
+    returned rows and then calls :func:`acknowledge_monitoring_drain`, which
+    performs the deletion. ``acknowledge=True`` is the legacy read-and-delete
+    mode for callers that deliberately accept its crash window.
 
-    **Crash recovery via RENAMENX.** Using ``RENAME`` here would be a
-    silent-data-loss bug: a previous run crashing between LRANGE and
-    DEL leaves the drain handle populated. The next call's ``RENAME``
-    would overwrite the existing drain contents (Redis ``RENAME`` does
-    an implicit DEL of the destination), destroying entries that were
-    queued but not yet processed. ``RENAMENX`` returns 0 / False
-    instead — we fall through to LRANGE the *existing* drain handle,
-    so the earlier run's entries are still recovered. The fresh source
-    is left in place and picked up by the next call.
-
-    If the partition does not exist (e.g. another orchestrator drained
-    it first, or no writes happened that day), returns an empty list
-    silently.
-
-    Args:
-        catalog: a ``RedisCatalog`` (or any object with a ``.r``
-            redis-py client).
-        organization, monitor_type, date: partition coordinates.
-
-    Returns:
-        List of parsed JSON payloads. Empty when the partition was
-        already gone or held no entries. Malformed entries are
-        silently skipped.
-
-    Raises:
-        ValueError: if ``catalog`` does not expose ``.r``. Other
-            transient Redis errors are surfaced to the caller.
+    Malformed entries raise and leave the handle intact. A transient read error
+    returns an empty list without deleting the handle. Empty renamed handles are
+    removed immediately because they contain nothing to recover.
     """
     r = _get_redis(catalog)
 
@@ -339,26 +308,58 @@ def drain_partition(
         # (empty) handle to keep Redis clean.
         if renamed:
             try:
-                r.delete(drain)
+                _delete_monitoring_drain(r, organization, monitor_type, date)
             except Exception:
                 pass
         return []
 
     entries = _parse_entries(raw_entries)
 
-    # Successful read — delete the drain handle. Failure here means a
-    # retry will redeliver entries; the caller's write to the sink
-    # table should be idempotent (e.g. include a stable ``query_id``).
-    try:
-        r.delete(drain)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "[monitoring.partitions] drain DEL failed for %s/%s/%s: %s "
-            "(entries already returned; next call will redeliver)",
-            organization, monitor_type, date, e,
+    if acknowledge:
+        try:
+            _delete_monitoring_drain(r, organization, monitor_type, date)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "[monitoring.partitions] drain DEL failed for %s/%s/%s: %s "
+                "(entries already returned; next call will redeliver)",
+                organization, monitor_type, date, e,
+            )
+    else:
+        logger.debug(
+            "[monitoring.partitions] drain retained until acknowledgment for %s/%s/%s",
+            organization, monitor_type, date,
         )
 
     return entries
+
+
+def _delete_monitoring_drain(r, organization: str, monitor_type: str, date: str) -> bool:
+    pattern = RK.monitor_metric_dedup_pattern(organization, monitor_type, date)
+    pending = 0
+    pipe = None
+    for key in r.scan_iter(match=pattern, count=500):
+        if pipe is None:
+            pipe = r.pipeline()
+        pipe.delete(key)
+        pending += 1
+        if pending == 500:
+            pipe.execute()
+            pipe = None
+            pending = 0
+    if pipe is not None:
+        pipe.execute()
+    return bool(r.delete(RK.monitor_partition_drain(organization, monitor_type, date)))
+
+
+def acknowledge_monitoring_drain(
+    catalog: Any,
+    *,
+    organization: str,
+    monitor_type: str,
+    date: str,
+) -> bool:
+    """Delete a persisted drain handle and its now-unneeded dedup markers."""
+    return _delete_monitoring_drain(_get_redis(catalog), organization, monitor_type, date)
 
 
 # ---------------------------------------------------------------------------
@@ -396,15 +397,12 @@ def iter_partition_chunks(
         chunk_size: max entries per yield. Clamped to ``[1, 1_000_000]``.
 
     Yields:
-        ``List[Dict[str, Any]]`` chunks of parsed payloads. A chunk
-        may be empty only if every entry in that slice was malformed
-        (rare); the iterator continues until the underlying LIST is
-        exhausted.
+        ``List[Dict[str, Any]]`` chunks of parsed payloads.
 
     Raises:
-        ValueError: if ``catalog`` does not expose ``.r``. Other
-            transient Redis errors abort the iteration; the drain
-            handle is left in place for a retry.
+        ValueError: if ``catalog`` does not expose ``.r`` or an entry is
+            malformed. Other transient Redis errors abort the iteration;
+            the drain handle is left in place for a retry.
     """
     if chunk_size < 1:
         chunk_size = 1
@@ -441,7 +439,7 @@ def iter_partition_chunks(
         # Either drain didn't exist or the partition was empty. Delete
         # the (possibly empty) handle to keep Redis clean.
         try:
-            r.delete(drain)
+            _delete_monitoring_drain(r, organization, monitor_type, date)
         except Exception:
             pass
         return
@@ -463,14 +461,11 @@ def iter_partition_chunks(
             yield chunk
             start = stop + 1
     finally:
-        # Iterator either exhausted naturally or the caller bailed
-        # (``break``); either way attempt the cleanup. If the caller
-        # bailed early we delete a partially-consumed handle —
-        # acceptable because chunked drain is opt-in (orchestrator
-        # chose this mode and must handle replay-on-resume anyway).
+        # Delete only after exhaustion. A caller that closes the iterator
+        # early leaves the handle intact and replays it idempotently.
         if start >= total:
             try:
-                r.delete(drain)
+                _delete_monitoring_drain(r, organization, monitor_type, date)
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "[monitoring.partitions] chunk DEL failed for %s/%s/%s: "
@@ -500,8 +495,8 @@ def read_recent(
 
     Returns newest first (i.e. most recently ``RPUSH``-ed payload at
     index 0). Each entry is a parsed dict — the same shape as what
-    :func:`drain_partition` returns. Malformed payloads are silently
-    skipped.
+    :func:`drain_partition` returns. Malformed payloads raise ``ValueError`` rather than being
+    silently omitted.
 
     **Use this for the live tail** (monitoring UI "recent 100",
     debug introspection, etc.). For older data already drained into
@@ -529,8 +524,10 @@ def read_recent(
     Returns:
         ``List[Dict[str, Any]]`` of length ``<= limit``, newest first.
         Returns ``[]`` on invalid input, missing catalog, or Redis
-        errors — never raises (a monitoring UI must never crash on a
-        transient infra hiccup).
+        errors.
+
+    Raises:
+        ValueError: an entry contains malformed JSON or a non-object value.
     """
     # Input clamping.
     if limit <= 0:

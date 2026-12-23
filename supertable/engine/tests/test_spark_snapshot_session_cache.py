@@ -3,6 +3,7 @@
 from importlib import import_module
 from types import SimpleNamespace
 
+import pyarrow as pa
 import pytest
 
 spark = import_module("supertable.engine.spark_thrift")
@@ -213,7 +214,9 @@ class _QueryCursor(_Closeable):
 
     def execute(self, sql):
         self.executed.append(sql)
-        if sql.startswith("DESCRIBE "):
+        if sql.startswith("DESCRIBE SELECT"):
+            self._rows = [("id", "bigint", None)]
+        elif sql.startswith("DESCRIBE "):
             self._rows = [
                 ("id", "bigint", None),
                 ("__rowid__", "bigint", None),
@@ -246,7 +249,10 @@ def _pooled_executor(monkeypatch, connections):
     remaining = iter(connections)
     monkeypatch.setattr(executor, "_get_connection", lambda _cluster: next(remaining))
     monkeypatch.setattr(spark, "_configure_spark_s3", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(spark, "_parquet_timestamp_units", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(spark, "_read_parquet_schema", lambda *_args, **_kwargs: pa.schema([
+        pa.field("id", pa.int64()), pa.field("__rowid__", pa.int64()),
+        pa.field("__timestamp__", pa.int64()),
+    ]))
     monkeypatch.setattr(spark, "_spark_description", lambda cursor, _connection: cursor.description)
     monkeypatch.delenv("SUPERTABLE_SPARK_CACHE_SNAPSHOTS", raising=False)
     return executor
@@ -271,17 +277,22 @@ def test_same_snapshot_reuses_the_complete_base_tombstone_and_rbac_view_chain(mo
     creates = [sql for sql in cursor.executed if sql.startswith("CREATE OR REPLACE TEMPORARY VIEW")]
     describes = [sql for sql in cursor.executed if sql.startswith("DESCRIBE ")]
     assert len(creates) == 3  # Base, tombstone, and RBAC views.
-    assert any("USING parquet" in sql for sql in creates)
+    assert any("FROM parquet." in sql for sql in creates)
     assert any("LEFT ANTI JOIN" in sql for sql in creates)
     assert any(" VIEW rbac_" in sql for sql in creates)
-    assert len(describes) == 2  # Timestamp inspection and tombstone projection.
-    create_count, describe_count = len(creates), len(describes)
+    assert len(describes) == 2  # Tombstone projection and result-schema analysis.
+    create_count = len(creates)
+    table_describe_count = len([sql for sql in describes if not sql.startswith("DESCRIBE SELECT")])
+    query_describe_count = len([sql for sql in describes if sql.startswith("DESCRIBE SELECT")])
+    assert table_describe_count == 1 and query_describe_count == 1
 
     second = _execute(executor)
 
     assert second.rows() == [(1,)]
     assert len([sql for sql in cursor.executed if sql.startswith("CREATE OR REPLACE TEMPORARY VIEW")]) == create_count
-    assert len([sql for sql in cursor.executed if sql.startswith("DESCRIBE ")]) == describe_count
+    current = cursor.executed
+    assert len([sql for sql in current if sql.startswith("DESCRIBE ") and not sql.startswith("DESCRIBE SELECT")]) == table_describe_count
+    assert len([sql for sql in current if sql.startswith("DESCRIBE SELECT")]) == query_describe_count + 1
     assert len(spark._SPARK_SESSIONS) == 1
     cached = next(iter(spark._SPARK_SESSIONS.values()))[0]
     assert cached.connection is connection and cached.cursor is cursor

@@ -167,20 +167,35 @@ class FakeCatalog:
         self._leaves[key] = {"version": ver, "path": path}
         return ver
 
-    def commit_leaf_and_bump_root(self, org, sup, simple, payload, path, **options):
-        """Test-double form of the catalog's atomic leaf/root publication."""
-        self.commit_calls.append((org, sup, simple, payload, path, options))
+    def commit_leaf_and_bump_root(
+        self, org, sup, simple, payload, path, *, now_ms=None, lock_token=None,
+        path_only=False, **kwargs,
+    ):
+        self.commit_calls.append((org, sup, simple, payload, path, {
+            "now_ms": now_ms, "lock_token": lock_token, "path_only": path_only, **kwargs,
+        }))
         key = f"{org}:{sup}:{simple}"
-        version = self._leaves.get(key, {}).get("version", 0) + 1
-        self._leaves[key] = {"version": version, "path": path, "payload": payload}
-        root_key = f"{org}:{sup}"
-        root_version = self._roots.get(root_key, {}).get("version", 0) + 1
-        self._roots[root_key] = {"version": root_version}
-        return version, root_version
+        if self._locks.get(key) != lock_token:
+            from supertable.errors import LockLostError
+            raise LockLostError(org, sup, simple)
+        if self.leaf_payload_cas_should_fail and not path_only:
+            from supertable.redis_catalog import LeafPayloadNotStorable
+            raise LeafPayloadNotStorable("payload cannot be stored")
+        if path_only:
+            leaf_version = self.set_leaf_path_cas(org, sup, simple, path, now_ms=now_ms)
+        else:
+            leaf_version = self.set_leaf_payload_cas(
+                org, sup, simple, payload, path, now_ms=now_ms,
+            )
+        root_version = self.bump_root(org, sup, now_ms=now_ms)
+        return leaf_version, root_version
 
     def bump_root(self, org, sup, now_ms=None):
         self.bump_root_calls.append((org, sup, now_ms))
-        return 1
+        key = f"{org}:{sup}"
+        version = self._roots.get(key, {}).get("version", 0) + 1
+        self._roots[key] = {"version": version}
+        return version
 
     def root_exists(self, org, sup) -> bool:
         return f"{org}:{sup}" in self._roots
@@ -787,9 +802,11 @@ class TestWriteCASFallback:
         data = _simple_arrow(3)
         result = writer.write("admin", "t1", data, overwrite_columns=[])
         assert result is not None
-        assert len(fake_catalog.commit_calls) == 1
+        assert len(fake_catalog.commit_calls) == 2
+        assert fake_catalog.commit_calls[0][-1]["path_only"] is False
+        assert fake_catalog.commit_calls[1][-1]["path_only"] is True
         assert len(fake_catalog.set_leaf_payload_cas_calls) == 0
-        assert len(fake_catalog.set_leaf_path_cas_calls) == 0
+        assert len(fake_catalog.set_leaf_path_cas_calls) == 1
 
     def test_payload_cas_success_no_fallback(self, writer, fake_catalog):
         fake_catalog.leaf_payload_cas_should_fail = False

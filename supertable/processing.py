@@ -28,7 +28,7 @@ from supertable.utils.helper import fold_column_name, generate_filename, hourly_
 from supertable.config.defaults import default
 from supertable.config.settings import settings
 from supertable.legacy_columns import SYSTEM_COLUMNS
-from supertable.storage.storage_factory import get_storage
+from supertable.storage.storage_factory import get_storage, register_storage_reset_hook
 from supertable.storage.storage_interface import StorageInterface
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.utils.schema import frame_as_arrow, iter_arrow_arrays, iter_polars_types, polars_arrow_chunks
@@ -54,8 +54,15 @@ def _resolve_limits(table_config: Optional[dict]) -> Tuple[int, int]:
     max_files = int(cfg.get("max_overlapping_files") or getattr(default, "MAX_OVERLAPPING_FILES", 100))
     return max_mem, max_files
 
-# Lazy storage accessor to avoid import-time initialization failures
 _storage = None
+
+
+def _reset_processing_storage() -> None:
+    global _storage
+    _storage = None
+
+
+register_storage_reset_hook(_reset_processing_storage)
 
 
 def _get_storage():
@@ -6187,6 +6194,7 @@ def extract_stats_rows(
         profiler: Optional[Profiler] = None,
         footer_md_cache: Optional[Dict] = None,
         outcomes: Optional[Dict[str, str]] = None,
+        described_paths: Optional[Set[str]] = None,
 ) -> polars.DataFrame:
     """Read the footers of *file_paths* and return their stats rows.
 
@@ -6198,10 +6206,12 @@ def extract_stats_rows(
     *footer_md_cache* (optional) maps a file path to a parquet ``FileMetaData``
     already parsed in memory at write time (from the exact bytes that were
     uploaded).  When a path is present its footer is reused directly, skipping a
-    full-file re-download; otherwise the footer is read back from storage.
+    whole-object download; otherwise the footer is read with ranged storage I/O.
 
     When *outcomes* is supplied it records ``described`` or ``failed`` for every
     attempted path. A readable file with no row groups is still ``described``.
+    *described_paths*, when supplied, collects each successfully read footer,
+    including one that produces no user-column statistics rows.
     """
     p = profiler or get_null_profiler()
     cache = footer_md_cache or {}
@@ -6225,6 +6235,8 @@ def extract_stats_rows(
             if outcomes is not None:
                 outcomes[path] = "failed"
             continue
+        if described_paths is not None:
+            described_paths.add(path)
         all_rows.extend(rows_for_file)
         if outcomes is not None:
             outcomes[path] = "described"
@@ -6293,8 +6305,8 @@ def _rows_for_files_not_described(
     *surviving* is ``[(path, size in bytes)]``.  Returns ``(rows or None,
     files left for another time)``: at most ``_STATS_REBUILD_MAX_FILES`` files
     and ``_STATS_REBUILD_MAX_BYTES`` are read in one call (one file always
-    is).  A file whose footer cannot be read gets no rows, as in
-    ``extract_stats_rows``.
+    is).  A file whose footer cannot be read gets no rows and remains in the
+    reported backlog; a valid footer with no user-column rows counts as read.
     """
     known: Set[str] = set()
     if described is not None and described.height and STATS_FILE_PATH_COL in described.columns:
@@ -6309,11 +6321,12 @@ def _rows_for_files_not_described(
             break
         take.append(path)
         taken += size
-    outcomes: Dict[str, str] = {}
-    rows = extract_stats_rows(take, profiler=profiler, outcomes=outcomes)
-    failed = sum(outcomes.get(path) != "described" for path in take)
-    not_attempted = len(missing) - len(take)
-    return (rows if rows.height else None), failed + not_attempted
+    described_paths: Set[str] = set()
+    rows = extract_stats_rows(
+        take, profiler=profiler, described_paths=described_paths,
+    )
+    described = described_paths.intersection(take)
+    return (rows if rows.height else None), len(missing) - len(described)
 
 
 def build_stats_file(

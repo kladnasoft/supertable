@@ -219,7 +219,7 @@ class TestQuerySqlNullSanitization:
         assert values[1] is None
         assert values[2] == 3
 
-    def test_numpy_nan_becomes_none(self, mock_reader):
+    def test_numpy_nan_stays_nan(self, mock_reader):
         df = pl.DataFrame({"x": [1.0, np.nan, 3.0]})
         _, rows, _ = self._run_query_sql(mock_reader, df)
 
@@ -256,7 +256,7 @@ class TestQuerySqlNullSanitization:
         assert rows == [[1, "x"], [2, "y"], [3, "z"]]
 
     def test_columns_meta_reflects_original_dtypes(self, mock_reader):
-        """Column metadata should use the original dtypes, not post-sanitization."""
+        """Column metadata reflects the result dtypes."""
         df = pl.DataFrame({"a": [1, None]}, schema={"a": pl.Int64})
         _, _, meta = self._run_query_sql(mock_reader, df)
 

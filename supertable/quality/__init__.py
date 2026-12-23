@@ -23,6 +23,7 @@ Operational entry points:
 """
 from __future__ import annotations
 
+from supertable.quality.history import replay_history_fallback
 from supertable.quality.scheduler import (
     CheckRunOutcome,
     notify_ingest,
@@ -33,5 +34,5 @@ from supertable.quality.scheduler import (
 
 __all__ = [
     "CheckRunOutcome", "notify_ingest", "run_check", "start_scheduler",
-    "stop_scheduler",
+    "stop_scheduler", "replay_history_fallback",
 ]

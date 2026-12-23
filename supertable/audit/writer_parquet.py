@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -36,7 +37,7 @@ except ImportError:
     pa = None  # type: ignore
     pq = None  # type: ignore
 
-from supertable.audit.chain import MerkleProof, compute_file_hash
+from supertable.audit.chain import MerkleProof, compute_file_hash, sign_merkle_proof
 from supertable.audit.events import INSTANCE_ID
 
 
@@ -93,11 +94,16 @@ def _partition_dir(org: str, dt: datetime) -> str:
     return f"{_audit_base(org)}/year={dt.year}/month={dt.month:02d}/day={dt.day:02d}"
 
 
-def _batch_filename(dt: datetime) -> str:
-    """Generate a unique, concurrency-safe filename."""
+def _batch_filename(dt: datetime, batch_id: Optional[str] = None) -> str:
+    """Generate a unique filename, or a stable one for an idempotent retry."""
     ts = dt.strftime("%Y%m%d_%H%M%S")
     inst = INSTANCE_ID.replace("/", "_").replace("\\", "_")[:40]
-    uid = uuid.uuid4().hex[:8]
+    if batch_id is not None:
+        if re.fullmatch(r"[0-9a-f]{64}", batch_id) is None:
+            raise ValueError("batch_id must be a lowercase SHA-256 digest")
+        uid = batch_id[:16]
+    else:
+        uid = uuid.uuid4().hex[:8]
     return f"audit_{ts}_{inst}_{uid}.parquet"
 
 
@@ -146,6 +152,9 @@ class ParquetAuditWriter:
         self,
         org: str,
         events: List[Dict[str, Any]],
+        *,
+        batch_id: Optional[str] = None,
+        partition_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Write a batch of event dicts to a Parquet file.
 
@@ -191,21 +200,21 @@ class ParquetAuditWriter:
         # Compute file hash for chain integrity
         file_hash = compute_file_hash(parquet_bytes)
 
-        # Determine partition path
-        now = datetime.now(timezone.utc)
+        # Retry identity includes its original partition, even across midnight.
+        now = (
+            datetime.fromtimestamp(int(partition_ms) / 1000, tz=timezone.utc)
+            if partition_ms is not None else datetime.now(timezone.utc)
+        )
         partition = _partition_dir(org, now)
-        filename = _batch_filename(now)
+        filename = _batch_filename(now, batch_id=batch_id)
         full_path = f"{partition}/{filename}"
 
-        # Write to storage
-        try:
-            storage.write_bytes(full_path, parquet_bytes)
-            logger.debug(
-                "[audit-parquet] Written %d events to %s (%d bytes)",
-                len(events), full_path, len(parquet_bytes),
-            )
-        except Exception as e:
-            logger.error("[audit-parquet] write_bytes failed for %s: %s", full_path, e)
+        # A returned path is a persistence acknowledgement: never hide failure.
+        storage.write_bytes(full_path, parquet_bytes)
+        logger.debug(
+            "[audit-parquet] Written %d events to %s (%d bytes)",
+            len(events), full_path, len(parquet_bytes),
+        )
 
         return {
             "path": full_path,
@@ -221,6 +230,8 @@ class ParquetAuditWriter:
         if not proof.date:
             return False
         try:
+            from supertable.config.settings import settings
+            sign_merkle_proof(proof, settings.SUPERTABLE_AUDIT_PROOF_KEY)
             storage = self._get_storage()
             path = _chain_proof_path(org, proof.date.replace("-", ""))
             storage.write_json(path, proof.to_dict())
@@ -240,9 +251,6 @@ class ParquetAuditWriter:
             return MerkleProof.from_dict(data) if data else None
         except FileNotFoundError:
             return None
-        except Exception as e:
-            logger.warning("[audit-parquet] load_chain_proof failed for %s: %s", date_str, e)
-            return None
 
     # ── Listing (for verification and export) ──────────────
 
@@ -253,8 +261,7 @@ class ParquetAuditWriter:
             storage = self._get_storage()
             files = storage.list_files(partition, "*.parquet")
             return [f for f in files if f.endswith(".parquet")]
-        except Exception as e:
-            logger.warning("[audit-parquet] list_partition_files failed: %s", e)
+        except FileNotFoundError:
             return []
 
     def list_partitions(self, org: str) -> List[str]:
@@ -275,8 +282,7 @@ class ParquetAuditWriter:
                     for day_path in day_entries:
                         partitions.append(day_path)
             return sorted(partitions)
-        except Exception as e:
-            logger.warning("[audit-parquet] list_partitions failed: %s", e)
+        except FileNotFoundError:
             return []
 
     def read_batch_events(
@@ -297,51 +303,50 @@ class ParquetAuditWriter:
           - event_ids: sorted list of event IDs in this batch
           - min_timestamp_ms: earliest event timestamp
         """
+        return list(self.iter_batch_events(org, year, month, day))
+
+    def iter_batch_events(
+        self,
+        org: str,
+        year: int,
+        month: int,
+        day: int,
+        *,
+        reverse: bool = False,
+    ):
+        """Yield one fully checked batch at a time; never skip unreadable files."""
         if pa is None or pq is None:
-            return []
+            raise ImportError("pyarrow is required to read audit Parquet files")
 
         files = self.list_partition_files(org, year, month, day)
         if not files:
-            return []
-
+            return
         storage = self._get_storage()
-        batches: List[Dict[str, Any]] = []
 
-        for file_path in sorted(files):
-            try:
-                raw_bytes = storage.read_bytes(file_path)
-                file_hash = compute_file_hash(raw_bytes)
+        for file_path in sorted(files, reverse=reverse):
+            raw_bytes = storage.read_bytes(file_path)
+            file_hash = compute_file_hash(raw_bytes)
+            table = pq.read_table(io.BytesIO(raw_bytes))
+            rows = table.to_pydict()
+            num_rows = table.num_rows
+            if num_rows == 0:
+                continue
 
-                buf = io.BytesIO(raw_bytes)
-                table = pq.read_table(buf)
-                rows = table.to_pydict()
-
-                num_rows = table.num_rows
-                if num_rows == 0:
-                    continue
-
-                events = []
-                for i in range(num_rows):
-                    event = {col: rows[col][i] for col in rows}
-                    events.append(event)
-
-                # All events in a batch share the same chain_hash and instance_id
-                chain_hash = events[0].get("chain_hash", "")
-                instance_id = events[0].get("instance_id", "")
-                event_ids = sorted(str(e.get("event_id", "")) for e in events)
-                timestamps = [int(e.get("timestamp_ms", 0)) for e in events]
-
-                batches.append({
-                    "file_path": file_path,
-                    "file_hash": file_hash,
-                    "chain_hash": chain_hash,
-                    "instance_id": instance_id,
-                    "event_ids": event_ids,
-                    "event_count": num_rows,
-                    "events": events,
-                    "min_timestamp_ms": min(timestamps) if timestamps else 0,
-                })
-            except Exception as e:
-                logger.warning("[audit-parquet] read_batch_events failed for %s: %s", file_path, e)
-
-        return batches
+            events = [
+                {col: rows[col][i] for col in rows}
+                for i in range(num_rows)
+            ]
+            chain_hash = events[0].get("chain_hash", "")
+            instance_id = events[0].get("instance_id", "")
+            event_ids = sorted(str(e.get("event_id", "")) for e in events)
+            timestamps = [int(e.get("timestamp_ms", 0)) for e in events]
+            yield {
+                "file_path": file_path,
+                "file_hash": file_hash,
+                "chain_hash": chain_hash,
+                "instance_id": instance_id,
+                "event_ids": event_ids,
+                "event_count": num_rows,
+                "events": events,
+                "min_timestamp_ms": min(timestamps) if timestamps else 0,
+            }

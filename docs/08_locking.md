@@ -58,7 +58,7 @@ The writer publishes through `RedisCatalog.commit_leaf_and_bump_root()`: one Lua
 
 The same script compares the version of the leaf the snapshot was built from, so a table that was published to since this writer read it is not overwritten even when the lock key holds this writer's token (`SnapshotSupersededError`). Only a commit whose answer was lost is retried, using the same script and comparisons; a definite refusal is not. Before concluding an unanswered attempt, the writer gives up the lock (`give_up_simple_lock()`) and then reads the leaf/snapshot ancestry or operation receipt, so a commit still on its way finds the lock gone. See [what a failed commit means](06_data_writer.md#what-a-failed-commit-means).
 
-There is no fallback to the old three steps of `_assert_lock_still_held()`, leaf publication, and root publication. `_publish_snapshot()` requires both a lock token and a callable `commit_leaf_and_bump_root()`; otherwise it raises before publication. A malformed commit reply also refuses the operation rather than issuing separate leaf and root writes. See [catalog consistency](05_redis_catalog.md) for the exact atomic operations.
+Atomic publication is mandatory. A missing lock token, a catalog without `commit_leaf_and_bump_root`, or a malformed reply refuses the write before either the leaf or root changes. The commit script performs ownership and expected-version checks together with publication; there is no compatibility path that performs those as separate Redis operations. See [catalog consistency](05_redis_catalog.md) for the exact atomic operations.
 
 ## Lock key scope
 

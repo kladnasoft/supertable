@@ -1,18 +1,12 @@
 # supertable/engine/tests/test_engine_routing.py
 """Tests for fleet-driven Spark routing.
 
-Under AUTO, the registered Spark Thrift fleet decides routing:
+AUTO and concrete Spark selection share the complete cluster byte-window
+predicate. AUTO selects Spark only when at least one active cluster accepts
+the job; disjoint windows and maximum bounds therefore stay on DuckDB.
 
-  * :meth:`Executor._auto_pick` routes to Spark only when at least one
-    **active** cluster is registered AND the job reaches the fleet's minimum
-    accepted size — the smallest ``min_bytes`` across active clusters
-    (:meth:`Executor._spark_min_bytes`).  With no active cluster, AUTO stays on
-    DuckDB regardless of size.
-  * :meth:`RedisCatalog.select_spark_cluster` then picks, at random, one of the
-    active clusters whose ``[min_bytes, max_bytes]`` window contains the job.
-
-The ``engine_spark_min_bytes`` policy value is only a fallback used when no
-active cluster is known (in which case AUTO won't pick Spark anyway).
+``Executor._spark_min_bytes`` remains covered as a compatibility helper; it no
+longer drives AUTO. Concrete selection picks randomly among eligible clusters.
 """
 
 from __future__ import annotations
@@ -139,6 +133,13 @@ def test_auto_stays_on_duckdb_below_fleet_min():
     cat = _Catalog([_active(1 * GIB)])
     chosen = _executor(cat)._auto_pick(_reflection(512 * 1024 * 1024), _cfg(0))
     assert chosen != Engine.SPARK_SQL
+
+
+def test_auto_uses_a_real_cluster_window_not_the_fleet_minimum():
+    clusters = [_active(0, 100), _active(1000, 2000)]
+    chosen = _executor(_Catalog(clusters))._auto_pick(_reflection(500), _cfg(0))
+    assert chosen == Engine.DUCKDB
+    assert _SelCatalog(clusters).select_spark_cluster("org", 500) is None
 
 
 def test_auto_never_spark_without_active_cluster_even_when_huge():

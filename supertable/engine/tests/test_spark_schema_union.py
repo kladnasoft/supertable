@@ -1,51 +1,35 @@
-"""KIMI-01: independent Parquet schemas must be unioned by column name."""
+"""Independent Parquet schemas are projected into one name-aligned union."""
 
-from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from supertable.engine import spark_thrift as spark
 
 
-class Cursor:
-    """A cursor whose three files have reordered, added, and missing columns."""
-
-    def __init__(self):
-        self.statements = []
-        self.describing = ""
-
-    def execute(self, sql):
-        self.statements.append(sql)
-        if sql.startswith("DESCRIBE "):
-            self.describing = sql.split()[1]
-
-    def fetchall(self):
-        schemas = {
-            "__spark_table_b0p0__": [("id", "bigint"), ("value", "string")],
-            "__spark_table_b0p1__": [("value", "string"), ("extra", "bigint"), ("id", "bigint")],
-            "__spark_table_b1p0__": [("id", "bigint")],
-        }
-        return schemas[self.describing]
+def _write(path, columns):
+    pq.write_table(pa.table(columns), path)
+    return str(path)
 
 
-def test_every_file_is_projected_onto_one_name_aligned_schema(monkeypatch):
-    monkeypatch.setattr(spark, "settings", SimpleNamespace(SUPERTABLE_SPARK_BATCH_SIZE=2))
-    cursor = Cursor()
+def test_every_file_is_projected_onto_one_name_aligned_schema(tmp_path):
+    first = _write(tmp_path / "one.parquet", {"id": [1], "value": ["one"]})
+    second = _write(tmp_path / "two.parquet", {
+        "value": ["two"], "extra": [20], "id": [2],
+    })
+    third = _write(tmp_path / "three.parquet", {"id": [3]})
+    cursor = MagicMock()
+
     intermediate = spark._spark_create_parquet_view(
-        cursor, "spark_table", ["/one.parquet", "/two.parquet", "/three.parquet"]
+        cursor, "spark_table", [first, second, third],
     )
 
-    creates = [sql for sql in cursor.statements if sql.startswith("CREATE")]
-    first_batch = next(sql for sql in creates if "batch0__ AS" in sql)
-    second_batch = next(sql for sql in creates if "batch1__ AS" in sql)
-    final = creates[-1]
-
-    assert "SELECT * FROM __spark_table_b0p0__" not in first_batch
-    assert "__spark_table_b0p0__.`id` AS `id`" in first_batch
-    assert "__spark_table_b0p1__.`id` AS `id`" in first_batch
-    assert first_batch.index("__spark_table_b0p0__.`value`") < first_batch.index(
-        "CAST(NULL AS bigint) AS `extra`"
-    )
-    assert "CAST(NULL AS string) AS `value`" in second_batch
-    assert "CAST(NULL AS bigint) AS `extra`" in second_batch
-    assert "UNION ALL BY NAME" not in "\n".join(creates)
-    assert "SELECT * FROM __spark_table_batch0__ UNION ALL SELECT * FROM __spark_table_batch1__" in final
-    assert len(intermediate) == 5  # three part views and two batch views
+    cursor.execute.assert_called_once()
+    sql = cursor.execute.call_args.args[0]
+    assert sql.count(" UNION ALL ") == 2
+    assert "SELECT `id`, `value`, CAST(NULL AS BIGINT) AS `extra` FROM parquet." in sql
+    assert "SELECT `id`, `value`, `extra` FROM parquet." in sql
+    assert "SELECT `id`, CAST(NULL AS STRING) AS `value`, CAST(NULL AS BIGINT) AS `extra` FROM parquet." in sql
+    assert "UNION ALL BY NAME" not in sql
+    assert intermediate == []

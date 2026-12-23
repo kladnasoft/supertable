@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 from google.cloud import storage
 from google.api_core.exceptions import NotFound
 
-from supertable.storage.storage_interface import StorageInterface, _logical_object_key, json_text
+from supertable.storage.storage_interface import StorageInterface, StorageRangeReader, _logical_object_key, json_text
 
 
 class GCSStorage(StorageInterface):
@@ -311,22 +311,15 @@ class GCSStorage(StorageInterface):
         blob.upload_from_string(data, content_type="application/octet-stream")
 
     def read_parquet(self, path: str, columns: Optional[List[str]] = None) -> pa.Table:
-        """
-        Reads and returns a PyArrow Table.
-        """
-        path = self._with_base(path)
-        blob = self.bucket.get_blob(path)
-        if blob is None:
-            raise FileNotFoundError(f"File not found: {path}")
-        data = blob.download_as_bytes()
-        if not data:
-            raise ValueError(f"File is empty: {path}")
-        buf = io.BytesIO(data)
-        proj = None
-        if columns:
-            proj = self._project_columns(pq.read_schema(buf).names, columns)
-            buf.seek(0)
-        return pq.read_table(buf, columns=proj) if proj else pq.read_table(buf)
+        """Read selected Parquet columns with bounded ranged downloads."""
+        try:
+            with pq.ParquetFile(StorageRangeReader(self, path)) as parquet:
+                proj = self._project_columns(parquet.schema_arrow.names, columns)
+                return parquet.read(columns=proj) if proj else parquet.read()
+        except FileNotFoundError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"Failed to read Parquet at '{path}': {e}")
 
     # -------------------------
     # Raw bytes / text
@@ -344,6 +337,22 @@ class GCSStorage(StorageInterface):
         if blob is None:
             raise FileNotFoundError(f"File not found: {path}")
         return blob.download_as_bytes()
+
+    def read_range(self, path: str, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative")
+        if length == 0:
+            return b""
+        path = self._with_base(path)
+        try:
+            data = self.bucket.blob(path).download_as_bytes(
+                start=offset, end=offset + length - 1,
+            )
+        except NotFound as e:
+            raise FileNotFoundError(f"File not found: {path}") from e
+        if len(data) != length:
+            raise IOError(f"Short ranged read at {path}: expected {length}, got {len(data)}")
+        return data
 
     def write_text(self, path: str, text: str, encoding: str = "utf-8") -> None:
         self.write_bytes(path, text.encode(encoding))

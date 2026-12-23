@@ -1,8 +1,9 @@
-"""KIMI-03: Spark timestamp adaptation never silently serves BIGINT instants."""
+"""Spark timestamp adaptation never silently serves BIGINT instants."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
 
 from supertable.data_classes import Reflection, SuperSnapshot
@@ -10,9 +11,8 @@ from supertable.engine import spark_thrift as spark
 from supertable.utils.sql_parser import SQLParser
 
 
-def test_missing_footer_and_unknown_units_are_errors(tmp_path, monkeypatch):
-    with pytest.raises(RuntimeError):
-        spark._read_parquet_schema(None, str(tmp_path / "missing.parquet"))
+def test_missing_footer_returns_none_and_unknown_units_are_refused(tmp_path, monkeypatch):
+    assert spark._read_parquet_schema(None, str(tmp_path / "missing.parquet")) is None
 
     monkeypatch.setattr(spark, "_read_parquet_schema", lambda *_args: None)
     with pytest.raises(RuntimeError, match="footer"):
@@ -20,7 +20,7 @@ def test_missing_footer_and_unknown_units_are_errors(tmp_path, monkeypatch):
 
 
 def test_no_footer_metadata_no_longer_casts_only_the_system_column():
-    with pytest.raises(RuntimeError, match="timestamp metadata"):
+    with pytest.raises(ValueError, match="footer timestamp units are unavailable"):
         spark._build_tscast_select([("__timestamp__", "bigint")], None)
 
 
@@ -60,18 +60,18 @@ def test_required_timestamp_set_failure_stops_before_explain_or_user_sql():
 
 def test_every_file_footer_is_required_before_user_sql(monkeypatch):
     cursor = MagicMock()
-    cursor.fetchall.return_value = [("event_ts", "bigint"), ("__timestamp__", "bigint")]
     calls = []
 
-    def units(_storage, path):
+    def footer(_storage, path):
         calls.append(path)
         if path == "/two.parquet":
             raise RuntimeError("second footer unreadable")
-        return {"event_ts": "ns"}
-    monkeypatch.setattr(spark, "_parquet_timestamp_units", units)
+        return pa.schema([pa.field("event_ts", pa.timestamp("ns"))])
+
+    monkeypatch.setattr(spark, "_read_parquet_schema", footer)
     parser = SQLParser("lake", "SELECT event_ts FROM t", "duckdb")
 
-    with pytest.raises(RuntimeError, match="second footer unreadable"):
+    with pytest.raises(RuntimeError, match="Parquet footer.*two.parquet"):
         _executor(cursor).execute(
             _reflection(["/one.parquet", "/two.parquet"]), parser, None, lambda _event: None,
         )
@@ -80,16 +80,16 @@ def test_every_file_footer_is_required_before_user_sql(monkeypatch):
     assert not any(sql.startswith(("EXPLAIN", "SELECT event_ts")) for sql in statements)
 
 
-def test_conflicting_physical_timestamp_units_require_duckdb(monkeypatch):
+def test_mixed_physical_timestamp_units_are_projected_per_file(monkeypatch):
+    schemas = {
+        "/one.parquet": pa.schema([pa.field("event_ts", pa.timestamp("ns"))]),
+        "/two.parquet": pa.schema([pa.field("event_ts", pa.timestamp("us"))]),
+    }
+    monkeypatch.setattr(spark, "_read_parquet_schema", lambda _storage, path: schemas[path])
     cursor = MagicMock()
-    cursor.fetchall.return_value = [("event_ts", "bigint"), ("__timestamp__", "bigint")]
 
-    def units(_storage, path):
-        return {"event_ts": "ns" if path == "/one.parquet" else "us"}
-    monkeypatch.setattr(spark, "_parquet_timestamp_units", units)
-    parser = SQLParser("lake", "SELECT event_ts FROM t", "duckdb")
+    spark._spark_create_parquet_view(cursor, "tbl", ["/one.parquet", "/two.parquet"])
 
-    with pytest.raises(RuntimeError, match="different physical.*use DuckDB"):
-        _executor(cursor).execute(
-            _reflection(["/one.parquet", "/two.parquet"]), parser, None, lambda _event: None,
-        )
+    sql = cursor.execute.call_args.args[0]
+    assert "timestamp_micros(`event_ts` DIV 1000) AS `event_ts`" in sql
+    assert "SELECT `event_ts` FROM parquet." in sql

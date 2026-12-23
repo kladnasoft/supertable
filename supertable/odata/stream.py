@@ -63,6 +63,11 @@ class ODataPolicyChanged(PermissionError):
     """
 
 
+def _sql_identifier(value: Any) -> str:
+    """Keep a service-supplied column name inside one quoted identifier."""
+    return '"' + str(value).replace('"', '""') + '"'
+
+
 def _sql_literal(value: Any) -> str:
     """Render a boundary value as a SQL literal.
 
@@ -118,18 +123,18 @@ def keyset_predicate(boundary: Optional[Dict[str, Any]]) -> Optional[str]:
         op = ">" if direction == "asc" else "<"
         literal = _sql_literal(term.get("value"))
         equals = " AND ".join(
-            f'"{quoted[j]}" = {_sql_literal(terms[j].get("value"))}'
+            f'{_sql_identifier(quoted[j])} = {_sql_literal(terms[j].get("value"))}'
             for j in range(i)
         )
-        strict = f'"{column}" {op} {literal}'
+        strict = f'{_sql_identifier(column)} {op} {literal}'
         clauses.append(f"({equals} AND {strict})" if equals else f"({strict})")
 
     # Final tiebreaker: identical on every sort column, resume after the row.
     equals_all = " AND ".join(
-        f'"{quoted[j]}" = {_sql_literal(terms[j].get("value"))}'
+        f'{_sql_identifier(quoted[j])} = {_sql_literal(terms[j].get("value"))}'
         for j in range(len(terms))
     )
-    tail = f'"{ROWID_COLUMN}" > {int(identity)}'
+    tail = f'{_sql_identifier(ROWID_COLUMN)} > {int(identity)}'
     clauses.append(f"({equals_all} AND {tail})" if equals_all else f"({tail})")
 
     return " OR ".join(clauses)
@@ -260,11 +265,11 @@ def query_odata_sql_stream(
                            expose_rowid=True)
 
     if out is not None:
-        # Recorded after the read is planned, so it names the engine that will
-        # actually run rather than the one AUTO would have guessed earlier.
-        out["selected_engine"] = getattr(
-            getattr(reader, "plan_stats", None), "stats", None,
-        ) and _engine_from_stats(reader.plan_stats) or "duckdb"
+        # The last entry is the actual execution; an earlier entry can be AUTO's
+        # initial choice before a compatibility fallback.
+        out["selected_engine"] = _engine_from_stats(
+            getattr(reader, "plan_stats", None),
+        ) or "unknown"
 
     deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec else None
     return ODataStream(handle, cancel_event=cancel_event, deadline=deadline,
@@ -272,7 +277,7 @@ def query_odata_sql_stream(
 
 
 def _engine_from_stats(plan_stats: Any) -> Optional[str]:
-    for entry in getattr(plan_stats, "stats", None) or []:
+    for entry in reversed(getattr(plan_stats, "stats", None) or []):
         if isinstance(entry, dict) and "ENGINE" in entry:
             return str(entry["ENGINE"])
     return None

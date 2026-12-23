@@ -2570,8 +2570,8 @@ class StreamHandle:
         The decision is made against real data rather than the type alone,
         because int64 cannot hold every ``decimal128(38, 0)``: an integer sum
         past 2**63 does not fit. The buffered path can discover that late and
-        widen the whole table to float64, but a stream has already told its
-        consumer what to expect, so it has to know *before* it answers.
+        keep the whole column as exact decimal, but a stream has already told
+        its consumer what to expect, so it has to know *before* it answers.
 
         Peeking one batch is what makes that possible. If it casts, int64 is
         advertised and every batch is cast to it; if it does not, the raw
@@ -2649,9 +2649,9 @@ class StreamHandle:
         """Yield every batch as the engine gave it (:attr:`schema_as_read`),
         then release resources as ``batches`` does.
 
-        For a consumer that holds the whole result before it uses it
-        (``arrow_result.materialize``): it settles each column's type on all
-        of the column's values, where ``batches`` has to settle it on the
+        For a consumer that settles each column's type on all of its values
+        (``arrow_result.materialize``), including an IPC replay when needed;
+        ``batches`` has to settle it on the
         first batch.  A result whose first whole number past 2**63 lay in a
         later batch was an error through ``execute`` for that reason, and an
         answer when its rows came in another order.

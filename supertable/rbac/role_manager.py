@@ -391,7 +391,18 @@ class RoleManager:
         if role_name:
             role_doc["role_name"] = role_name
 
-        self._catalog.rbac_create_role(org, sup, role_id, role_doc)
+        try:
+            self._catalog.rbac_create_role(org, sup, role_id, role_doc)
+        except ValueError:
+            if role_name:
+                existing_id = self._catalog.rbac_get_role_id_by_name(org, sup, role_name)
+                existing = (
+                    self._catalog.get_role_details(org, sup, existing_id) or {}
+                    if existing_id else {}
+                )
+                if existing_id and existing.get("content_hash") == rcs.content_hash:
+                    return existing_id
+            raise
         logger.debug(f"Role created: {role_id} ({rcs.role.value})")
 
         # Creating a role was the only RBAC mutation that emitted nothing,
@@ -477,16 +488,8 @@ class RoleManager:
             update_fields[EXACT_POLICY_IDENTIFIERS] = rcs.content_hash
         update_fields["content_hash"] = rcs.content_hash
 
-        # If role_name changed, update the name_to_id mapping
         if new_name is not None and new_name != old_name:
             update_fields["role_name"] = new_name
-            name_key = RK.rbac_rolename_to_id(org, sup)
-            pipe = self._catalog.r.pipeline()
-            if old_name:
-                pipe.hdel(name_key, old_name.lower())
-            if new_name:
-                pipe.hset(name_key, new_name.lower(), role_id)
-            pipe.execute()
 
         self._catalog.rbac_update_role(org, sup, role_id, update_fields)
         logger.debug(f"Role updated: {role_id}")

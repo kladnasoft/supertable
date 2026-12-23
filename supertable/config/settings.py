@@ -123,6 +123,20 @@ class Settings:
     mismatch bugs.
     """
 
+    def __repr__(self) -> str:
+        sensitive = (
+            "SECRET", "TOKEN", "PASSWORD", "ACCESS_KEY", "STORAGE_KEY",
+            "CONNECTION_STRING", "SA_JSON", "REDIS_URL", "APPLICATION_CREDENTIALS",
+        )
+        parts = []
+        for item in self.__dataclass_fields__.values():
+            value = getattr(self, item.name)
+            rendered = "'<redacted>'" if any(
+                marker in item.name.upper() for marker in sensitive
+            ) else repr(value)
+            parts.append(f"{item.name}={rendered}")
+        return f"{type(self).__name__}({', '.join(parts)})"
+
     # ── Core ─────────────────────────────────────────────────────────
     SUPERTABLE_HOME: str = "~/supertable"         # SUPERTABLE_HOME
     SUPERTABLE_ORGANIZATION: str = ""            # SUPERTABLE_ORGANIZATION
@@ -296,7 +310,7 @@ class Settings:
     # more until they close).  1 is one database for the whole process.
     # <= 0: no bound, and no read ever shares a database with another
     # thread's.
-    SUPERTABLE_DUCKDB_POOL_MAX: int = 0             # SUPERTABLE_DUCKDB_POOL_MAX
+    SUPERTABLE_DUCKDB_POOL_MAX: int = 4             # SUPERTABLE_DUCKDB_POOL_MAX (0 = explicitly unlimited)
     # Idle time (seconds) after which a database no read is open on is closed,
     # with its deletion-vector tables and kept views, when the next read
     # starts or ends.  The first database of the pool is never closed for
@@ -314,7 +328,6 @@ class Settings:
     SUPERTABLE_SPARK_QUERY_TIMEOUT: int = 300      # SUPERTABLE_SPARK_QUERY_TIMEOUT
     SUPERTABLE_SPARK_STATEMENT_TIMEOUT: int = 120  # SUPERTABLE_SPARK_STATEMENT_TIMEOUT
     SUPERTABLE_SPARK_CONNECT_TIMEOUT: int = 30     # SUPERTABLE_SPARK_CONNECT_TIMEOUT
-    SUPERTABLE_SPARK_BATCH_SIZE: int = 50          # SUPERTABLE_SPARK_BATCH_SIZE
     # Spark file access.  Default False → Spark scans direct s3a://bucket/key
     # paths using its own fs.s3a.* credentials, independent of the DuckDB
     # presign setting that shapes the shared reflection file list.  True →
@@ -327,6 +340,7 @@ class Settings:
     SUPERTABLE_REDIS_HOST: str = "localhost"      # SUPERTABLE_REDIS_HOST
     SUPERTABLE_REDIS_PORT: int = 6379             # SUPERTABLE_REDIS_PORT
     SUPERTABLE_REDIS_DB: int = 0                  # SUPERTABLE_REDIS_DB
+    SUPERTABLE_REDIS_TIMEOUT: float = 5.0         # SUPERTABLE_REDIS_TIMEOUT (connect/read seconds)
     SUPERTABLE_REDIS_PASSWORD: str = ""           # SUPERTABLE_REDIS_PASSWORD
     SUPERTABLE_REDIS_USERNAME: str = ""           # SUPERTABLE_REDIS_USERNAME
     SUPERTABLE_REDIS_SSL: bool = False            # SUPERTABLE_REDIS_SSL
@@ -476,6 +490,8 @@ class Settings:
     SUPERTABLE_STREAM_DEADLINE_SEC: int = 3600
     # How long a finished job's spilled chunks and Redis keys survive.
     SUPERTABLE_STREAM_JOB_TTL_SEC: int = 3600
+    # Worker threads and at most sixteen admitted running/queued background jobs.
+    SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS: int = 4
     SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES: int = 64   # SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES
 
     # Read-path file pruning: when True the estimator uses the stats artifact to
@@ -515,6 +531,7 @@ class Settings:
     SUPERTABLE_AUDIT_ALERT_WEBHOOK: str = ""                 # SUPERTABLE_AUDIT_ALERT_WEBHOOK
     SUPERTABLE_AUDIT_LEGAL_HOLD: bool = False                # SUPERTABLE_AUDIT_LEGAL_HOLD
     SUPERTABLE_AUDIT_FERNET_KEY: str = ""                    # SUPERTABLE_AUDIT_FERNET_KEY
+    SUPERTABLE_AUDIT_PROOF_KEY: str = ""                     # SUPERTABLE_AUDIT_PROOF_KEY (separate HMAC key)
     SUPERTABLE_AUDIT_SIEM_ENABLED: bool = True               # SUPERTABLE_AUDIT_SIEM_ENABLED
     SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS: int = 10            # SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS
 
@@ -678,7 +695,7 @@ def _build_settings() -> Settings:
             "SUPERTABLE_DUCKDB_VIEW_CACHE_MAX_CHARS", 4 * 1024 * 1024),
         SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_VIEW_CACHE_TTL_SEC", 300),
         SUPERTABLE_DUCKDB_POOL_ENABLED=_env_bool("SUPERTABLE_DUCKDB_POOL_ENABLED", True),
-        SUPERTABLE_DUCKDB_POOL_MAX=_env_int("SUPERTABLE_DUCKDB_POOL_MAX", 0),
+        SUPERTABLE_DUCKDB_POOL_MAX=_env_int("SUPERTABLE_DUCKDB_POOL_MAX", 4),
         SUPERTABLE_DUCKDB_POOL_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_POOL_TTL_SEC", 300),
         SUPERTABLE_DEBUG_TIMINGS=_env_bool("SUPERTABLE_DEBUG_TIMINGS", False),
 
@@ -692,7 +709,6 @@ def _build_settings() -> Settings:
         SUPERTABLE_SPARK_QUERY_TIMEOUT=_env_int("SUPERTABLE_SPARK_QUERY_TIMEOUT", 300),
         SUPERTABLE_SPARK_STATEMENT_TIMEOUT=_env_int("SUPERTABLE_SPARK_STATEMENT_TIMEOUT", 120),
         SUPERTABLE_SPARK_CONNECT_TIMEOUT=_env_int("SUPERTABLE_SPARK_CONNECT_TIMEOUT", 30),
-        SUPERTABLE_SPARK_BATCH_SIZE=_env_int("SUPERTABLE_SPARK_BATCH_SIZE", 50),
         SUPERTABLE_SPARK_PRESIGNED=_env_bool("SUPERTABLE_SPARK_PRESIGNED", False),
 
         # ── Redis ────────────────────────────────────────────────────
@@ -700,6 +716,7 @@ def _build_settings() -> Settings:
         SUPERTABLE_REDIS_HOST=_env_str("SUPERTABLE_REDIS_HOST", "localhost"),
         SUPERTABLE_REDIS_PORT=_env_int("SUPERTABLE_REDIS_PORT", 6379),
         SUPERTABLE_REDIS_DB=_env_int("SUPERTABLE_REDIS_DB", 0),
+        SUPERTABLE_REDIS_TIMEOUT=_env_float("SUPERTABLE_REDIS_TIMEOUT", 5.0),
         SUPERTABLE_REDIS_PASSWORD=_env_str("SUPERTABLE_REDIS_PASSWORD"),
         SUPERTABLE_REDIS_USERNAME=_env_str("SUPERTABLE_REDIS_USERNAME"),
         SUPERTABLE_REDIS_SSL=_env_bool("SUPERTABLE_REDIS_SSL", False),
@@ -794,6 +811,7 @@ def _build_settings() -> Settings:
         SUPERTABLE_STREAM_MAX_SPILL_BYTES=_env_int("SUPERTABLE_STREAM_MAX_SPILL_BYTES", 0),
         SUPERTABLE_STREAM_DEADLINE_SEC=_env_int("SUPERTABLE_STREAM_DEADLINE_SEC", 3600),
         SUPERTABLE_STREAM_JOB_TTL_SEC=_env_int("SUPERTABLE_STREAM_JOB_TTL_SEC", 3600),
+        SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS=_env_int("SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS", 4),
         SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES=_env_int("SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES", 64),
         SUPERTABLE_READ_PRUNING_ENABLED=_env_bool("SUPERTABLE_READ_PRUNING_ENABLED", True),
         SUPERTABLE_READ_PROJECTION_SIZING_ENABLED=_env_bool("SUPERTABLE_READ_PROJECTION_SIZING_ENABLED", True),
@@ -812,6 +830,7 @@ def _build_settings() -> Settings:
         SUPERTABLE_AUDIT_ALERT_WEBHOOK=_env_str("SUPERTABLE_AUDIT_ALERT_WEBHOOK"),
         SUPERTABLE_AUDIT_LEGAL_HOLD=_env_bool("SUPERTABLE_AUDIT_LEGAL_HOLD", False),
         SUPERTABLE_AUDIT_FERNET_KEY=_env_str("SUPERTABLE_AUDIT_FERNET_KEY"),
+        SUPERTABLE_AUDIT_PROOF_KEY=_env_str("SUPERTABLE_AUDIT_PROOF_KEY"),
         SUPERTABLE_AUDIT_SIEM_ENABLED=_env_bool("SUPERTABLE_AUDIT_SIEM_ENABLED", True),
         SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS=_env_int("SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS", 10),
         # Data Sharing
