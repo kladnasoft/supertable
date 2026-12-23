@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import socket
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -24,6 +27,7 @@ import supertable.redis_connector as rc
 def _connector_settings(**over):
     base = dict(
         SUPERTABLE_REDIS_HOST="localhost", SUPERTABLE_REDIS_PORT=6379, SUPERTABLE_REDIS_DB=0,
+        SUPERTABLE_REDIS_TIMEOUT=5.0,
         SUPERTABLE_REDIS_USERNAME="", SUPERTABLE_REDIS_PASSWORD="", SUPERTABLE_REDIS_SSL=False,
         SUPERTABLE_REDIS_URL="", SUPERTABLE_REDIS_SENTINEL=False, SUPERTABLE_REDIS_SENTINELS="",
         SUPERTABLE_REDIS_SENTINEL_MASTER="mymaster", effective_redis_sentinel_password="",
@@ -165,3 +169,150 @@ def test_infra_url_scheme_decides_tls_and_credentials_are_decoded(infra):
     kw = infra(SUPERTABLE_REDIS_URL="redis://default:ab%2Fc@h:6379/0", SUPERTABLE_REDIS_SSL=True)
     assert (kw["ssl"], kw["password"]) == (False, "ab/c")
     assert infra(SUPERTABLE_REDIS_URL="rediss://:pw@h:10000")["ssl"] is True
+
+
+# --------------------------------------------------------------------------- #
+# K-29: bounded sockets and strict Sentinel configuration
+# --------------------------------------------------------------------------- #
+
+def test_timeout_defaults_to_five_and_separates_cached_clients(monkeypatch):
+    default = _options(monkeypatch)
+    shorter = _options(monkeypatch, SUPERTABLE_REDIS_TIMEOUT=1.25)
+    longer = _options(monkeypatch, SUPERTABLE_REDIS_TIMEOUT=2.5)
+
+    assert default.timeout == 5.0
+    assert rc._options_cache_key(shorter) != rc._options_cache_key(longer)
+
+
+def test_timeout_must_be_positive(monkeypatch):
+    with pytest.raises(ValueError, match="greater than zero"):
+        _options(monkeypatch, SUPERTABLE_REDIS_TIMEOUT=0)
+
+
+def test_standalone_client_gets_connect_and_read_timeouts(monkeypatch):
+    _, ctor, _ = _build(
+        monkeypatch,
+        {"cluster_enabled": 0},
+        SUPERTABLE_REDIS_TIMEOUT=1.25,
+    )
+
+    kwargs = ctor.call_args.kwargs
+    assert kwargs["socket_timeout"] == 1.25
+    assert kwargs["socket_connect_timeout"] == 1.25
+
+
+def test_sentinel_and_master_get_the_same_timeouts(monkeypatch):
+    options = _options(
+        monkeypatch,
+        SUPERTABLE_REDIS_SENTINEL=True,
+        SUPERTABLE_REDIS_SENTINELS="sentinel-a:26379,sentinel-b:26379",
+        SUPERTABLE_REDIS_TIMEOUT=1.25,
+    )
+    master = MagicMock()
+    sentinel = MagicMock()
+    sentinel.master_for.return_value = master
+    sentinel_ctor = MagicMock(return_value=sentinel)
+    monkeypatch.setattr(rc, "Sentinel", sentinel_ctor)
+
+    assert rc._build_redis_client(options, True) is master
+
+    outer = sentinel_ctor.call_args.kwargs
+    assert outer["socket_timeout"] == 1.25
+    assert outer["socket_connect_timeout"] == 1.25
+    assert outer["sentinel_kwargs"]["socket_timeout"] == 1.25
+    assert outer["sentinel_kwargs"]["socket_connect_timeout"] == 1.25
+    master_kwargs = sentinel.master_for.call_args.kwargs
+    assert master_kwargs["socket_timeout"] == 1.25
+    assert master_kwargs["socket_connect_timeout"] == 1.25
+
+
+def test_sentinel_without_hosts_never_falls_back_to_standalone(monkeypatch):
+    options = _options(
+        monkeypatch,
+        SUPERTABLE_REDIS_SENTINEL=True,
+        SUPERTABLE_REDIS_SENTINELS="",
+    )
+    standalone = MagicMock()
+    monkeypatch.setattr(rc.redis, "Redis", standalone)
+
+    with pytest.raises(redis.ConnectionError, match="requires at least one"):
+        rc._build_redis_client(options, True)
+    standalone.assert_not_called()
+
+
+def test_unreachable_strict_sentinel_raises_without_constructing_a_fallback(monkeypatch):
+    options = _options(
+        monkeypatch,
+        SUPERTABLE_REDIS_SENTINEL=True,
+        SUPERTABLE_REDIS_SENTINELS="sentinel-a:26379",
+        SUPERTABLE_REDIS_TIMEOUT=0.01,
+    )
+    master = MagicMock()
+    master.ping.side_effect = redis.ConnectionError("Sentinel unavailable")
+    sentinel = MagicMock()
+    sentinel.master_for.return_value = master
+    monkeypatch.setattr(rc, "Sentinel", MagicMock(return_value=sentinel))
+    standalone = MagicMock()
+    monkeypatch.setattr(rc.redis, "Redis", standalone)
+
+    started = time.monotonic()
+    with pytest.raises(redis.ConnectionError, match="Sentinel unavailable"):
+        rc._build_redis_client(options, True)
+
+    assert time.monotonic() - started < 1.0
+    standalone.assert_not_called()
+
+
+def test_blackholed_socket_read_times_out(monkeypatch):
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    listener.settimeout(0.05)
+    port = listener.getsockname()[1]
+    stop = threading.Event()
+    accepted = []
+
+    def accept_connections():
+        while not stop.is_set():
+            try:
+                connection, _ = listener.accept()
+                accepted.append(connection)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+
+    thread = threading.Thread(target=accept_connections, daemon=True)
+    thread.start()
+    options = _options(
+        monkeypatch,
+        SUPERTABLE_REDIS_HOST="127.0.0.1",
+        SUPERTABLE_REDIS_PORT=port,
+        SUPERTABLE_REDIS_TIMEOUT=0.05,
+    )
+    client = None
+    try:
+        client = rc._build_redis_client(options, True)
+        started = time.monotonic()
+        with pytest.raises(redis.TimeoutError):
+            client.ping()
+        assert time.monotonic() - started < 0.5
+    finally:
+        if client is not None:
+            client.close()
+        stop.set()
+        for connection in accepted:
+            connection.close()
+        listener.close()
+        thread.join(timeout=1.0)
+
+
+def test_infra_applies_socket_timeouts(infra):
+    kwargs = infra(SUPERTABLE_REDIS_TIMEOUT=1.25)
+    assert kwargs["socket_timeout"] == 1.25
+    assert kwargs["socket_connect_timeout"] == 1.25
+
+
+def test_infra_sentinel_without_hosts_is_refused(infra):
+    with pytest.raises(redis.ConnectionError, match="requires at least one"):
+        infra(SUPERTABLE_REDIS_SENTINEL=True, SUPERTABLE_REDIS_SENTINELS="")

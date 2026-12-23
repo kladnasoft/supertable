@@ -248,13 +248,13 @@ Job states are `pending`, `running`, `done`, `failed`, `cancelled`, and `expired
 | `SUPERTABLE_STREAM_MAX_AHEAD_CHUNKS` | `0` | Zero disables producer waiting for acknowledgements |
 | `SUPERTABLE_STREAM_MAX_SPILL_BYTES` | `0` | Zero disables the stored-byte cap |
 | `SUPERTABLE_STREAM_DEADLINE_SEC` | `3600` | Default job execution deadline |
-| `SUPERTABLE_STREAM_JOB_TTL_SEC` | `3600` | Redis record/chunk-reference TTL, refreshed on updates |
+| `SUPERTABLE_STREAM_JOB_TTL_SEC` | `3600` | Redis job-record TTL, refreshed on updates; chunk references persist until successful cleanup |
 
 `iter_job_batches(..., follow=True, poll_interval=0.1, timeout=None, acknowledge=True)` reads available chunks in order and follows running jobs. It acknowledges each consumed chunk by default. Failed jobs raise after their available chunks are consumed; cancelled and expired jobs end without that failure exception, so inspect the final job record when completeness matters.
 
 `JobStore.cancel()` sets a cancellation marker. The runner checks cancellation and deadlines while consuming results and uses a watcher to interrupt the handle. Buffered batches not yet written as a chunk are discarded on cancellation; previously written chunks remain available.
 
-`JobStore.delete(..., storage=storage)` attempts to delete referenced chunks and removes Redis records. `reap()` removes index entries for jobs whose records have expired. Redis TTL expiration does not itself delete storage objects, and once chunk references expire the reaper may no longer know their paths. These helpers do not implement role checks for reading or cancelling stored jobs; services must enforce job ownership/access before calling them.
+`JobStore.delete(..., storage=storage)` deletes referenced chunks before removing Redis records. Missing objects are accepted for idempotent retries; other storage failures preserve the inventory. When `storage` is omitted, the configured backend is resolved automatically. `reap()` removes index entries for jobs whose records have expired and performs the same storage-first cleanup. Chunk references no longer expire before cleanup, so their paths remain available to the reaper. Redis TTL expiration of the job document does not itself delete storage objects. These helpers do not implement role checks for reading or cancelling stored jobs; services must enforce job ownership/access before calling them.
 
 ## 7. OData service helpers
 

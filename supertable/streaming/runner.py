@@ -15,6 +15,7 @@ from __future__ import annotations
 import atexit
 import json
 import threading
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
@@ -59,6 +60,21 @@ from supertable.streaming.jobs import (
 _INFLIGHT: Dict[str, Dict[str, Any]] = {}
 _INFLIGHT_LOCK = threading.Lock()
 _SHUTTING_DOWN = threading.Event()
+_JOB_ADMISSION = threading.BoundedSemaphore(16)
+_JOB_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_JOB_EXECUTOR_LOCK = threading.Lock()
+
+
+def _job_executor() -> ThreadPoolExecutor:
+    global _JOB_EXECUTOR
+    with _JOB_EXECUTOR_LOCK:
+        if _JOB_EXECUTOR is None:
+            workers = max(1, int(settings.SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS or 4))
+            _JOB_EXECUTOR = ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix="stream-job",
+            )
+        return _JOB_EXECUTOR
 
 
 def _register(job_id: str, **entry) -> None:
@@ -107,15 +123,29 @@ def shutdown(timeout: float = 5.0) -> int:
 
     deadline = time.time() + timeout
     for job_id, entry in entries:
+        future = entry.get("future")
+        if future is not None:
+            future.cancel()
         thread = entry.get("thread")
-        if thread is None or not thread.is_alive():
-            continue
-        thread.join(max(0.0, deadline - time.time()))
-        if thread.is_alive():
-            logger.warning(
-                f"[stream.shutdown] job {job_id} did not stop within "
-                f"{timeout}s; it will be abandoned"
-            )
+        if thread is not None and thread.is_alive():
+            thread.join(max(0.0, deadline - time.time()))
+            if thread.is_alive():
+                logger.warning(
+                    f"[stream.shutdown] job {job_id} did not stop within "
+                    f"{timeout}s; it will be abandoned"
+                )
+        if future is not None:
+            try:
+                future.result(timeout=max(0.0, deadline - time.time()))
+            except CancelledError:
+                pass
+            except TimeoutError:
+                logger.warning(
+                    f"[stream.shutdown] job {job_id} did not stop within "
+                    f"{timeout}s; it will be abandoned"
+                )
+            except Exception as e:
+                logger.warning(f"[stream.shutdown] job {job_id} stopped with: {e}")
     return len(entries)
 
 
@@ -423,6 +453,18 @@ def iter_job_batches(
         time.sleep(poll_interval)
 
 
+def _run_admitted_job(rec: JobRecord, store: JobStore, start: threading.Event) -> JobRecord:
+    try:
+        start.wait()
+        if _SHUTTING_DOWN.is_set():
+            store.set_state(rec, JobState.CANCELLED, "process is shutting down")
+            return rec
+        return run_job(rec, store)
+    finally:
+        _unregister(rec.job_id)
+        _JOB_ADMISSION.release()
+
+
 def submit_and_run(
     organization: str,
     super_name: str,
@@ -437,19 +479,44 @@ def submit_and_run(
 ) -> JobRecord:
     """Create a job and start it. Returns as soon as the job exists.
 
-    ``background`` runs it on a thread in this process, which is the shape an
-    API container wants: the request returns a job id immediately and the
-    consumer pulls from whichever instance it reaches next.
+    ``background`` uses a shared bounded worker pool. If all sixteen admission
+    slots are occupied, the returned job is marked failed with a capacity error
+    instead of creating another pending thread.
     """
     store = store or JobStore()
     rec = store.create(organization, super_name, sql, role_name,
                        deadline_sec=deadline_sec, batch_rows=batch_rows,
                        fullscan=fullscan)
     if background:
-        thread = threading.Thread(target=run_job, args=(rec, store), daemon=True,
-                                  name=f"stream-job-{rec.job_id}")
-        _register(rec.job_id, thread=thread)
-        thread.start()
+        if not _JOB_ADMISSION.acquire(blocking=False):
+            store.set_state(
+                rec,
+                JobState.FAILED,
+                "streaming capacity exhausted: 16 jobs are already admitted",
+            )
+            return rec
+
+        start = threading.Event()
+        try:
+            future: Future = _job_executor().submit(_run_admitted_job, rec, store, start)
+        except Exception:
+            _JOB_ADMISSION.release()
+            store.set_state(rec, JobState.FAILED, "streaming worker submission failed")
+            raise
+
+        _register(rec.job_id, future=future)
+
+        def _cancelled_before_start(done: Future) -> None:
+            if not done.cancelled():
+                return
+            try:
+                store.set_state(rec, JobState.CANCELLED, "process is shutting down")
+            finally:
+                _unregister(rec.job_id)
+                _JOB_ADMISSION.release()
+
+        future.add_done_callback(_cancelled_before_start)
+        start.set()
     else:
         run_job(rec, store)
     return rec

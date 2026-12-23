@@ -38,6 +38,8 @@ from __future__ import annotations
 import json
 import os
 import socket
+import uuid
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
 from supertable.config.settings import settings
@@ -126,6 +128,22 @@ def _today_utc_date() -> str:
 # this many days rather than accumulating in Redis forever.
 _MONITOR_TTL_DAYS: int = 7
 
+_LUA_MONITOR_RPUSH_DEDUP = """
+local partition = KEYS[1]
+local dedup = KEYS[2]
+local payload = ARGV[1]
+local expire_at = tonumber(ARGV[2])
+if redis.call('EXISTS', dedup) == 1 then return 0 end
+local reserved = redis.call('SET', dedup, '1', 'NX', 'EXAT', expire_at)
+if not reserved then return 0 end
+local ok, result = pcall(redis.call, 'RPUSH', partition, payload)
+if not ok then
+    redis.call('DEL', dedup)
+    error(result)
+end
+return 1
+"""
+
 
 def _partition_expire_at(date: str) -> int:
     """Absolute EXPIREAT epoch (seconds) for a monitoring partition.
@@ -181,6 +199,12 @@ class _MonitorKey:
         date = _today_utc_date()
         key = RK.monitor_partition(self.organization, self.monitor_type, date)
         return key, _partition_expire_at(date)
+
+    def dedup_key(self, partition_key: str, monitor_id: str) -> str:
+        date = partition_key.rsplit(":", 1)[-1]
+        return RK.monitor_metric_dedup(
+            self.organization, self.monitor_type, date, monitor_id,
+        )
 
 
 class _AsyncMonitoringLogger:
@@ -260,11 +284,11 @@ class _AsyncMonitoringLogger:
         """
         Enqueue a metric. Never blocks the caller; if queue is full, drop the metric.
         """
-        if "recorded_at" not in payload or "instance_id" not in payload:
-            payload = dict(payload)
-            if "recorded_at" not in payload:
-                payload["recorded_at"] = time.time()
-            payload.setdefault("instance_id", _MONITORING_INSTANCE_ID)
+        payload = dict(payload)
+        if "recorded_at" not in payload:
+            payload["recorded_at"] = time.time()
+        payload.setdefault("instance_id", _MONITORING_INSTANCE_ID)
+        payload["_monitor_id"] = uuid.uuid4().hex
 
         with self.queue_stats_lock:
             self.queue_stats["total_received"] += 1
@@ -292,16 +316,19 @@ class _AsyncMonitoringLogger:
         """
         deadline = time.time() + max(0.0, float(timeout_s))
 
-        # Block worker shipping while we drain & ship queued items.
-        with self._ship_lock:
+        acquired = self._ship_lock.acquire(timeout=max(0.0, float(timeout_s)))
+        if not acquired:
+            raise TimeoutError("Monitoring flush timed out waiting for the active shipment")
+        try:
             batch = self._drain_batch(deadline=deadline, allow_wait=False)
-            if not batch:
-                return
-            self._set_current_batch(batch)
-            try:
-                self._ship_batch(batch)
-            finally:
-                self._clear_current_batch()
+            if batch:
+                self._set_current_batch(batch)
+                try:
+                    self._ship_batch(batch)
+                finally:
+                    self._clear_current_batch()
+        finally:
+            self._ship_lock.release()
 
         with self.queue_stats_lock:
             self.queue_stats["current_size"] = self.queue.qsize()
@@ -425,6 +452,31 @@ class _AsyncMonitoringLogger:
         with self.queue_stats_lock:
             self.current_batch = []
 
+    @staticmethod
+    def _identified_metric(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if "_monitor_id" in payload:
+            return payload
+        identified = dict(payload)
+        identified["_monitor_id"] = uuid.uuid4().hex
+        return identified
+
+    @staticmethod
+    def _serialize_metric(payload: Dict[str, Any]) -> str:
+        public = {key: value for key, value in payload.items() if key != "_monitor_id"}
+        return json.dumps(public, ensure_ascii=False, separators=(",", ":"))
+
+    def _push_metric_script(self, client, partition_key: str, expire_at: int, payload: Dict[str, Any]):
+        script = getattr(self, "_dedup_script", None)
+        if script is None:
+            script = self._redis.r.register_script(_LUA_MONITOR_RPUSH_DEDUP)
+            self._dedup_script = script
+        monitor_id = str(payload["_monitor_id"])
+        return script(
+            keys=[partition_key, self._key.dedup_key(partition_key, monitor_id)],
+            args=[self._serialize_metric(payload), str(expire_at)],
+            client=client,
+        )
+
     def _ship_batch(self, batch: list) -> None:
         """
         Ship a batch.  Only counts items as processed after successful delivery.
@@ -443,22 +495,24 @@ class _AsyncMonitoringLogger:
         at most ``_MONITOR_TTL_DAYS`` after its date (idempotent — the
         timestamp is fixed per date, so re-shipping never extends it).
         """
+        batch = [self._identified_metric(payload) for payload in batch]
         shipped = 0
         if self._ship_to_redis and self._redis is not None:
+            partition = None
             try:
                 target_key, expire_at = self._key.redis_partition_today()
+                partition = (target_key, expire_at)
                 pipe = self._redis.r.pipeline()
                 for payload in batch:
-                    s = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                    pipe.rpush(target_key, s)
+                    self._push_metric_script(pipe, target_key, expire_at, payload)
                 pipe.expireat(target_key, expire_at)
                 pipe.execute()
                 shipped = len(batch)
             except Exception:
-                # Pipeline failed — fall back to per-item shipping.
+                # The same idempotency keys make ambiguous and partial retries safe.
                 for payload in batch:
                     try:
-                        self._ship_one(payload)
+                        self._ship_one(payload, partition=partition)
                         shipped += 1
                     except Exception:
                         pass
@@ -476,23 +530,26 @@ class _AsyncMonitoringLogger:
             if failed > 0:
                 self.queue_stats["total_dropped"] += failed
 
-    def _ship_one(self, payload: Dict[str, Any]) -> None:
+    def _ship_one(
+        self,
+        payload: Dict[str, Any],
+        *,
+        partition: Optional[tuple[str, int]] = None,
+    ) -> None:
+        payload = self._identified_metric(payload)
         if not self._ship_to_redis or self._redis is None:
-            logger.debug(f"[monitor] {self._key.path_key} metric: {payload}")
+            public = {key: value for key, value in payload.items() if key != "_monitor_id"}
+            logger.debug(f"[monitor] {self._key.path_key} metric: {public}")
             return
 
-        s = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        # RedisConnector in your code exposes "r" as the redis client.
-        target_key, expire_at = self._key.redis_partition_today()
-        self._redis.r.rpush(target_key, s)
+        target_key, expire_at = partition or self._key.redis_partition_today()
+        self._push_metric_script(self._redis.r, target_key, expire_at, payload)
         self._redis.r.expireat(target_key, expire_at)
 
 
 # ---- singleton cache (one worker per key) ----
-# Bounded to prevent unbounded thread/Redis-connection growth in multi-tenant
-# environments.  When the cache is full, the least-recently-used entry is
-# evicted (its daemon thread stops on the next loop iteration via _stop event).
-_MONITORS: Dict[str, MonitoringLogger] = {}
+# Bounded LRU: eviction flushes before stopping the displaced worker.
+_MONITORS: OrderedDict[str, MonitoringLogger] = OrderedDict()
 _MONITORS_LOCK = threading.Lock()
 _MONITORS_MAX = settings.SUPERTABLE_MONITOR_CACHE_MAX
 
@@ -501,8 +558,8 @@ def _evict_oldest_monitor() -> None:
     """
     Evict one entry from _MONITORS.  Must be called with _MONITORS_LOCK held.
 
-    Strategy: evict the first key (oldest insertion in dict-order, Python 3.7+).
-    Signal the evicted logger's worker thread to stop so it doesn't leak.
+    Evict the least-recently-used key, drain it with a two-second bound,
+    and only then signal its worker to stop.
 
     Note: we intentionally do NOT close the evicted logger's Redis client.
     Since supertable.redis_connector.create_redis_client caches one
@@ -514,9 +571,11 @@ def _evict_oldest_monitor() -> None:
     """
     if not _MONITORS:
         return
-    oldest_key = next(iter(_MONITORS))
-    evicted = _MONITORS.pop(oldest_key)
-    # Signal the background worker to exit its loop gracefully.
+    oldest_key, evicted = _MONITORS.popitem(last=False)
+    try:
+        evicted.request_flush(timeout_s=2.0)
+    except Exception as e:
+        logger.warning(f"[monitor] eviction flush failed for {oldest_key}: {e}")
     stop_event = getattr(evicted, "_stop", None)
     if stop_event is not None:
         stop_event.set()
@@ -554,6 +613,7 @@ def get_monitoring_logger(
         with _MONITORS_LOCK:
             existing = _MONITORS.get(cache_key)
             if existing is not None:
+                _MONITORS.move_to_end(cache_key)
                 return existing
             # Evict oldest entry if cache is at capacity.
             if len(_MONITORS) >= _MONITORS_MAX:

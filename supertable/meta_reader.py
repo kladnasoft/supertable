@@ -5,6 +5,7 @@ import logging
 import json
 import time
 import threading
+from collections import OrderedDict
 from datetime import datetime
 from typing import List, Optional, Dict, Any, Set, Tuple
 
@@ -31,8 +32,9 @@ from supertable.simple_table import SimpleTable
 logger = logging.getLogger(__name__)
 
 
-# Small in-process cache to de-duplicate bursty reflection calls.
-_SUPER_META_CACHE: Dict[str, Tuple[int, float, dict, Dict[str, Any]]] = {}
+# Bounded LRU cache to de-duplicate bursty reflection calls.
+_SUPER_META_CACHE_MAX = 256
+_SUPER_META_CACHE: OrderedDict[str, Tuple[int, float, dict, Dict[str, Any]]] = OrderedDict()
 _SUPER_META_CACHE_LOCK = threading.Lock()
 
 def _super_meta_cache_ttl_s() -> float:
@@ -581,6 +583,8 @@ class MetaReader:
             now = time.monotonic()
             with _SUPER_META_CACHE_LOCK:
                 cached = _SUPER_META_CACHE.get(cache_key)
+                if cached is not None:
+                    _SUPER_META_CACHE.move_to_end(cache_key)
             if cached is not None:
                 cached_version, expires_at, cached_policy, cached_result = cached
                 if cached_version == root_version and now < expires_at and cached_policy == role_tables:
@@ -703,6 +707,9 @@ class MetaReader:
             expires_at = time.monotonic() + ttl_s
             with _SUPER_META_CACHE_LOCK:
                 _SUPER_META_CACHE[cache_key] = (root_version, expires_at, role_tables, result)
+                _SUPER_META_CACHE.move_to_end(cache_key)
+                while len(_SUPER_META_CACHE) > _SUPER_META_CACHE_MAX:
+                    _SUPER_META_CACHE.popitem(last=False)
 
         t_end = time.perf_counter()
         if debug_timings:

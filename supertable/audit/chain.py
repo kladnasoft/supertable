@@ -128,12 +128,24 @@ class MerkleProof:
     total_events: int = 0
     created_ms: int = field(default_factory=lambda: int(time.time() * 1000))
 
-    def add_instance(self, chain: InstanceChain, event_count: int = 0) -> None:
-        """Register an instance chain into this proof."""
-        self.instances[chain.instance_id] = {
+    def add_instance(
+        self,
+        chain: InstanceChain,
+        event_count: int = 0,
+        *,
+        start_head: Optional[str] = None,
+        start_batch_count: Optional[int] = None,
+    ) -> None:
+        """Register an instance chain and its optional retained-range anchor."""
+        record = {
             "head": chain.head,
             "batches": chain.batch_count,
         }
+        if start_head is not None:
+            record["start_head"] = start_head
+        if start_batch_count is not None:
+            record["start_batch_count"] = int(start_batch_count)
+        self.instances[chain.instance_id] = record
         self.total_events += event_count
 
     def compute_root(self) -> str:

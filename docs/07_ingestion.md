@@ -59,7 +59,7 @@ acme/warehouse/staging/
 
 `save_as_parquet` returns a filename, not a full path. It accepts `source="upload"`, `duration_ms=0`, `pipe_name=""`, and `pipe_id=""`. The JSON index records filename, nanosecond write time, row count, source, rounded duration, pipe metadata, and `status="ok"`. It is the source for `list_files`; that method does not scan storage for unindexed files.
 
-Saving and deleting require write access on `table_name="*"`; listing files and directory structure require metadata access on `"*"`. Stage initialization itself has no role parameter. Initialization, saving, and deletion use a Redis `SET NX EX` lock with a 30-second lease and token-checked release. A busy stage raises `RuntimeError`; this lock has no lease renewal. Writing a file and rewriting its JSON index are separate storage operations.
+Saving and deleting require write access on `table_name="*"`; listing files and directory structure require metadata access on `"*"`. Stage initialization itself has no role parameter. Initialization, saving, and deletion use the shared Redis heartbeat locker with a 30-second renewable lease and token-checked release. Ownership is checked before upload, before index replacement, and after publication; local atomic writes also check through the storage mutation hook. A busy stage raises `RuntimeError`, and a writer that loses the lease cannot publish its index update. Writing a file and rewriting its JSON index remain separate storage operations.
 
 `stage.delete(role_name=...)` deletes the stage directory, its index, and staging metadata, including pipe subkeys. It does not delete destination tables.
 
@@ -88,7 +88,7 @@ pipes.set_enabled("load_orders", False, role_name="superadmin")
 
 Construction requires the stage's Redis metadata to exist. `create` stores `staging_name`, `pipe_name`, `user_hash`, `simple_name`, `overwrite_columns`, `transformation=[]`, `updated_at_ns`, and `enabled`. It returns `redis://<organization>/<super_name>/<staging_name>/<pipe_name>` as an identifier.
 
-Creation checks write access for both the new destination and any destination already associated with that pipe name. Changing `enabled` and deleting check write access for the stored destination; reading checks metadata access. Missing destination metadata falls back to `"*"`. Pipe mutations share the stage lock key with staging, using a 10-second lease without renewal.
+Creation checks write access for both the new destination and any destination already associated with that pipe name. Changing `enabled` and deleting check write access for the stored destination; reading checks metadata access. Missing destination metadata falls back to `"*"`. Pipe mutations share the stage lock key with staging, using the same heartbeat locker with a 10-second renewable lease and ownership checks before mutation and publication.
 
 `create` rejects another pipe with the same destination and an equal overwrite-column configuration. The comparison uses the supplied value before storing `None` as `[]`, so omitted and empty overwrite lists are not handled consistently by this duplicate check. Creating the same pipe name updates its definition. `delete(pipe_name, role_name)` returns a boolean; `read` and `set_enabled` raise `FileNotFoundError` for a missing pipe.
 
@@ -133,12 +133,12 @@ Job states are `pending`, `running`, `done`, `failed`, `cancelled`, and `expired
 | `SUPERTABLE_STREAM_MAX_AHEAD_CHUNKS` | `0` | Producer waits for acknowledgements when nonzero; zero disables this limit. |
 | `SUPERTABLE_STREAM_MAX_SPILL_BYTES` | `0` | Stops production after the configured spill threshold is exceeded; zero disables the check. |
 | `SUPERTABLE_STREAM_DEADLINE_SEC` | `3600` | Default execution deadline; explicit `deadline_sec=0` removes it. |
-| `SUPERTABLE_STREAM_JOB_TTL_SEC` | `3600` | Redis record and chunk-index expiration, refreshed by updates. |
+| `SUPERTABLE_STREAM_JOB_TTL_SEC` | `3600` | Redis job-record expiration, refreshed by updates; the chunk index persists until successful cleanup. |
 
 `iter_job_batches(organization, job_id, ..., follow=True, poll_interval=0.1, timeout=None, acknowledge=True)` reads from chunk zero, polls for new chunks, and acknowledges each fully consumed chunk. `follow=False` reads available chunks and returns when caught up. The timeout is measured from iterator start, not reset after each chunk, and is checked while waiting without available chunks. Transient Redis errors have a bounded retry helper.
 
 `store.cancel(organization, job_id)` sets a Redis cancellation flag. The runner checks deadlines while processing batches and also starts a one-second watcher that cancels the engine handle. Deadline and spill-limit cancellation set `expired`; explicit cancellation sets `cancelled`. Unflushed pending batches are discarded on cancellation. The iterator raises for `failed` after delivering published chunks, but returns normally for `cancelled` and `expired`; inspect the final job record to distinguish these outcomes.
 
-The spill cap is checked after threshold-triggered flushes, not after the final remainder flush, and is not a strict storage quota. Acknowledgements advance a count; they do not delete chunks. Redis expiration does not delete object-storage data. Use `store.delete(organization, job_id, storage=...)` while chunk references still exist to attempt both kinds of cleanup. `reap` removes orphaned Redis index entries, but cannot recover paths after the chunk index has expired.
+The spill cap is checked after threshold-triggered flushes, not after the final remainder flush, and is not a strict storage quota. Acknowledgements advance a count; they do not delete chunks. Redis expiration of the job document does not delete object-storage data. Chunk references persist as the cleanup inventory. `store.delete(organization, job_id, storage=...)` and `reap` delete objects before metadata, preserve that inventory after failures, and accept already-missing objects on retry.
 
 The low-level job store and chunk iterator do not perform role checks themselves. Query execution delegates access control to `DataReader`; applications exposing job lookup, cancellation, deletion, or chunk access must restrict those operations to the appropriate users. The module's `shutdown(timeout=5.0)` cancels tracked local jobs and is registered with `atexit`.

@@ -45,6 +45,7 @@ from supertable.audit.events import (
     make_detail,
 )
 from supertable.audit.logger import (
+    AuditDeliveryError,
     get_audit_logger,
     shutdown_all,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "ActorType",
     "Actions",
     "make_detail",
+    "AuditDeliveryError",
 ]
 
 
@@ -138,6 +140,8 @@ def emit(
     try:
         audit_logger = get_audit_logger(organization)
         audit_logger.emit(event)
+    except AuditDeliveryError:
+        raise
     except Exception as e:
         logger.error("[audit] emit failed: %s — event: %s/%s", e, category, action)
 

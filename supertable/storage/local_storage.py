@@ -65,15 +65,32 @@ class LocalStorage(StorageInterface):
     def root(self) -> str:
         return self._root or get_app_home()
 
-    def absolute_path(self, path: str) -> str:
-        """Resolve a LOCAL key beneath the selected application home."""
+    def absolute_path(self, path: str, follow_final: bool = True) -> str:
+        """Resolve a LOCAL key without allowing it to escape the selected root."""
         key = os.fspath(path)
-        if os.path.isabs(key):
+        if self._root is None and os.path.isabs(key):
+            # Legacy application-home mode accepts absolute paths supplied by
+            # callers. An explicitly rooted backend is a contained boundary.
             return key
-        root = self.root
-        return os.path.join(os.fsencode(root) if isinstance(key, bytes) else root, key)
+        root = os.path.realpath(self.root)
+        if isinstance(key, bytes):
+            root = os.fsencode(root)
+        candidate = key if os.path.isabs(key) else os.path.join(root, key)
+        resolved = (
+            os.path.realpath(candidate) if follow_final else os.path.join(
+                os.path.realpath(os.path.dirname(candidate)),
+                os.path.basename(candidate),
+            )
+        )
+        try:
+            contained = os.path.commonpath([root, resolved]) == root
+        except ValueError:
+            contained = False
+        if not contained:
+            raise ValueError(f"LOCAL storage path escapes its root: {path!r}")
+        return resolved
 
-    def _mutation_path(self, path: str) -> str:
+    def _mutation_path(self, path: str, follow_final: bool = True) -> str:
         if self._root is None and not os.path.isabs(path):
             configured = unwritable_app_home()
             if configured is not None:
@@ -82,7 +99,7 @@ class LocalStorage(StorageInterface):
                     f"{configured!r} is unavailable. Use a writable SUPERTABLE_HOME "
                     "that points to the lake."
                 )
-        return self.absolute_path(path)
+        return self.absolute_path(path, follow_final=follow_final)
 
     def to_duckdb_path(self, key: str, prefer_httpfs: Optional[bool] = None) -> str:
         return self.absolute_path(key) if key and "://" not in key else key
@@ -200,6 +217,7 @@ class LocalStorage(StorageInterface):
         """
         if not os.path.isdir(self.absolute_path(path)):
             return []
+        self.absolute_path(os.path.join(path, pattern))
         return sorted(glob.glob(os.path.join(path, pattern), root_dir=self.root))
 
     def delete(self, path: str) -> None:
@@ -209,7 +227,7 @@ class LocalStorage(StorageInterface):
         For files and symlinks, os.remove() is used.
         For directories, shutil.rmtree() is used to remove the directory and its contents.
         """
-        full = self._mutation_path(path)
+        full = self._mutation_path(path, follow_final=False)
         if before_change.get() is not None and os.unlink in os.supports_dir_fd:
             # Drop and mirror cleanup remove individual entries. Pin the
             # parent *before* checking the lease, so a pause after the

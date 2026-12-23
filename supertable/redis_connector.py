@@ -25,6 +25,7 @@ class RedisOptions:
       - SUPERTABLE_REDIS_HOST (default: localhost)
       - SUPERTABLE_REDIS_PORT (default: 6379)
       - SUPERTABLE_REDIS_DB (default: 0)
+      - SUPERTABLE_REDIS_TIMEOUT (default: 5 connect/read seconds)
       - SUPERTABLE_REDIS_USERNAME (ACL user; ignored without a password)
       - SUPERTABLE_REDIS_PASSWORD
       - SUPERTABLE_REDIS_SSL (default: false)
@@ -44,6 +45,7 @@ class RedisOptions:
     host: str = field(init=False)
     port: int = field(init=False)
     db: int = field(init=False)
+    timeout: float = field(init=False)
     username: Optional[str] = field(init=False)
     password: Optional[str] = field(init=False)
     use_ssl: bool = field(init=False)
@@ -60,6 +62,9 @@ class RedisOptions:
         host = settings.SUPERTABLE_REDIS_HOST
         port = settings.SUPERTABLE_REDIS_PORT
         db = settings.SUPERTABLE_REDIS_DB
+        timeout = float(settings.SUPERTABLE_REDIS_TIMEOUT)
+        if timeout <= 0:
+            raise ValueError("SUPERTABLE_REDIS_TIMEOUT must be greater than zero")
         username = settings.SUPERTABLE_REDIS_USERNAME or None
         password = settings.SUPERTABLE_REDIS_PASSWORD or None
         use_ssl = settings.SUPERTABLE_REDIS_SSL
@@ -123,6 +128,7 @@ class RedisOptions:
         object.__setattr__(self, "host", host)
         object.__setattr__(self, "port", port)
         object.__setattr__(self, "db", db)
+        object.__setattr__(self, "timeout", timeout)
         object.__setattr__(self, "username", username)
         object.__setattr__(self, "password", password)
         object.__setattr__(self, "use_ssl", use_ssl)
@@ -147,6 +153,7 @@ def _options_cache_key(opts: RedisOptions) -> Tuple[Any, ...]:
         opts.host,
         opts.port,
         opts.db,
+        opts.timeout,
         opts.username,
         opts.password,
         opts.use_ssl,
@@ -186,11 +193,13 @@ def _build_redis_client(opts: RedisOptions, decode_responses: bool) -> redis.Red
         sentinel = Sentinel(
             opts.sentinel_hosts,
             sentinel_kwargs={
-                "socket_timeout": 0.5,
+                "socket_timeout": opts.timeout,
+                "socket_connect_timeout": opts.timeout,
                 "password": opts.sentinel_password,
                 "decode_responses": decode_responses,
             },
-            socket_timeout=0.5,
+            socket_timeout=opts.timeout,
+            socket_connect_timeout=opts.timeout,
             password=opts.password,
             decode_responses=decode_responses,
         )
@@ -201,21 +210,26 @@ def _build_redis_client(opts: RedisOptions, decode_responses: bool) -> redis.Red
             username=opts.username,
             password=opts.password,
             decode_responses=decode_responses,
+            socket_timeout=opts.timeout,
+            socket_connect_timeout=opts.timeout,
         )
 
         # Fail-fast probe: in some deployments (e.g. standalone Redis without Sentinel),
         # redis-py will only raise on first command. We probe here so we can provide a
         # clearer error (or fall back to direct Redis if configured to do so).
         sentinel_err: Optional[BaseException] = None
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + min(3.0, opts.timeout)
+        while True:
             try:
                 sentinel_client.ping()
                 sentinel_err = None
                 break
             except (MasterNotFoundError, redis.RedisError, OSError) as e:
                 sentinel_err = e
-                time.sleep(0.2)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.2, remaining))
 
         if sentinel_err is None:
             return sentinel_client
@@ -237,6 +251,8 @@ def _build_redis_client(opts: RedisOptions, decode_responses: bool) -> redis.Red
             password=opts.password,
             decode_responses=decode_responses,
             ssl=opts.use_ssl,
+            socket_timeout=opts.timeout,
+            socket_connect_timeout=opts.timeout,
         )
         try:
             r.ping()
@@ -258,9 +274,9 @@ def _build_redis_client(opts: RedisOptions, decode_responses: bool) -> redis.Red
         return r
 
     if opts.is_sentinel and not opts.sentinel_hosts:
-        logger.warning(
-            "[redis-catalog] SUPERTABLE_REDIS_SENTINEL=true but no "
-            "SUPERTABLE_REDIS_SENTINELS set. Falling back to standard Redis."
+        raise redis.ConnectionError(
+            "SUPERTABLE_REDIS_SENTINEL=true requires at least one valid "
+            "SUPERTABLE_REDIS_SENTINELS host:port entry"
         )
     logger.info(
         f"[redis-catalog] Using standard Redis mode. host={opts.host}, port={opts.port}, db={opts.db}"
@@ -273,6 +289,8 @@ def _build_redis_client(opts: RedisOptions, decode_responses: bool) -> redis.Red
         password=opts.password,
         decode_responses=decode_responses,
         ssl=opts.use_ssl,
+        socket_timeout=opts.timeout,
+        socket_connect_timeout=opts.timeout,
     )
     _reject_cluster_mode(client, opts)
     return client

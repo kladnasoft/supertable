@@ -82,7 +82,7 @@ The resolved path is cached. Importing the module changes the process working di
 
 The direct client refuses a server in cluster mode with `RedisClusterModeError` when it is built. The catalog updates several keys of a supertable atomically, and a cluster refuses that when the keys hash to different slots. Azure Managed Redis creates databases with the OSS clustering policy unless told otherwise; create the database with `--clustering-policy NoCluster` instead.
 
-Sentinel hosts are comma-separated `host:port` entries; malformed entries are skipped. Sentinel password falls back to the Redis password. If Sentinel is enabled and only a Sentinel password is supplied, it is also used for the Redis master password. With hosts present, failed discovery raises after roughly three seconds; with no hosts, the connector falls back to direct Redis. SSL is passed on the direct branch, but not on its Sentinel branch.
+Sentinel hosts are comma-separated `host:port` entries; malformed entries are skipped. Sentinel password falls back to the Redis password. If Sentinel is enabled and only a Sentinel password is supplied, it is also used for the Redis master password. Enabling Sentinel without any valid hosts raises `redis.ConnectionError`. Failed discovery raises in strict mode instead of silently selecting a direct Redis. `SUPERTABLE_REDIS_TIMEOUT=5` sets both connect and socket-read timeouts in seconds for direct clients, Sentinel discovery, and Sentinel master connections; values must be positive. SSL is passed on both direct and Sentinel branches.
 
 ## Runtime overrides
 
@@ -185,6 +185,7 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_REDIS_HOST` | `str` | `localhost` |
 | `SUPERTABLE_REDIS_PORT` | `int` | `6379` |
 | `SUPERTABLE_REDIS_DB` | `int` | `0` |
+| `SUPERTABLE_REDIS_TIMEOUT` | `float` | `5.0` |
 | `SUPERTABLE_REDIS_PASSWORD` | `str` | `empty` |
 | `SUPERTABLE_REDIS_USERNAME` | `str` | `empty` |
 | `SUPERTABLE_REDIS_SSL` | `bool` | `false` |
@@ -281,6 +282,7 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_STREAM_MAX_SPILL_BYTES` | `int` | `0` |
 | `SUPERTABLE_STREAM_DEADLINE_SEC` | `int` | `3600` |
 | `SUPERTABLE_STREAM_JOB_TTL_SEC` | `int` | `3600` |
+| `SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS` | `int` | `4` |
 | `SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES` | `int` | `64` |
 | `SUPERTABLE_READ_PRUNING_ENABLED` | `bool` | `true` |
 | `SUPERTABLE_READ_PROJECTION_SIZING_ENABLED` | `bool` | `true` |
@@ -322,7 +324,7 @@ These are declarations, not a guarantee that every field is consumed by every se
 - `SUPERTABLE_KEY_VALUES_CACHE_MAX_BYTES` bounds the key values of small data files that a writing process keeps so that an upsert or delete need not read a small file holding none of its keys; see [Data writer](06_data_writer.md). The least recently used files are dropped first. `0` keeps nothing and switches the test off.
 - `SUPERTABLE_WRITE_READ_AHEAD_THREADS` is how many of the data files an upsert or delete could not rule out are read at a time; see [Data writer](06_data_writer.md). `0` chooses by the storage: 2 on `LOCAL`, and one file after another on an object store. `1` reads one file after another, as releases before it did. Larger values are taken up to 8, the number of reading threads a process keeps. A value that is not a whole number reads one file after another. Whatever the value, a write reads ahead only while no other write of the process is reading its own candidate files. On an object store several files at a time is where the time is, and it is not chosen for you: a write then asks the store for that many files at once, a store that limits requests by rate or by total refuses sooner, and a refused read of a candidate file is taken for a file that is not there, so the write does not match its rows. Set it where the store has the room.
 - `SUPERTABLE_SUPER_META_CACHE_TTL_S=None` resolves to a one-second metadata cache TTL in `MetaReader`. A cached result is reused only while both its root version matches and its expiry has not passed. The ordinary environment loader maps zero and negative values back to `None`, so those values also select the one-second fallback.
-- `SUPERTABLE_STREAM_MAX_AHEAD_CHUNKS=0` and `SUPERTABLE_STREAM_MAX_SPILL_BYTES=0` disable their respective producer limits in the streaming runner.
+- `SUPERTABLE_STREAM_MAX_AHEAD_CHUNKS=0` and `SUPERTABLE_STREAM_MAX_SPILL_BYTES=0` disable their respective producer limits in the streaming runner. `SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS=4` sets the shared worker count; at most 16 running/queued jobs are admitted, and saturation returns a job in the `failed` state with a capacity error.
 - `SUPERTABLE_AUDIT_REDIS_STREAM_TTL_HOURS` controls age-based stream trimming; it is not a Redis key expiry attached to the entire stream. Audit configuration can also be overridden per organization in Redis.
 - `SUPERTABLE_LOG_LEVEL` is validated against `DEBUG`, `INFO`, `WARNING`, `ERROR`, and `CRITICAL` when constructing the mutable defaults; invalid values fall back to `INFO`.
 

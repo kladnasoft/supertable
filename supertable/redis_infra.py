@@ -36,6 +36,7 @@ class Settings:
         self.SUPERTABLE_REDIS_HOST: str = _cfg.SUPERTABLE_REDIS_HOST
         self.SUPERTABLE_REDIS_PORT: int = _cfg.SUPERTABLE_REDIS_PORT
         self.SUPERTABLE_REDIS_DB: int = _cfg.SUPERTABLE_REDIS_DB
+        self.SUPERTABLE_REDIS_TIMEOUT: float = _cfg.SUPERTABLE_REDIS_TIMEOUT
         self.SUPERTABLE_REDIS_PASSWORD: Optional[str] = _cfg.SUPERTABLE_REDIS_PASSWORD or None
         self.SUPERTABLE_REDIS_USERNAME: Optional[str] = _cfg.SUPERTABLE_REDIS_USERNAME or None
         self.SUPERTABLE_REDIS_SSL: bool = _cfg.SUPERTABLE_REDIS_SSL
@@ -323,6 +324,9 @@ def _build_redis_client() -> redis.Redis:
     # be set. Anything that actually opens a connection still fails fast.
     _require_runtime_env()
     settings = Settings()
+    timeout = float(settings.SUPERTABLE_REDIS_TIMEOUT)
+    if timeout <= 0:
+        raise ValueError("SUPERTABLE_REDIS_TIMEOUT must be greater than zero")
     url = (settings.SUPERTABLE_REDIS_URL or "").strip() or None
 
     host = settings.SUPERTABLE_REDIS_HOST
@@ -398,7 +402,8 @@ def _build_redis_client() -> redis.Redis:
 
     if sentinel_enabled and sentinel_hosts:
         sentinel_kwargs: dict = {
-            "socket_timeout": 0.5,
+            "socket_timeout": timeout,
+            "socket_connect_timeout": timeout,
             "decode_responses": True,
             "ssl": use_ssl,
         }
@@ -410,7 +415,8 @@ def _build_redis_client() -> redis.Redis:
         sentinel = Sentinel(
             sentinel_hosts,
             sentinel_kwargs=sentinel_kwargs,
-            socket_timeout=0.5,
+            socket_timeout=timeout,
+            socket_connect_timeout=timeout,
             decode_responses=True,
             ssl=use_ssl,
             username=username,
@@ -424,19 +430,24 @@ def _build_redis_client() -> redis.Redis:
             ssl=use_ssl,
             username=username,
             password=password,
+            socket_timeout=timeout,
+            socket_connect_timeout=timeout,
         )
 
         # Fail-fast probe (matches RedisCatalog behavior).
         sentinel_err: Optional[BaseException] = None
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + min(3.0, timeout)
+        while True:
             try:
                 sentinel_client.ping()
                 sentinel_err = None
                 break
             except (MasterNotFoundError, redis.RedisError, OSError) as e:
                 sentinel_err = e
-                time.sleep(0.2)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.2, remaining))
 
         if sentinel_err is None:
             return sentinel_client
@@ -453,6 +464,14 @@ def _build_redis_client() -> redis.Redis:
             username=username,
             decode_responses=True,
             ssl=use_ssl,
+            socket_timeout=timeout,
+            socket_connect_timeout=timeout,
+        )
+
+    if sentinel_enabled and not sentinel_hosts:
+        raise redis.ConnectionError(
+            "SUPERTABLE_REDIS_SENTINEL=true requires at least one valid "
+            "SUPERTABLE_REDIS_SENTINELS host:port entry"
         )
 
     # Standard Redis mode. Without a URL, SUPERTABLE_REDIS_SSL decides TLS, as
@@ -466,6 +485,8 @@ def _build_redis_client() -> redis.Redis:
         username=username,
         decode_responses=True,
         ssl=use_ssl or (not url and bool(settings.SUPERTABLE_REDIS_SSL)),
+        socket_timeout=timeout,
+        socket_connect_timeout=timeout,
     )
 
 

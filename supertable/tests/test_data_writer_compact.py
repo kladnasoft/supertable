@@ -124,6 +124,7 @@ def _build_writer():
     dw.super_table = MagicMock(super_name="warehouse", organization="acme")
     dw.super_table.storage = MagicMock()
     dw.catalog = MagicMock()
+    dw.catalog.commit_leaf_and_bump_root.return_value = (2, 3)
     dw.catalog.acquire_simple_lock.return_value = "tok"
     dw.catalog.release_simple_lock.return_value = True
     dw.catalog.set_leaf_payload_cas.return_value = 1
@@ -638,7 +639,7 @@ class TestSnapshotCommit:
     @patch(_P_SETTINGS, new_callable=_stub_settings)
     @patch(_P_SIMPLE_TABLE)
     @patch(_P_CHECK_WRITE)
-    def test_leaf_cas_and_bump_root_after_successful_compaction(
+    def test_atomic_commit_after_successful_compaction(
         self, mock_check_write, MockSimple, mock_settings,
         mock_compact_tomb, mock_compact_res, MockMirror, MockMW, mock_audit,
     ):
@@ -653,8 +654,9 @@ class TestSnapshotCommit:
 
         dw.compact("admin", "tbl")
 
-        dw.catalog.set_leaf_payload_cas.assert_called_once()
-        dw.catalog.bump_root.assert_called_once()
+        dw.catalog.commit_leaf_and_bump_root.assert_called_once()
+        dw.catalog.set_leaf_payload_cas.assert_not_called()
+        dw.catalog.bump_root.assert_not_called()
 
 
 # ===========================================================================

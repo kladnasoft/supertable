@@ -815,24 +815,36 @@ class TestPartitionTTL:
         from supertable.monitoring_writer import _today_utc_date, _partition_expire_at
         fake = MagicMock()
         pipe = MagicMock()
+        script = MagicMock()
         fake.r.pipeline.return_value = pipe
+        fake.r.register_script.return_value = script
         log = self._bare_logger(fake)
 
         log._ship_batch([{"a": 1}, {"a": 2}])
 
         key = RK.monitor_partition("acme", "plans", _today_utc_date())
-        assert pipe.rpush.call_count == 2
+        assert script.call_count == 2
+        for call in script.call_args_list:
+            assert call.kwargs["keys"][0] == key
+            assert call.kwargs["client"] is pipe
+            assert "_monitor_id" not in call.kwargs["args"][0]
+        pipe.rpush.assert_not_called()
         pipe.expireat.assert_called_once_with(key, _partition_expire_at(_today_utc_date()))
         pipe.execute.assert_called_once()
 
     def test_ship_one_sets_expireat_on_partition(self):
         from supertable.monitoring_writer import _today_utc_date, _partition_expire_at
         fake = MagicMock()
+        script = MagicMock()
+        fake.r.register_script.return_value = script
         log = self._bare_logger(fake)
 
         log._ship_one({"a": 1})
 
         key = RK.monitor_partition("acme", "plans", _today_utc_date())
-        fake.r.rpush.assert_called_once()
-        assert fake.r.rpush.call_args[0][0] == key
+        script.assert_called_once()
+        assert script.call_args.kwargs["keys"][0] == key
+        assert script.call_args.kwargs["client"] is fake.r
+        assert "_monitor_id" not in script.call_args.kwargs["args"][0]
+        fake.r.rpush.assert_not_called()
         fake.r.expireat.assert_called_once_with(key, _partition_expire_at(_today_utc_date()))

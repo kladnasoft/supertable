@@ -16,11 +16,14 @@ Compliance: DORA Art. 10 (real-time detection), SOC 2 CC7.1 (monitoring).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+import redis
 
 from supertable import redis_keys as RK
 
@@ -32,6 +35,27 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 ARCHIVAL_GROUP = "__archival__"
+
+_LUA_XADD_DEDUP = """
+local stream = KEYS[1]
+local dedup = KEYS[2]
+local ttl = tonumber(ARGV[1])
+local maxlen = tonumber(ARGV[2])
+if redis.call('EXISTS', dedup) == 1 then return 'duplicate' end
+local reserved = redis.call('SET', dedup, '1', 'NX', 'EX', ttl)
+if not reserved then return 'duplicate' end
+local fields = {}
+for i = 3, #ARGV, 2 do
+    fields[#fields + 1] = ARGV[i]
+    fields[#fields + 1] = ARGV[i + 1]
+end
+local ok, stream_id = pcall(redis.call, 'XADD', stream, 'MAXLEN', '~', maxlen, '*', unpack(fields))
+if not ok then
+    redis.call('DEL', dedup)
+    error(stream_id)
+end
+return stream_id
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -45,12 +69,21 @@ class RedisAuditWriter:
     serializes access through its background worker thread.
     """
 
-    def __init__(self, redis_client, org: str, instance_id: str, maxlen: int = 100_000):
+    def __init__(
+        self,
+        redis_client,
+        org: str,
+        instance_id: str,
+        maxlen: int = 100_000,
+        dedup_ttl_sec: int = 86_400,
+    ):
         self._r = redis_client
         self._org = org
         self._instance_id = instance_id
         self._maxlen = maxlen
+        self._dedup_ttl_sec = max(1, int(dedup_ttl_sec))
         self._stream = RK.audit_stream(org)
+        self._xadd_dedup = redis_client.register_script(_LUA_XADD_DEDUP)
         # The chain-head key is lazy: read-only callers (e.g. the
         # audit reader) instantiate this class purely to use
         # ``query()`` and pass instance_id="". Building the
@@ -115,48 +148,48 @@ class RedisAuditWriter:
         if not events:
             return []
 
-        ids: List[str] = []
-        try:
-            pipe = self._r.pipeline()
-            for event in events:
-                # Redis Streams require flat string values
-                flat = {k: str(v) if not isinstance(v, str) else v for k, v in event.items()}
-                pipe.xadd(self._stream, flat, maxlen=self._maxlen, approximate=True)
-            ids = pipe.execute()
-            ids = [sid.decode("utf-8") if isinstance(sid, bytes) else str(sid) for sid in ids]
-        except Exception as e:
-            logger.error("[audit-redis] write_batch failed (%d events): %s", len(events), e)
-
-        return ids
+        pipe = self._r.pipeline()
+        for event in events:
+            event_id = str(event.get("event_id") or "")
+            if not event_id:
+                raise ValueError("Audit events require an event_id for idempotent delivery")
+            digest = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+            flat = {k: str(v) if not isinstance(v, str) else v for k, v in event.items()}
+            args = [str(self._dedup_ttl_sec), str(self._maxlen)]
+            for field, value in flat.items():
+                args.extend((field, value))
+            self._xadd_dedup(
+                keys=[self._stream, RK.audit_event_dedup(self._org, digest)],
+                args=args,
+                client=pipe,
+            )
+        ids = pipe.execute()
+        if len(ids) != len(events):
+            raise redis.ResponseError("Redis audit write returned an incomplete batch")
+        return [sid.decode("utf-8") if isinstance(sid, bytes) else str(sid) for sid in ids]
 
     # ── Chain state persistence ────────────────────────────
 
     def save_chain_head(self, head: str, batch_count: int) -> None:
         """Persist the current chain head for this instance."""
-        try:
-            self._r.hset(self._chain_key, mapping={
-                "head": head,
-                "batch_count": str(batch_count),
-                "updated_ms": str(int(time.time() * 1000)),
-            })
-        except Exception as e:
-            logger.error("[audit-redis] save_chain_head failed: %s", e)
+        self._r.hset(self._chain_key, mapping={
+            "head": head,
+            "batch_count": str(batch_count),
+            "updated_ms": str(int(time.time() * 1000)),
+        })
 
     def load_chain_head(self) -> Tuple[str, int]:
         """Load the persisted chain head. Returns (head_hash, batch_count)."""
-        try:
-            data = self._r.hgetall(self._chain_key)
-            if data:
-                head = data.get("head", "")
-                if isinstance(head, bytes):
-                    head = head.decode("utf-8")
-                count_raw = data.get("batch_count", "0")
-                if isinstance(count_raw, bytes):
-                    count_raw = count_raw.decode("utf-8")
-                return head, int(count_raw)
-        except Exception as e:
-            logger.warning("[audit-redis] load_chain_head failed: %s", e)
-        return "", 0
+        data = self._r.hgetall(self._chain_key)
+        if not data:
+            return "", 0
+        head = data.get("head", "")
+        if isinstance(head, bytes):
+            head = head.decode("utf-8")
+        count_raw = data.get("batch_count", "0")
+        if isinstance(count_raw, bytes):
+            count_raw = count_raw.decode("utf-8")
+        return head, int(count_raw)
 
     # ── Query (hot tier) ───────────────────────────────────
 
@@ -166,30 +199,31 @@ class RedisAuditWriter:
         start_ms: Optional[int] = None,
         end_ms: Optional[int] = None,
         count: int = 500,
+        before_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Query recent events from the Redis Stream by time range.
+        """Read one reverse-chronological page from the Redis Stream.
 
-        Uses XRANGE with millisecond-based IDs.
+        ``before_id`` is an exclusive cursor supplied by the reader as the
+        decremented last stream ID of the previous page. Storage errors are
+        propagated so they cannot be mistaken for an empty audit history.
         """
-        min_id = f"{start_ms}-0" if start_ms else "-"
-        max_id = f"{end_ms}-18446744073709551615" if end_ms else "+"
-
-        try:
-            entries = self._r.xrevrange(self._stream, max=max_id, min=min_id, count=count)
-            results = []
-            for stream_id, fields in entries:
-                sid = stream_id if isinstance(stream_id, str) else stream_id.decode("utf-8")
-                row = {
-                    k if isinstance(k, str) else k.decode("utf-8"):
-                    v if isinstance(v, str) else v.decode("utf-8")
-                    for k, v in fields.items()
-                }
-                row["_stream_id"] = sid
-                results.append(row)
-            return results
-        except Exception as e:
-            logger.error("[audit-redis] query failed: %s", e)
+        if count <= 0:
             return []
+        min_id = f"{start_ms}-0" if start_ms else "-"
+        max_id = before_id or (f"{end_ms}-18446744073709551615" if end_ms else "+")
+
+        entries = self._r.xrevrange(self._stream, max=max_id, min=min_id, count=count)
+        results = []
+        for stream_id, fields in entries:
+            sid = stream_id if isinstance(stream_id, str) else stream_id.decode("utf-8")
+            row = {
+                k if isinstance(k, str) else k.decode("utf-8"):
+                v if isinstance(v, str) else v.decode("utf-8")
+                for k, v in fields.items()
+            }
+            row["_stream_id"] = sid
+            results.append(row)
+        return results
 
     # ── Stream management ──────────────────────────────────
 

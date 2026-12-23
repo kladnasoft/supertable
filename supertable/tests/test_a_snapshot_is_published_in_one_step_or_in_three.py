@@ -16,9 +16,9 @@ there to be read, for the caller to write a second time.  Now a commit that
 got no answer is sent again, by the same script and under the same checks, and
 what became of it is read from the entry, which names the snapshot it holds.
 
-The three calls remain for a catalog that has no such script: one whose answer
-is not the two versions the script returns (every test double), one without
-the method, and a write without a lock token.
+A catalog without the script, a missing lock token, and a reply that is not
+the script's two versions refuse publication without changing either the leaf
+or the root.  Test doubles must model the atomic commit contract explicitly.
 
 The catalog here is a double that records what it is asked, so that which way
 was taken, in which order, and what a failure at each step leads to can be
@@ -160,32 +160,28 @@ def test_both_timings_are_still_reported():
 
 
 # ---------------------------------------------------------------------------
-# Three, when the one is not to be had
+# Atomic publication is required
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("answer", [
     None, MagicMock(), [5, 9], (5,), (5, 9, 1), 5, "OK", {"leaf": 5, "root": 9},
 ], ids=["nothing", "a mock", "a list", "one version", "three values", "a number", "text", "a dict"])
-def test_an_answer_that_is_not_the_two_versions_is_followed_by_the_three_steps(answer):
-    """What a test double answers.  The writer's tests that pin the three
-    calls on a mocked catalog rest on this."""
+def test_an_answer_that_is_not_the_two_versions_refuses_publication(answer):
     catalog = _Catalog(one_script=answer)
 
-    _publish(catalog)
+    with pytest.raises(redis.InvalidResponse, match="invalid reply"):
+        _publish(catalog)
 
-    assert catalog.names() == ["commit_leaf_and_bump_root"] + THREE_STEPS
+    assert catalog.names() == [COMMIT]
 
 
-def test_a_catalog_without_the_one_script_is_asked_the_three_steps():
+def test_a_catalog_without_the_one_script_refuses_publication():
     catalog = _Catalog()
 
-    _publish(catalog)
+    with pytest.raises(RuntimeError, match="does not support atomic"):
+        _publish(catalog)
 
-    assert catalog.names() == THREE_STEPS
-    assert catalog.calls[0][1] == (ORG, LAKE, TABLE, TOKEN)
-    assert catalog.calls[1][1] == (ORG, LAKE, TABLE, SNAPSHOT, PATH)
-    assert catalog.calls[2][1] == (ORG, LAKE)
-    assert catalog.calls[1][2]["now_ms"] == catalog.calls[2][2]["now_ms"]
+    assert catalog.names() == []
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +262,8 @@ def test_a_commit_that_was_in_without_its_answer_is_a_write_that_succeeded():
 def test_a_commit_that_is_answered_leaves_the_lock_with_the_writer():
     assert _publish(_Catalog(one_script=(5, 9))) is None
     assert _publish(_Catalog(one_script=_InTurn(NO_ANSWER, (5, 9)))) is None
-    assert _publish(_Catalog()) is None, "and so do the three steps"
+    with pytest.raises(RuntimeError, match="does not support atomic"):
+        _publish(_Catalog())
 
 
 @pytest.mark.parametrize("give_up, entry", [
@@ -620,21 +617,13 @@ def test_a_root_that_cannot_be_bumped_then_does_not_fail_the_write():
     assert _publish(catalog) is None
 
 
-def test_without_a_lock_token_the_three_steps_are_taken_and_nothing_is_checked():
+def test_without_a_lock_token_publication_is_refused():
     catalog = _Catalog(one_script=(5, 9))
 
-    _publish(catalog, token=None)
+    with pytest.raises(RuntimeError, match="requires a table lock token"):
+        _publish(catalog, token=None)
 
-    assert catalog.names() == ["set_leaf_payload_cas", "bump_root"]
-
-
-def test_the_three_steps_report_the_same_two_timings():
-    profiler = Profiler()
-
-    _publish(_Catalog(), profiler=profiler)
-
-    assert set(profiler.timings) == {"redis.set_leaf", "redis.bump_root"}
-    assert profiler.counts == {"redis.set_leaf.n": 1, "redis.bump_root.n": 1}
+    assert catalog.names() == []
 
 
 def test_a_compaction_has_no_profiler_and_publishes_all_the_same():
@@ -642,69 +631,27 @@ def test_a_compaction_has_no_profiler_and_publishes_all_the_same():
 
     _publish(catalog, profiler=None)
 
-    assert catalog.names() == ["commit_leaf_and_bump_root"]
+    assert catalog.names() == [COMMIT]
 
 
-# ---------------------------------------------------------------------------
-# The three steps are what they were
-# ---------------------------------------------------------------------------
+def test_a_failed_lock_check_cannot_enable_a_legacy_publication():
+    catalog = _Catalog(one_script=None, verify=RuntimeError("no answer"))
 
-def test_a_lock_that_is_not_held_stops_them_before_anything_is_published():
-    catalog = _Catalog(verify=False)
-
-    with pytest.raises(LockLostError) as raised:
+    with pytest.raises(redis.InvalidResponse):
         _publish(catalog)
 
-    assert catalog.names() == ["verify_simple_lock"]
-    assert str(raised.value) == str(LockLostError(ORG, LAKE, TABLE))
+    assert catalog.names() == [COMMIT]
+    _never_the_three_steps(catalog)
 
 
-def test_a_lock_check_that_fails_to_run_does_not_stop_them():
-    catalog = _Catalog(verify=RuntimeError("no answer"))
-
-    _publish(catalog)
-
-    assert catalog.names() == THREE_STEPS
-
-
-def test_a_leaf_that_cannot_hold_the_snapshot_is_stored_as_its_path():
-    catalog = _Catalog(payload=redis.ResponseError("not finite"))
-
-    _publish(catalog)
-
-    assert catalog.names() == ["verify_simple_lock", "set_leaf_payload_cas", "set_leaf_path_cas",
-                               "bump_root"]
-    assert catalog.calls[2][1] == (ORG, LAKE, TABLE, PATH)
-
-
-def test_a_leaf_that_cannot_be_stored_either_way_raises_and_the_root_is_left():
-    catalog = _Catalog(payload=redis.ResponseError("refused"),
-                       path_only=redis.exceptions.ConnectionError("gone"))
-
-    with pytest.raises(redis.exceptions.ConnectionError):
-        _publish(catalog)
-
-    assert "bump_root" not in catalog.names()
-
-
-def test_a_root_that_cannot_be_bumped_raises():
-    catalog = _Catalog(bump=redis.exceptions.ConnectionError("gone"))
-
-    with pytest.raises(redis.exceptions.ConnectionError):
-        _publish(catalog)
-
-    assert catalog.names() == THREE_STEPS
-
-
-def test_a_mocked_catalog_is_published_to_in_three_steps():
-    """The shape every mock-based test of the writer has."""
+def test_a_mocked_catalog_must_honor_the_atomic_contract():
     catalog = MagicMock()
-    catalog.verify_simple_lock.return_value = True
 
-    _publish(catalog)
+    with pytest.raises(redis.InvalidResponse):
+        _publish(catalog)
 
     catalog.commit_leaf_and_bump_root.assert_called_once()
-    catalog.verify_simple_lock.assert_called_once_with(ORG, LAKE, TABLE, TOKEN)
-    catalog.set_leaf_payload_cas.assert_called_once()
+    catalog.verify_simple_lock.assert_not_called()
+    catalog.set_leaf_payload_cas.assert_not_called()
     catalog.set_leaf_path_cas.assert_not_called()
-    catalog.bump_root.assert_called_once()
+    catalog.bump_root.assert_not_called()

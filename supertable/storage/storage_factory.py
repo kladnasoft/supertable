@@ -10,7 +10,7 @@ Dynamic storage factory with lazy imports and optional cloud dependencies.
     pip install 'supertable[all]'    -> all of the above
 """
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import importlib
 import os
 import threading
@@ -65,6 +65,14 @@ def _require(module: str, extra: str) -> None:
 # dropped in the child at fork (see ``os.register_at_fork`` below).
 _CACHE_LOCK = threading.Lock()
 _STORAGE_CACHE: Dict[Tuple[Any, ...], StorageInterface] = {}
+_RESET_HOOKS: List[Callable[[], None]] = []
+
+
+def register_storage_reset_hook(callback: Callable[[], None]) -> None:
+    """Reset a module-level backend reference alongside the factory cache."""
+    with _CACHE_LOCK:
+        if callback not in _RESET_HOOKS:
+            _RESET_HOOKS.append(callback)
 
 
 def _cache_key(storage_type: str) -> Tuple[Any, ...]:
@@ -97,6 +105,9 @@ def reset_storage_cache() -> None:
     """
     with _CACHE_LOCK:
         _STORAGE_CACHE.clear()
+        hooks = list(_RESET_HOOKS)
+    for callback in hooks:
+        callback()
 
 
 if hasattr(os, "register_at_fork"):  # pragma: no branch - always true on POSIX

@@ -27,13 +27,13 @@ When missing, the logger adds `recorded_at=time.time()` and `instance_id="<hostn
 
 ## 2. Queue and lifetime behavior
 
-`SUPERTABLE_MONITORING_ENABLED=true` by default. When false, the factory returns `NullMonitoringLogger`, whose `log_metric` only increments `total_received` and does not ship the payload. `SUPERTABLE_MONITOR_CACHE_MAX=256` limits cached loggers, keyed by organization and metric type. Reusing a cache key reuses the first logger and its Redis connector. Cache eviction removes the oldest inserted entry and signals its worker to stop without a final drain.
+`SUPERTABLE_MONITORING_ENABLED=true` by default. When false, the factory returns `NullMonitoringLogger`, whose `log_metric` only increments `total_received` and does not ship the payload. `SUPERTABLE_MONITOR_CACHE_MAX=256` limits cached loggers, keyed by organization and metric type. Reusing a cache key reuses the first logger and its Redis connector and marks it most recently used. Cache eviction removes the least-recently-used entry, requests a two-second flush, and then signals its worker to stop.
 
-An active logger has a daemon worker and a queue of 10,000 payloads. `log_metric` enqueues without blocking; a full queue drops the new metric. The worker sends batches of up to 200 and gathers additional items for up to 50 ms. It attempts a Redis pipeline first, then attempts individual sends if the pipeline raises. Partial pipeline success followed by retries can duplicate entries. Failed individual sends are dropped.
+An active logger has a daemon worker and a queue of 10,000 payloads. `log_metric` enqueues without blocking; a full queue drops the new metric. The worker sends batches of up to 200 and gathers additional items for up to 50 ms. It attempts a Redis pipeline first, then attempts individual sends if the pipeline raises. Every enqueue receives a private `_monitor_id`; Redis scripts use its expiring dedup key so ambiguous or partial retries do not append duplicates. The private ID is removed from the JSON payload. Failed individual sends are dropped.
 
 If no Redis connector is available, shipping falls back to a debug log and counts the metric as processed. `total_processed` therefore does not always mean Redis persistence. Queue statistics are available through `queue_stats`, guarded by `queue_stats_lock`: `total_received`, `total_processed`, `total_dropped`, and `current_size`. `current_batch` exposes the batch being shipped.
 
-`request_flush(timeout_s=2.0)` drains at most one batch under the shipping lock. Its timeout bounds draining after acquiring that lock, not all waiting or Redis I/O. Context-manager exit also attempts one batch; it does not stop the cached worker or guarantee an empty queue. Metric delivery is best effort and does not determine whether a table operation succeeds.
+`request_flush(timeout_s=2.0)` drains at most one batch under the shipping lock. Waiting for the lock is bounded by the timeout; Redis I/O is separately bounded by `SUPERTABLE_REDIS_TIMEOUT`. Context-manager exit also attempts one batch; it does not stop the cached worker or guarantee an empty queue. Metric delivery does not determine whether a table operation succeeds.
 
 ## 3. Built-in metrics and recursion guards
 
@@ -60,7 +60,7 @@ With prefix `supertable`, the list key is:
 supertable:<organization>:monitor:<type>:doc:YYYY-MM-DD
 ```
 
-The date is UTC shipping time, not the event's `recorded_at` field. Each batch appends JSON records with `RPUSH` and sets absolute expiration to midnight UTC on the partition date plus seven days. Repeated writes do not extend a partition's lifetime beyond that date-based expiration. The seven-day lifetime is a module constant.
+The date is UTC shipping time, not the event's `recorded_at` field. Each batch appends JSON records through an idempotency script and sets absolute expiration to midnight UTC on the partition date plus seven days. Dedup markers use the same absolute expiration under `monitor:<type>:dedup:<date>:<monitor_id>`, outside partition-listing patterns. Repeated writes do not extend a partition's lifetime beyond that date-based expiration. The seven-day lifetime is a module constant.
 
 ```python
 from supertable import RedisCatalog

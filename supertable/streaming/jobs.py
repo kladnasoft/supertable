@@ -39,8 +39,9 @@ cursor is interrupted, which raises inside the in-flight read. Checking between
 batches means the granularity is one batch, so batch size is also the
 cancellation latency knob.
 
-A job that dies with its container leaves keys behind; ``reap`` exists for that,
-and every key carries a TTL as a backstop.
+A job that dies with its container leaves keys behind; ``reap`` exists for that.
+The job document carries a TTL, while the chunk manifest remains as the durable
+storage inventory until cleanup has deleted every referenced object.
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ from supertable import redis_keys as RK
 from supertable.config.defaults import logger
 from supertable.config.settings import settings
 from supertable.redis_catalog import RedisCatalog
+from supertable.storage.storage_factory import get_storage
 
 
 class JobState:
@@ -225,16 +227,13 @@ class JobStore:
     def set_state(self, rec: JobRecord, state: str, error: str = "") -> None:
         self.update(rec, state=state, error=error[:2000])
         if state in JobState.TERMINAL:
-            # Terminal jobs keep their chunks for the TTL so a consumer that
-            # disconnected can still collect them.
+            # The document expires; chunk references remain as the reaper's
+            # durable inventory until their objects are deleted successfully.
             ttl = settings.SUPERTABLE_STREAM_JOB_TTL_SEC
-            org, jid = rec.organization, rec.job_id
-            for key in (RK.query_job_doc(org, jid),
-                        RK.query_job_chunks(org, jid)):
-                try:
-                    self._r.expire(key, ttl)
-                except Exception:
-                    pass
+            try:
+                self._r.expire(RK.query_job_doc(rec.organization, rec.job_id), ttl)
+            except Exception:
+                pass
 
     # -- manifest --------------------------------------------------------
 
@@ -243,7 +242,6 @@ class JobStore:
         key = RK.query_job_chunks(rec.organization, rec.job_id)
         pipe = self._r.pipeline()
         pipe.rpush(key, json.dumps(asdict(ref)))
-        pipe.expire(key, settings.SUPERTABLE_STREAM_JOB_TTL_SEC)
         pipe.execute()
 
     def chunks(self, organization: str, job_id: str,
@@ -281,13 +279,15 @@ class JobStore:
     # -- cleanup ---------------------------------------------------------
 
     def delete(self, organization: str, job_id: str, storage=None) -> None:
-        """Drop a job's Redis keys and its spilled chunks."""
-        if storage is not None:
-            for ref in self.chunks(organization, job_id):
-                try:
-                    storage.delete(ref.path)
-                except Exception:
-                    pass
+        """Delete objects before their inventory, preserving failures for retry."""
+        refs = self.chunks(organization, job_id)
+        if refs and storage is None:
+            storage = get_storage()
+        for ref in refs:
+            try:
+                storage.delete(ref.path)
+            except FileNotFoundError:
+                pass
         r = self._r
         pipe = r.pipeline()
         for key in (RK.query_job_doc(organization, job_id),

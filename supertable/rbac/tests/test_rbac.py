@@ -17,6 +17,7 @@ Run from project root:
 import json
 import unittest
 from unittest.mock import MagicMock, patch
+from fakeredis import FakeRedis as LuaFakeRedis
 from typing import Any, Dict, List, Optional, Set
 
 
@@ -325,7 +326,7 @@ from supertable.rbac.user_manager import UserManager
 # Helper to get a fresh RedisCatalog backed by FakeRedis
 # ---------------------------------------------------------------------------
 
-_shared_fake_redis = FakeRedis()
+_shared_fake_redis = LuaFakeRedis(decode_responses=True)
 
 # ---------------------------------------------------------------------------
 # Helper to get a fresh RedisCatalog + wiped FakeRedis for each test
@@ -334,7 +335,7 @@ _shared_fake_redis = FakeRedis()
 def fresh_catalog() -> RedisCatalog:
     """Return a RedisCatalog backed by a freshly-wiped FakeRedis."""
     global _shared_fake_redis
-    _shared_fake_redis = FakeRedis()
+    _shared_fake_redis = LuaFakeRedis(decode_responses=True)
     # Patch the module-level reference so new RedisCatalog instances pick it up
     rc_module.RedisConnector = type("RC", (), {"__init__": lambda self, o=None: setattr(self, "r", _shared_fake_redis)})
     return RedisCatalog()

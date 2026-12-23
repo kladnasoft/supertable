@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Optional
 from supertable.config.defaults import logger
 from supertable.redis_catalog import RedisCatalog
 from supertable.rbac.access_control import check_write_access, check_meta_access
+from supertable.errors import LockLostError
+from supertable.locking.redis_lock import RedisLocking
 from supertable import redis_keys as RK
 
 
@@ -21,31 +23,39 @@ class SuperPipe:
         self.super_name = super_name
         self.staging_name = staging_name
         self.catalog = RedisCatalog()
+        self._pipe_locker = getattr(self.catalog, "_locker", None) or RedisLocking(self.catalog.r)
+        self._pipe_held = None
 
         # Check if staging exists in Redis before allowing pipe operations
         staging_meta = self.catalog.get_staging_meta(organization, super_name, staging_name)
         if not staging_meta:
             raise FileNotFoundError(f"Staging '{staging_name}' does not exist in Redis for {organization}/{super_name}")
 
+    def _assert_pipe_lock(self) -> None:
+        if not hasattr(self, "_pipe_held"):
+            return
+        if self._pipe_held is None:
+            raise RuntimeError("Pipe mutation attempted without its lease")
+        key, token = self._pipe_held
+        if not self._pipe_locker.is_held(key, token):
+            raise LockLostError(self.organization, self.super_name, self.staging_name)
+
     def _with_lock(self, fn):
-        # Lock against the staging area to prevent concurrent pipe/stage mutations
         lock_key = RK.lock_stage(self.organization, self.super_name, self.staging_name)
         token = uuid.uuid4().hex
-        acquired = self.catalog.r.set(lock_key, token, nx=True, ex=10)
+        acquired = self._pipe_locker.acquire(
+            lock_key, ttl_s=10, timeout_s=0, token=token,
+        )
         if not acquired:
             raise RuntimeError(f"Cannot modify pipes: Stage {self.staging_name} is currently locked.")
+        self._pipe_held = (lock_key, token)
         try:
-            return fn()
+            result = fn()
+            self._assert_pipe_lock()
+            return result
         finally:
-            # Atomic release via Lua script (compare-and-delete)
-            lua = """
-            if redis.call("get", KEYS[1]) == ARGV[1] then
-                return redis.call("del", KEYS[1])
-            else
-                return 0
-            end
-            """
-            self.catalog.r.eval(lua, 1, lock_key, token)
+            self._pipe_held = None
+            self._pipe_locker.release(lock_key, token)
 
     def create(self, *, role_name: str, pipe_name: str, simple_name: str, user_hash: str, overwrite_columns: List[str] = None,
                enabled: bool = True) -> str:
@@ -90,6 +100,7 @@ class SuperPipe:
             }
 
             # 4. Save to Redis only
+            self._assert_pipe_lock()
             self.catalog.upsert_pipe_meta(
                 self.organization,
                 self.super_name,
@@ -140,6 +151,7 @@ class SuperPipe:
             meta["enabled"] = enabled
             meta["updated_at_ns"] = time.time_ns()
 
+            self._assert_pipe_lock()
             self.catalog.upsert_pipe_meta(
                 self.organization,
                 self.super_name,
@@ -160,6 +172,7 @@ class SuperPipe:
         )
 
         def _op():
+            self._assert_pipe_lock()
             return self.catalog.delete_pipe_meta(
                 self.organization,
                 self.super_name,

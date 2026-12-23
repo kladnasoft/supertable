@@ -37,6 +37,7 @@ from supertable.errors import (
 )
 from supertable.monitoring.partitions import MONITORING_SINK_TABLES
 from supertable.monitoring_writer import MonitoringWriter  # async monitoring
+from supertable.utils.diagnostic_redaction import redact_diagnostic
 from supertable.super_table import SuperTable
 from supertable import redis_keys as RK
 from supertable.simple_table import (
@@ -869,6 +870,10 @@ class DataWriter:
         self.super_table = SuperTable(super_name, organization)
         self.catalog = RedisCatalog()
         self._table_config_cache: dict = {}
+        self.last_output_status = {
+            "native": "unattempted", "secondary": "not_run",
+            "errors": [], "repair_path": None, "repair_recorded": False,
+        }
 
     timer = Timer()
 
@@ -942,42 +947,6 @@ class DataWriter:
         # Update local cache so the next write() sees it immediately
         self._table_config_cache[simple_name] = config
 
-    def _assert_lock_still_held(self, simple_name: str, token, lp) -> None:
-        """Abort before publishing if this writer no longer owns the lock.
-
-        Called immediately before the leaf commit, when the commit is made in
-        three steps (see ``_publish_snapshot``, whose one-script commit has
-        Redis make this test and the leaf SET together).  Here a residual race
-        remains between this check and the commit (one Redis round-trip).
-        This still turns the common case — a lock lost minutes earlier, during
-        the parquet writes — from a silent clobber into a loud failure.
-
-        Tolerant of catalogs that predate ``verify_simple_lock`` (and of test
-        doubles): a missing method skips the check rather than failing the
-        write.
-        """
-        if not token:
-            return
-        verify = getattr(self.catalog, "verify_simple_lock", None)
-        if not callable(verify):
-            return
-        try:
-            still_held = verify(
-                self.super_table.organization,
-                self.super_table.super_name,
-                simple_name,
-                token,
-            )
-        except Exception as e:
-            logger.debug(lp(f"lock ownership check unavailable: {e}"))
-            return
-        if still_held is False:
-            raise LockLostError(
-                self.super_table.organization,
-                self.super_table.super_name,
-                simple_name,
-            )
-
     #: How many times a commit that got no answer is sent, and how long is
     #: waited before each sending after the first.  The table lock is held all
     #: the while (its heartbeat renews it as long as Redis can be reached), so
@@ -1027,29 +996,19 @@ class DataWriter:
         publishes it over nothing only, and that publication is what creates
         the table: a first write has stored nothing for it until then.
 
-        A commit that fails is never followed by the three calls it replaced
-        (lock check, leaf, root, each by itself).  They were: after an error
-        the writer read the lock, and then set the leaf whatever had happened
-        to the lock since, which let a writer that had lost it overwrite the
-        commit of the one that had taken it; and a root bump that failed after
-        the leaf was set raised from a write whose rows were already there to
-        be read, to be written a second time by whoever tried again.  Now
-        (``_commit_in_one_script``) the same script is sent again when there
-        was no answer, and what became of a commit is read from the table's
-        entry and the snapshots it leads back to (``_was_published``;
-        *base_path* is the snapshot this one was built from): a write returns
-        when its snapshot was published, raises when it was not, and says so
-        (``CommitOutcomeUnknownError``) in the one case where that could not
-        be read.
+        A commit that fails is never followed by separate leaf and root calls.
+        (``_commit_in_one_script``) sends the same script again when there was
+        no answer, and reads what became of the commit from the table's entry
+        and the snapshots it leads back to (``_was_published``; *base_path* is
+        the snapshot this one was built from).  A write returns when its
+        snapshot was published, raises when it was not, and raises
+        ``CommitOutcomeUnknownError`` when that cannot be determined.
 
         A snapshot the entry cannot hold (a number that is not finite) is
         published by the same script as an entry without payload, which
-        readers follow to the snapshot file.
-
-        The three calls remain for a catalog that has no such script: one
-        that predates it, or a test double (anything whose answer is not the
-        two versions the script returns), and for a write without a lock
-        token.
+        readers follow to the snapshot file.  A catalog without atomic
+        publication, a missing lock token, and a malformed commit reply all
+        refuse the write before changing the leaf or root.
 
         Returns ``None``, or ``PUBLISHED_WITHOUT_THE_LOCK`` when the snapshot
         is published and this writer no longer holds the table's lock.
@@ -1059,59 +1018,41 @@ class DataWriter:
         p = profiler if profiler is not None else get_null_profiler()
         progress = progress if progress is not None else _CommitProgress()
 
-        in_one_script = getattr(self.catalog, "commit_leaf_and_bump_root", None) if token else None
-        if callable(in_one_script):
-            with p.span("redis.set_leaf"):
-                try:
-                    published = self._commit_in_one_script(
-                        in_one_script, simple_name, token, snapshot, snapshot_path,
-                        now_ms, base_version, base_path, lp, progress, receipt=receipt,
-                    )
-                except BaseException as interrupted:
-                    if (not isinstance(interrupted, Exception)
-                            and progress.outcome is CommitOutcome.UNKNOWN):
-                        try:
-                            self._settle_unanswered_commit(simple_name, token, snapshot_path,
-                                                           base_path, interrupted, lp, progress, receipt)
-                        except CommitOutcomeUnknownError:
-                            # The interruption keeps its type. Its caller gets the outcome.
-                            pass
-                        except BaseException as later:
-                            if later is not interrupted:
-                                progress.outcome = CommitOutcome.UNKNOWN
-                                progress.annotate(interrupted)
-                                raise
-                    raise
-            if published:
-                # The root was bumped by the same script; the span is kept so
-                # that a write still reports both timings.
-                with p.span("redis.bump_root"):
-                    pass
-                return (self.PUBLISHED_WITHOUT_THE_LOCK
-                        if published is self.PUBLISHED_WITHOUT_THE_LOCK else None)
-
-        if receipt is not None:
-            raise OperationReceiptError("Operation IDs require atomic receipt publication")
-
-        # --- The three steps -------------------------------------------------
-        self._assert_lock_still_held(simple_name, token, lp)
+        if not token:
+            raise RuntimeError("Atomic snapshot publication requires a table lock token")
+        in_one_script = getattr(self.catalog, "commit_leaf_and_bump_root", None)
+        if not callable(in_one_script):
+            raise RuntimeError("The catalog does not support atomic snapshot publication")
 
         with p.span("redis.set_leaf"):
-            progress.outcome = CommitOutcome.UNKNOWN
             try:
-                self.catalog.set_leaf_payload_cas(
-                    org, sup, simple_name, snapshot, snapshot_path, now_ms=now_ms,
+                published = self._commit_in_one_script(
+                    in_one_script, simple_name, token, snapshot, snapshot_path,
+                    now_ms, base_version, base_path, lp, progress, receipt=receipt,
                 )
-            except Exception:
-                # Backward compatible fallback.
-                self.catalog.set_leaf_path_cas(
-                    org, sup, simple_name, snapshot_path, now_ms=now_ms,
-                )
-            progress.outcome = CommitOutcome.PUBLISHED
-
-        with p.span("redis.bump_root"):
-            self.catalog.bump_root(org, sup, now_ms=now_ms)
-        return None
+            except BaseException as interrupted:
+                if (not isinstance(interrupted, Exception)
+                        and progress.outcome is CommitOutcome.UNKNOWN):
+                    try:
+                        self._settle_unanswered_commit(simple_name, token, snapshot_path,
+                                                       base_path, interrupted, lp, progress, receipt)
+                    except CommitOutcomeUnknownError:
+                        # The interruption keeps its type. Its caller gets the outcome.
+                        pass
+                    except BaseException as later:
+                        if later is not interrupted:
+                            progress.outcome = CommitOutcome.UNKNOWN
+                            progress.annotate(interrupted)
+                            raise
+                raise
+        if published:
+            # The root was bumped by the same script; the span is kept so
+            # that a write still reports both timings.
+            with p.span("redis.bump_root"):
+                pass
+            return (self.PUBLISHED_WITHOUT_THE_LOCK
+                    if published is self.PUBLISHED_WITHOUT_THE_LOCK else None)
+        raise RuntimeError("Atomic snapshot publication returned no outcome")
 
     def _commit_in_one_script(self, commit, simple_name: str, token, snapshot: dict,
                               snapshot_path: str, now_ms: int, base_version, base_path, lp,
@@ -1120,10 +1061,8 @@ class DataWriter:
 
         ``True`` when it is published and the lock is still this writer's,
         ``PUBLISHED_WITHOUT_THE_LOCK`` when it is published and the lock is
-        not.  ``False`` only for a catalog whose answer is not the script's (a
-        test double), which the caller then publishes to in three steps.
-        Every other way out is an exception, and each says what became of the
-        write:
+        not.  Every other way out is an exception, and each says what became
+        of the write:
 
         * ``LockLostError`` and ``SnapshotSupersededError``: Redis refused,
           nothing was published;
@@ -1255,8 +1194,13 @@ class DataWriter:
                             simple_name, token, snapshot_path, base_path, unanswered, lp, progress, receipt)
                     progress.outcome = CommitOutcome.PUBLISHED
                     return True
+                malformed = redis.InvalidResponse(
+                    f"Atomic snapshot publication returned an invalid reply: {versions!r}")
+                if unanswered is not None or receipt is not None:
+                    return self._settle_unanswered_commit(
+                        simple_name, token, snapshot_path, base_path, malformed, lp, progress, receipt)
                 progress.outcome = CommitOutcome.NOT_PUBLISHED
-                return False
+                raise malformed
 
     def _settle_unanswered_commit(self, simple_name: str, token, snapshot_path: str,
                                   base_path, error: BaseException, lp, progress: _CommitProgress,
@@ -1395,10 +1339,58 @@ class DataWriter:
             path, held = previous, None
         return None
 
+    def _output_repair_path(self, simple_name: str) -> str:
+        return os.path.join(
+            self.super_table.organization, self.super_table.super_name,
+            "tables", simple_name, "_output_repair.json",
+        )
+
+    def _record_output_failure(self, simple_name, snapshot_path, error, lp) -> None:
+        """Expose a published-with-output-errors outcome and its durable repair state."""
+        path = self._output_repair_path(simple_name)
+        detail = {
+            "table": simple_name,
+            "snapshot_path": redact_diagnostic(snapshot_path),
+            "error_type": type(error).__name__,
+            "message": redact_diagnostic(str(error)),
+        }
+        recorded = False
+        try:
+            self.super_table.storage.write_json(path, {
+                "version": 1,
+                "native": "published",
+                "needs_repair": True,
+                "updated_at_ns": time.time_ns(),
+                **detail,
+            })
+            recorded = True
+        except Exception as repair_error:
+            detail["repair_error"] = redact_diagnostic(str(repair_error))
+        self.last_output_status = {
+            "native": "published", "secondary": "failed", "errors": [detail],
+            "repair_path": path, "repair_recorded": recorded,
+        }
+        logger.error(lp(
+            f"mirroring failed after publication; secondary outputs require repair; "
+            f"repair_recorded={recorded}: "
+            f"{detail['message']}"
+        ))
+
+    def _clear_output_failure(self, simple_name: str) -> None:
+        path = self._output_repair_path(simple_name)
+        storage = self.super_table.storage
+        if storage.exists(path):
+            storage.delete(path)
+        self.last_output_status = {
+            "native": "published", "secondary": "ok", "errors": [],
+            "repair_path": path, "repair_recorded": False,
+        }
+
     def _sync_snapshot_outputs(self, simple_name, snapshot, footers, lp, *, tidy=False,
                                store_schema=True, token=None, snapshot_path=None):
         """Refresh secondary outputs while holding the table lock."""
         enabled = None
+        output_errors = []
         if store_schema:
             org, sup = self.super_table.organization, self.super_table.super_name
             schema = snapshot.get("schema", {})
@@ -1420,17 +1412,29 @@ class DataWriter:
                     self.catalog.r.set(RK.schema(org, sup, simple_name), schema_json)
                     self.catalog.r.sadd(RK.meta_table_names(org, sup), simple_name)
             except Exception as error:
-                logger.error(lp(f"schema/table_names refresh failed after publication: {error}"))
+                output_errors.append(error)
+                logger.error(lp(
+                    "schema/table_names refresh failed after publication: "
+                    f"{redact_diagnostic(str(error))}"
+                ))
 
         options = {"mirrors": enabled} if enabled is not None else {}
         if token and snapshot_path:
             options["publication"] = (self.catalog, token, snapshot_path)
         if tidy:
             options["tidy"] = True
-        MirrorFormats.mirror_if_enabled(
-            super_table=self.super_table, table_name=simple_name,
-            simple_snapshot=snapshot, footers=footers, **options,
-        )
+        try:
+            MirrorFormats.mirror_if_enabled(
+                super_table=self.super_table, table_name=simple_name,
+                simple_snapshot=snapshot, footers=footers, **options,
+            )
+        except Exception as error:
+            output_errors.append(error)
+        if output_errors:
+            raise RuntimeError(
+                f"{len(output_errors)} secondary output step(s) failed for {simple_name}"
+            ) from output_errors[-1]
+        self._clear_output_failure(simple_name)
 
     def _recover_snapshot_outputs(self, simple_name, footers, lp, *, tidy=False):
         """Recover a published write's outputs from the latest fenced snapshot."""
@@ -2184,6 +2188,11 @@ class DataWriter:
         fingerprint = None
         result_tuple = None
         stats_payload = None
+        self.last_output_status = {
+            "native": "pending", "secondary": "pending", "errors": [],
+            "repair_path": self._output_repair_path(simple_name),
+            "repair_recorded": False,
+        }
 
         try:
             logger.debug(lp(f"➡️ Starting write(overwrite_cols={overwrite_columns}, compression={compression_level}, newer_than={newer_than}, delete_only={delete_only})"))
@@ -3433,7 +3442,9 @@ class DataWriter:
                         self._sync_snapshot_outputs(simple_name, new_snapshot_dict, footer_md_cache, lp,
                                                     token=token, snapshot_path=new_snapshot_path)
                 except Exception as error:
-                    logger.error(lp(f"mirroring failed after publication: {error}"))
+                    self._record_output_failure(
+                        simple_name, new_snapshot_path, error, lp,
+                    )
                 mark("mirror")
 
                 # Prepare monitoring payload (NOT writing, only enqueue later)
@@ -3459,6 +3470,7 @@ class DataWriter:
                     "skipped_stale": 0,
                     "lineage": _safe_json(lineage or {}),
                     "duration": round(time.time() - t0, 6),
+                    "output_status": self.last_output_status,
                     "timings": profiler.emit_timings(),
                     "counts": profiler.emit_counts(),
                 }
@@ -3688,6 +3700,11 @@ class DataWriter:
         released = False
         fingerprint = None
         stats_payload: dict | None = None
+        self.last_output_status = {
+            "native": "pending", "secondary": "pending", "errors": [],
+            "repair_path": self._output_repair_path(simple_name),
+            "repair_recorded": False,
+        }
         result: dict = {
             "query_id": qid,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
@@ -4147,11 +4164,14 @@ class DataWriter:
                                                     lp, tidy=True, store_schema=False,
                                                     token=token, snapshot_path=new_snapshot_path)
                 except Exception as error:
-                    logger.error(lp(f"mirroring failed after publication: {error}"))
+                    self._record_output_failure(
+                        simple_name, new_snapshot_path, error, lp,
+                    )
                 mark("mirror")
 
                 # --- Final stats payload -----------------------------------------
                 stats_payload = dict(result)
+                stats_payload["output_status"] = self.last_output_status
                 stats_payload["duration"] = round(time.time() - t0, 6)
                 stats_payload["timings"] = {k: round(v, 6) for k, v in timings.items()}
                 if receipt is None:

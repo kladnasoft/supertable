@@ -1,6 +1,6 @@
 # Audit events
 
-The audit package accepts structured events and attempts to write each batch independently to Redis Streams and Parquet storage. It is disabled by default. Delivery is asynchronous and best effort; an application operation can succeed even when its audit event is dropped or one storage destination fails.
+The audit package accepts structured events and writes each batch independently to Redis Streams and Parquet storage. It is disabled by default. Delivery is asynchronous and bounded. Queue overflow raises `AuditDeliveryError`; sink failures are retried with idempotent batch identities and reported by `flush()` and `stop()`.
 
 Implementation: [audit package](../supertable/audit/__init__.py), [events](../supertable/audit/events.py), [logger](../supertable/audit/logger.py), [Redis writer](../supertable/audit/writer_redis.py), and [Parquet writer](../supertable/audit/writer_parquet.py).
 
@@ -44,7 +44,7 @@ The active call sites emit:
 
 The many names in `Actions` are available vocabulary; defining an action does not install an event producer. `DataReader` does not emit read/query audit events, and staging and mirroring do not emit their corresponding action names automatically in this package. Write and RBAC helpers mostly leave the actor at its default and put role information in detail when provided.
 
-`AuditMiddleware(app, server="api")` can be installed by a Starlette-compatible application. It emits authentication failure for HTTP 401, access denial for 403, and critical system events for exceptions and HTTP 5xx responses. It skips health, favicon, and static paths. It does not audit every successful request. `audit_context(request)` extracts session and request fields for application-level emitters. The current checkout does not include an application that installs this middleware.
+`AuditMiddleware(app, server="api")` can be installed by a Starlette-compatible application. It emits authentication failure for HTTP 401, access denial for 403, and critical system events for exceptions and HTTP 5xx responses. Tenant attribution comes from authenticated request state or the configured single-tenant default, never `org`/`organization` query parameters. Error responses stream unchanged; the middleware captures at most 500 diagnostic bytes and emits when iteration finishes, fails, or closes early. It skips health, favicon, and static paths. It does not audit every successful request. `audit_context(request)` extracts session and request fields for application-level emitters. The current checkout does not include an application that installs this middleware.
 
 ## 3. Configuration and live changes
 
@@ -75,20 +75,20 @@ These administration, read, export, and consumer functions have no role paramete
 
 ## 4. Delivery and storage
 
-Each organization has a cached logger with a daemon worker and a queue of at most 10,000 events. A full queue drops the new event. The worker takes an event as soon as it is available, drains already queued events for up to 50 ms, and writes a batch. The flush interval is not a periodic archival schedule. `flush` drains queued events but is not a barrier for a batch already taken by the worker. `shutdown_all()` stops loggers and attempts a final flush; it is not automatically registered with `atexit` by the audit package.
+Each organization has a cached logger with a daemon worker and a queue of at most 10,000 events. A full queue raises `AuditDeliveryError` and records a final drop. The worker takes an event as soon as it is available, drains already queued events for up to 50 ms, and writes a batch. The flush interval is not a periodic archival schedule. `flush(timeout_s=2.0)` drains queued events, waits with that bound for worker-owned batches, and raises if delivery failures remain. `stop()` reports final failure the same way. `shutdown_all()` stops loggers and attempts a final flush; it is not automatically registered with `atexit` by the audit package. At most 32 loggers and 256 resolved organization configurations are retained in LRU caches.
 
-Redis uses the organization's system audit stream, produced by `redis_keys.audit_stream(org)`, and creates the internal consumer group `__archival__` starting at `0`. Each event field is stored as a string. Writes use `XADD` with approximate `MAXLEN`; no `EXPIRE` is applied to the stream. The group name does not imply an archival worker: the logger writes Parquet directly, and no consumer loop for this group is implemented here.
+Redis uses the organization's system audit stream, produced by `redis_keys.audit_stream(org)`, and creates the internal consumer group `__archival__` starting at `0`. Each event field is stored as a string. Writes use an idempotency script with approximate `MAXLEN` and an event-ID hash key whose TTL follows `SUPERTABLE_AUDIT_REDIS_STREAM_TTL_HOURS`; no expiry is applied to the stream itself. Retrying an ambiguous response cannot append a duplicate event. The group name does not imply an archival worker: the logger writes Parquet directly, and no consumer loop for this group is implemented here.
 
 Parquet batches use the configured storage backend and a fixed event schema, with Snappy compression:
 
 ```text
 <organization>/__audit__/year=YYYY/month=MM/day=DD/
-  audit_<timestamp>_<instance>_<random>.parquet
+  audit_<timestamp>_<instance>_<random-or-stable-batch-id>.parquet
 ```
 
-Partitions follow the UTC time of batch writing, not each event's timestamp. Redis failure does not prevent a Parquet attempt, and Parquet failure does not reverse the Redis write. Failed batches are not requeued. `total_written` counts Redis results only; `total_dropped` includes events absent from those results even if Parquet succeeded. The Parquet writer logs a failed `write_bytes` but still returns its intended path and byte count, so that return value is not a persistence acknowledgement.
+Partitions follow the UTC time of batch writing, not each event's timestamp. Redis failure does not prevent a Parquet attempt, and Parquet failure does not reverse the Redis write. Each sink receives at most three attempts. Parquet retries reuse the original batch path and partition, so an ambiguous success overwrites the same object instead of creating another. Failed batches are not requeued after retry exhaustion. `total_written` counts events delivered to at least one sink; `total_fully_written`, `total_partial`, `total_dropped`, `total_delivery_errors`, and `total_retries` distinguish the remaining outcomes. Parquet write/list/read failures propagate instead of becoming acknowledgements or empty results.
 
-Critical events additionally start a daemon thread that sends an HTTP POST to the configured webhook. This requires `httpx`, uses a ten-second timeout with a five-second connection timeout, and has no retry queue.
+Critical events additionally submit an HTTP POST to a shared four-worker webhook executor with 16 admission slots. This requires `httpx`, uses a ten-second timeout with a five-second connection timeout, and has no retry queue. Excess alert work is logged and refused at admission.
 
 ## 5. Read and export
 
@@ -111,9 +111,9 @@ json_lines = export_events(events, output_format="json")
 
 `query_audit_log` accepts `start_ms`, `end_ms`, `category`, `action`, `actor_id`, `resource_type`, `resource_id`, `outcome`, `severity`, `correlation_id`, `limit=500`, and `source="auto"`. Results are sorted newest first after filtering. Source choices are `redis`, `parquet`, and automatic selection.
 
-Automatic selection uses a fixed 24-hour boundary. A missing or recent start time queries Redis only. Older requests read Parquet first and then use remaining capacity for recent Redis events, deduplicating by event ID. It does not fall back to Parquet when a recent Redis query fails.
+Automatic selection uses a fixed 24-hour boundary. A missing or recent start time queries Redis only. Older requests query both tiers up to the filtered limit, deduplicate by event ID, and return the newest matches. Redis and Parquet read failures propagate; they are not converted to an empty audit history.
 
-Source reads are limited before most filters run, so filtered results can contain fewer than `limit` records even when more matches exist. Parquet scanning proceeds from the requested start day forward and stops after at most 367 calendar days or the raw event limit. Always supply a start time for Parquet reads: without it, scanning begins at the Unix epoch. Partition selection by query dates can also miss events written into a later partition than their event timestamp.
+Redis reads cursor-paginate by stream ID until enough filtered events are found or the range is exhausted. Parquet scans at most 367 calendar days, streams one batch at a time in reverse file order, and stops only when the filtered limit is met or the range is exhausted. Always supply a start time for Parquet reads: without it, scanning begins at the Unix epoch. Partition selection by query dates can also miss events written into a later partition than their event timestamp.
 
 `export_events(events, output_format="json")` returns UTF-8 JSON Lines; `"csv"` returns CSV with columns taken from the first event. Other format strings also use JSON Lines. `export_dora_incident_report` is a bounded time-range event export; its `incident_id` is not used to filter the results. `export_soc2_evidence` filters by a built-in criteria mapping and uses a 50,000-event query limit. These functions produce event extracts, with the same query limits as the reader.
 
@@ -121,9 +121,9 @@ Source reads are limited before most filters run, so filtered results can contai
 
 [chain.py](../supertable/audit/chain.py) defines SHA-256 event, batch, and chain helpers. Event hashes exclude `chain_hash` and `instance_id`. The logger combines sorted event hashes into a content hash, combines that with sorted event IDs into a batch hash, and advances the process chain. Chain heads and batch counts are stored in Redis per organization and sanitized instance ID. Every event in a batch receives the same chain hash.
 
-`verify_chain_integrity(organization, date)` reads Parquet batches for `YYYY-MM-DD` or `YYYYMMDD`. Its current implementation is not consistent with the logger: it reconstructs each batch hash using event IDs and an empty content hash. Multiple normally content-hashed batches can therefore be reported as invalid. It also accepts the first batch hash as an anchor, skips empty chain hashes, and returns `valid=True` when no data is found. It does not authenticate event contents or establish that all events were retained.
+`verify_chain_integrity(organization, date)` reads every Parquet batch for `YYYY-MM-DD` or `YYYYMMDD`, reconstructs event content hashes, and verifies every batch from an explicit anchor. Each proof instance record binds `start_head`, `start_batch_count`, ending `head`, and ending `batches` to the retained range. A legacy first-day proof without start fields is accepted only when its ending batch count equals the retained batch count, making the genesis anchor unambiguous. Results have `status` of `valid`, `invalid`, `incomplete`, `no_data`, or `error`; only `valid` sets `valid=True`. Missing proofs/anchors, no data, and read failures are not integrity successes.
 
-`MerkleProof`, `save_chain_proof`, and `verify_merkle_proof` are lower-level helpers. The root is a SHA-256 over sorted instance heads. The proof verifier recomputes the supplied proof's root; it does not bind those heads to the events read for a day. No daily proof-producing job is present in this package. Neither a successful proof check nor the high-level `valid` field establishes complete, tamper-proof audit history.
+`MerkleProof.add_instance` accepts the retained range's `start_head` and `start_batch_count` in addition to the chain's ending state. `save_chain_proof` and `verify_merkle_proof` are lower-level helpers; the root is a SHA-256 over sorted instance heads. High-level verification also compares instance membership, heads, absolute batch counts, and total event counts with the retained events. No daily proof-producing job is present in this package.
 
 ## 7. Retention, consumers, and encryption
 
