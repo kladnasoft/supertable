@@ -79,6 +79,31 @@ Each refusal says in its message what is wrong.
 - With replicas, `SUPERTABLE_REDIS_WAIT_REPLICAS=1` makes a write raise `CommitNotReplicatedError` when no replica has confirmed it. Its rows are in the table then.
 - The setting `SUPERTABLE_SPARK_BATCH_SIZE` is gone.
 
+## Speed
+
+Both versions ran the same work in turns, on one machine with 16 cores, a local MinIO and a local Redis: 2,150 writes that leave four tables with 509,237 rows, then 1,200 queries, three times each. DuckDB was 1.5.5 and Polars 1.40.1 for both.
+
+| | 3.5.8, median ms | 4.0.0, median ms | 3.5.8, 95th percentile | 4.0.0, 95th percentile | Total time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Update by key | 797 | 232 | 1,668 | 440 | −69 % |
+| Delete by key | 662 | 163 | 1,727 | 374 | −76 % |
+| Insert | 54 | 62 | 67 | 75 | +4 % |
+| **All writes** | 76 | 80 | 1,535 | 385 | −62 % |
+| Queries, 1 reader | 124 | 110 | 228 | 194 | −12 % |
+| Queries, 2 at once | 139 | 118 | 542 | 208 | −34 % |
+| Queries, 4 at once | 201 | 152 | 705 | 257 | −41 % |
+| Queries, 8 at once | 422 | 308 | 1,354 | 480 | −45 % |
+| **All queries** | 172 | 141 | 967 | 399 | −39 % |
+
+- The writes took 1,000 seconds with 3.5.8 and 376 with 4.0.0, the processor time fell from 1,981 to 505 seconds, and the memory at its peak from 816 to 751 MB.
+- **Small inserts are slower**, by 8 ms here. 4.0.0 checks the types of the new rows against the stored ones and does more in Redis: 94,424 commands for all the writes where 3.5.8 sent 60,056. An insert takes as many round trips as before.
+- **A read that has to open a further database of the [pool](09_query_engine.md#the-pool-of-databases) takes longer**, by about half a second here. That happens once for each database; 3.5.8 opened one for every new thread that read.
+- Of the 1,200 queries 793 took over 10 % less time than with 3.5.8, and 83 over 10 % more. The five slowest of these were faster than with 3.5.8 when they were repeated.
+
+The stored content of all four tables has the same hash with both versions, and so has an independent calculation of what it must be. Of 3,600 query results 2,847 are the same to the last bit. The other 753 are sums and averages of fractions that differ in the last digits, by less than one part in 10^14, as two runs of one version do.
+
+Your numbers depend on the size of the tables, the number of their files and the distance to the store.
+
 ## Known limits
 
 - With Redis' default settings a crash or a failover can still lose writes that were confirmed. Only persistence and replicas prevent that.
