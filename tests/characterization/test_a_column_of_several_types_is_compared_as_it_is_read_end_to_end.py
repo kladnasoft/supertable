@@ -42,6 +42,10 @@ from supertable.storage.local_storage import LocalStorage
 from supertable.super_table import SuperTable
 from tests.characterization.raw_files_oracle import ORG, oracle, rows_of
 
+# The tables here hold files of several types, which a writer that compares
+# types no longer makes.
+pytestmark = pytest.mark.usefixtures("every_frame_is_taken_as_it_is")
+
 ADMIN = "superadmin"
 D = decimal.Decimal
 T = dt.datetime

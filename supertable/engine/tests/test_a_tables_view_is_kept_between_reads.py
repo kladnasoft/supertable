@@ -516,7 +516,9 @@ def test_the_statement_of_a_roles_view_folds_names_as_the_engine_does():
                         projected_columns=["a", "b"], filter_only_columns=["b"])
     ec.create_rbac_view(con, "st_x_q1", "rbac_u", RbacViewDef())
     assert con.sql == [
-        "CREATE OR REPLACE VIEW rbac_v AS SELECT \"id\" FROM st_x_q1 WHERE region = 'eu';",
+        # text in a row filter is compared exactly, whatever the collation
+        "CREATE OR REPLACE VIEW rbac_v AS SELECT \"id\" FROM st_x_q1 WHERE CASE  WHEN ((typeof(region) IN "
+        "('VARCHAR', 'JSON'))) THEN ((CAST(region AS VARCHAR) COLLATE C = 'eu')) ELSE (region = 'eu') END;",
         "CREATE OR REPLACE VIEW rbac_w AS SELECT COLUMNS(c -> "
         "encode(translate(c, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')) "
         "NOT IN (encode('b'))) FROM st_x_q1 WHERE a > 1;",
@@ -830,8 +832,8 @@ def test_each_row_policy_materializes_its_own_table(lake):
     assert len(created) == 1
     assert sum("parquet_scan(" in sql for sql in created) == 1
     policies = con.sent("CREATE TABLE rbac_")
-    assert sum("WHERE region = 'eu'" in sql for sql in policies) == 3
-    assert sum("WHERE region = 'us'" in sql for sql in policies) == 3
+    assert sum("ELSE (region = 'eu') END" in sql for sql in policies) == 3
+    assert sum("ELSE (region = 'us') END" in sql for sql in policies) == 3
     assert len(con.sent("DROP TABLE IF EXISTS rbac_")) == 6
 
 

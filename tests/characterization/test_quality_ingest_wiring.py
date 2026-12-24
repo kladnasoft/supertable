@@ -67,7 +67,7 @@ def _reset_disabled_memo():
 
 def _enable_quality(fake) -> None:
     """Opt this lake in — automatic profiling is off until asked for."""
-    DQConfig(fake, ORG, SUPER).set_schedule({"post_ingest": True, "enabled": True})
+    DQConfig(fake, ORG, SUPER, actor_role_name="superadmin").set_schedule({"post_ingest": True, "enabled": True})
 
 
 def test_writer_import_path_resolves():
@@ -137,7 +137,7 @@ def test_disabled_post_ingest_skips(hermetic_fakeredis):
     """``post_ingest: False`` in the schedule means no pending flag is set."""
     fake = hermetic_fakeredis
     table = "sales"
-    DQConfig(fake, ORG, SUPER).set_schedule({"post_ingest": False, "enabled": True})
+    DQConfig(fake, ORG, SUPER, actor_role_name="superadmin").set_schedule({"post_ingest": False, "enabled": True})
     notify_ingest(fake, ORG, SUPER, table)
     assert fake.get(_pending_key(ORG, SUPER, table)) is None
 
@@ -146,7 +146,7 @@ def test_disabled_quality_skips(hermetic_fakeredis):
     """Quality fully disabled (``enabled: False``) means no pending flag."""
     fake = hermetic_fakeredis
     table = "sales"
-    DQConfig(fake, ORG, SUPER).set_schedule({"post_ingest": True, "enabled": False})
+    DQConfig(fake, ORG, SUPER, actor_role_name="superadmin").set_schedule({"post_ingest": True, "enabled": False})
     notify_ingest(fake, ORG, SUPER, table)
     assert fake.get(_pending_key(ORG, SUPER, table)) is None
 
@@ -187,7 +187,7 @@ def test_schedule_without_enabled_key_is_off(hermetic_fakeredis):
     """
     fake = hermetic_fakeredis
     table = "sales"
-    DQConfig(fake, ORG, SUPER).set_schedule({"post_ingest": True})
+    DQConfig(fake, ORG, SUPER, actor_role_name="superadmin").set_schedule({"post_ingest": True})
     notify_ingest(fake, ORG, SUPER, table)
     assert fake.get(_pending_key(ORG, SUPER, table)) is None
 

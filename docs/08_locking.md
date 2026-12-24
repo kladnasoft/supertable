@@ -28,13 +28,15 @@ Each acquisition creates a fresh UUID-hex token. Redis `SET key token NX EX ttl`
 
 | Method | Result and defaults |
 | --- | --- |
-| `acquire(key, ttl_s=30, timeout_s=30, retry_interval=0.05)` | Token on success; `None` after the retry deadline |
+| `acquire(key, ttl_s=30, timeout_s=30, retry_interval=0.05)` | Token on success; `None` when another owner held the lock until the deadline; raises when Redis refuses the request or does not answer |
 | `is_held(key, token)` | True only if Redis holds that token and it has not been recorded as lost |
 | `is_known_lost(key, token)` | True when the heartbeat has recorded that token's loss of the key; no Redis call |
 | `release(key, token)` | True only when a Lua comparison deletes the matching token |
 | `extend(key, token, ttl_ms)` | True only when a Lua comparison renews the matching token with `PEXPIRE` |
 
-TTL and acquire timeout are converted to whole seconds and clamped to at least one second. Acquisition retries Redis errors until its deadline. The retry loop uses wall-clock time. `is_held()` returns false on a Redis error. Release and extension return false on Redis errors.
+TTL and acquire timeout are converted to whole seconds and clamped to at least one second. The retry loop uses wall-clock time. `is_held()` returns false on a Redis error. Release and extension return false on Redis errors.
+
+Only a held lock is waited for. A request that Redis refuses raises at once, with the error Redis gave and an ERROR line in the log: no memory left (`OOM`), a disk Redis cannot save to (`MISCONF`), too few replicas in step (`NOREPLICAS`), a read-only server (`READONLY`), missing rights (`NOPERM`), a missing or wrong password (`NOAUTH`, `WRONGPASS`). Nothing was written, and the call can be repeated once the cause is gone. A lost connection, a timeout, a failover that Sentinel handles and the refusals that end by themselves (`BUSY`, `LOADING`, `MASTERDOWN`, `CLUSTERDOWN`, `TRYAGAIN`) are tried again until the deadline; the first is logged as a warning. If the deadline comes without an answer, `acquire()` raises `TimeoutError` with the last error as its cause.
 
 Releasing an expired token cannot delete a new owner's token: comparison and deletion run inside one Lua invocation. Extension applies the same token comparison before changing expiry.
 
@@ -49,6 +51,8 @@ The heartbeat stops when the held set is empty: after the last release, and afte
 Every holder of a table lock creates the token before acquisition so its cleanup can release it even when an interrupt reaches the caller before `acquire_simple_lock()` returns: `write()`, `compact()`, `MirrorFormats.refresh_parquet_manifest()`, the recovery of a published write's outputs, `SimpleTable.delete()` and `resume_delete()`, and the set-up of a lake's roles. Each sends the token-checked release up to three times, until one sending has returned or raised an ordinary exception, and propagates the interrupt. Each further sending is made from a `finally` clause that begins with `try`, because CPython 3.10 raises a pending interrupt at the first instruction of a clause that an exception enters unless that instruction opens a `try`. An interrupt stops one sending at most, so a lock stays renewed until the process exits only when three interrupts each stop one. Two interrupts that arrive within a few instructions of each other inside one of the lock manager's own `with` blocks can leave that block's lock locked, because CPython 3.10 raises the second at the first instruction of the block's exit: every later call that needs it then waits, the heartbeat's included, so the lease runs out in Redis, and a holder that sends the release again waits in that sending. The lock manager stops renewing a token even when its release request fails. The Redis TTL then governs recovery.
 
 An explicit `extend()` renews Redis for that call; it does not update the TTL stored for future heartbeat renewals. Very short TTLs should be evaluated against the one-second minimum heartbeat interval.
+
+A process that can never finish its write must not take the lock, for the heartbeat would renew it until the process is killed. A writer in a child forked from a process that had used Polars is one, and is refused first; see [writers in forked processes](06_data_writer.md#writers-in-forked-processes).
 
 ## Writer publication boundary
 

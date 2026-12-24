@@ -1,11 +1,14 @@
 # supertable/rbac/row_column_security.py
 
+import functools
 import json
 import hashlib
 from typing import Dict, List, Optional
 
 from supertable.rbac.filter_builder import FilterBuilder
 from supertable.rbac.permissions import RoleType
+from supertable.redis_keys import _SAFE_SEGMENT
+from supertable.utils.helper import fold_column_name
 
 WILDCARD = "*"
 EXACT_POLICY_IDENTIFIERS = "exact_policy_identifiers"
@@ -14,6 +17,43 @@ EXACT_POLICY_IDENTIFIERS = "exact_policy_identifiers"
 def uses_exact_policy_identifiers(role: dict) -> bool:
     mark = role.get(EXACT_POLICY_IDENTIFIERS)
     return bool(mark and (mark == "1" or mark == role.get("content_hash")))
+
+
+@functools.lru_cache(maxsize=4096)
+def names_a_table(key) -> bool:
+    """Whether the key of a role's table entry can be the name of a table.
+
+    ``"*"``, or a name the catalog takes for a table, in any case of A to Z
+    (an entry ``"Orders"`` is the entry of ``orders``).  ``hr_*``,
+    ``lake.orders``, ``"orders "`` and ``'"orders"'`` are the names of no
+    table: an entry under one of them restricts nothing.
+    """
+    if not isinstance(key, str):
+        return False
+    return key == WILDCARD or _SAFE_SEGMENT.fullmatch(fold_column_name(key)) is not None
+
+
+def restricts_its_table(entry) -> bool:
+    """Whether *entry* shows less of a table than every row and column.
+
+    ``{}`` says nothing: the table is then read under the ``"*"`` entry.
+    """
+    if entry == {}:
+        return False
+    if not isinstance(entry, dict):
+        return True
+    access = entry.get("access")
+    if access is not None and not (isinstance(access, str) and access.strip().lower() == "allow"):
+        return True
+    try:
+        columns = normalize_allowed_columns(entry.get("columns"))
+    except ValueError:
+        return True
+    return (
+        columns != [WILDCARD]
+        or entry.get("filters", [WILDCARD]) != [WILDCARD]
+        or bool(entry.get("exclude_columns"))
+    )
 
 
 def normalize_allowed_columns(columns) -> List[str]:
@@ -129,8 +169,22 @@ class RowColumnSecurity:
         the rule one level down (an empty ``columns`` list correctly denies);
         the table level now agrees.  A caller that genuinely wants everything
         must say so with an explicit ``{"*": ...}`` entry.
+
+        Beside a ``"*"`` entry, a key that can name no table is refused.  Its
+        entry was stored and never found, and the tables it was written for
+        had the access of the ``"*"`` entry: ``{"*": <everything>, "hr_*":
+        {"access": "deny"}}`` read ``hr_salaries``.  Without a ``"*"`` such an
+        entry opens nothing.
         """
         for table_name, table_def in self.tables.items():
+            if WILDCARD in self.tables and not names_a_table(table_name):
+                raise ValueError(
+                    f"Invalid table name {table_name!r} in the role's tables: no table "
+                    f"can have it, so the entry would restrict nothing. Write one entry "
+                    f"for each table under its simple name (a-z, 0-9, '_' and '-'), "
+                    f"without the SuperTable's name, quotes, spaces or a pattern; only "
+                    f"'*' alone stands for the tables that have no entry."
+                )
             if not isinstance(table_def, dict):
                 raise ValueError(f"Invalid policy for table {table_name!r}: expected an object")
             unknown = table_def.keys() - {"columns", "filters", "access", "exclude_columns"}

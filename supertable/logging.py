@@ -64,7 +64,7 @@ from starlette.responses import Response
 # ---------------------------------------------------------------------------
 
 from supertable.config.settings import settings
-from supertable.utils.diagnostic_redaction import redact_data, redact_text
+from supertable.utils.diagnostic_redaction import MAX_CLIENT_IP, loggable_path, redact_data, redact_text
 
 CORRELATION_HEADER = settings.SUPERTABLE_CORRELATION_HEADER
 
@@ -78,6 +78,10 @@ _REDACT_HEADERS = frozenset({
 _SKIP_PATHS = frozenset({
     "/static/", "/favicon.ico", "/healthz",
 })
+
+# Longest correlation ID taken over from a request. The client chooses it, and
+# it is copied into every log line and audit event of the request.
+MAX_CORRELATION_ID = 128
 
 
 # ---------------------------------------------------------------------------
@@ -361,12 +365,14 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(skip) for skip in _SKIP_PATHS):
             return await call_next(request)
 
+        path = loggable_path(path)
+
         # Correlation ID — reuse incoming or generate new
         correlation_id = (
             request.headers.get(CORRELATION_HEADER)
             or request.headers.get(CORRELATION_HEADER.lower())
             or uuid.uuid4().hex[:12]
-        )
+        )[:MAX_CORRELATION_ID]
 
         # Inject into request state so handlers/proxy can access it
         request.state.correlation_id = correlation_id
@@ -433,6 +439,6 @@ def _client_ip(request: Request) -> str:
     """Extract client IP, respecting X-Forwarded-For."""
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
-        return forwarded.split(",")[0].strip()
+        return forwarded.split(",", 1)[0].strip()[:MAX_CLIENT_IP]
     client = getattr(request, "client", None)
     return getattr(client, "host", "-") if client else "-"

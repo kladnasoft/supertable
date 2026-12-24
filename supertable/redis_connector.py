@@ -183,6 +183,92 @@ def create_redis_client(options: Optional[RedisOptions] = None) -> redis.Redis:
         return client
 
 
+# What a server that has no password answers to AUTH: Redis 6 and later, and
+# before that.
+_NO_PASSWORD_SET = (
+    "called without any password configured",
+    "Client sent AUTH, but no password is set",
+)
+
+
+class _SentinelNode(redis.Redis):
+    """The client of one Sentinel, which goes without a password if it has none.
+
+    A Sentinel has no password unless it is given one of its own, and is sent
+    the Redis password when no other is configured.  It then refuses the
+    login, and with it the question for the master.  One that says so is
+    connected to without a password from then on.
+    """
+
+    def sentinel_masters(self):
+        try:
+            return super().sentinel_masters()
+        except redis.AuthenticationError as error:
+            if not any(said in str(error) for said in _NO_PASSWORD_SET):
+                raise
+        pool = self.connection_pool
+        settings_of_it = {**pool.connection_kwargs, "username": None, "password": None}
+        logger.warning(
+            f"[redis-connector] The Sentinel at {settings_of_it.get('host')}:{settings_of_it.get('port')} "
+            "has no password: connecting to it without one"
+        )
+        self.connection_pool = redis.ConnectionPool(
+            connection_class=pool.connection_class, max_connections=pool.max_connections, **settings_of_it)
+        return super().sentinel_masters()
+
+
+def sentinel_master_client(
+        hosts: List[tuple], master: str, *, db: int, timeout: float,
+        username: Optional[str], password: Optional[str], sentinel_password: Optional[str],
+        use_ssl: bool, decode_responses: bool = True,
+) -> redis.Redis:
+    """The client of the master that the Sentinels at *hosts* name.
+
+    The one place both client builders (here and in ``redis_infra``) make it.
+    Nothing is sent yet: the master is looked up when a connection is made.
+    *use_ssl* holds for the Sentinels and for the master, as a direct
+    connection has it.  *username* is the user of the Redis servers and is
+    not sent to the Sentinels, which have users of their own.
+    """
+    to_sentinels = {
+        "socket_timeout": timeout,
+        "socket_connect_timeout": timeout,
+        "password": sentinel_password,
+        "decode_responses": decode_responses,
+        "ssl": use_ssl,
+    }
+    sentinel = Sentinel(
+        hosts,
+        sentinel_kwargs=to_sentinels,
+        socket_timeout=timeout,
+        socket_connect_timeout=timeout,
+        password=password,
+        decode_responses=decode_responses,
+        ssl=use_ssl,
+    )
+    sentinel.sentinels = [_SentinelNode(host, port, **to_sentinels) for host, port in hosts]
+    return sentinel.master_for(
+        master,
+        db=db,
+        username=username,
+        password=password,
+        decode_responses=decode_responses,
+        socket_timeout=timeout,
+        socket_connect_timeout=timeout,
+        ssl=use_ssl,
+    )
+
+
+def sentinel_tls_hint(use_ssl: bool) -> str:
+    """What to look at when Sentinel cannot be reached over TLS."""
+    if not use_ssl:
+        return ""
+    return (
+        " (TLS is on, by SUPERTABLE_REDIS_SSL or a rediss:// URL: it is used for the Sentinels "
+        "and for the master, so both need a TLS port and a certificate this host trusts)"
+    )
+
+
 def _build_redis_client(opts: RedisOptions, decode_responses: bool) -> redis.Redis:
     # Decide between standard Redis and Sentinel-based Redis
     if opts.is_sentinel and opts.sentinel_hosts:
@@ -190,28 +276,16 @@ def _build_redis_client(opts: RedisOptions, decode_responses: bool) -> redis.Red
             f"[redis-catalog] Using Redis Sentinel mode. master={opts.sentinel_master}, "
             f"sentinels={opts.sentinel_hosts}"
         )
-        sentinel = Sentinel(
+        sentinel_client = sentinel_master_client(
             opts.sentinel_hosts,
-            sentinel_kwargs={
-                "socket_timeout": opts.timeout,
-                "socket_connect_timeout": opts.timeout,
-                "password": opts.sentinel_password,
-                "decode_responses": decode_responses,
-            },
-            socket_timeout=opts.timeout,
-            socket_connect_timeout=opts.timeout,
-            password=opts.password,
-            decode_responses=decode_responses,
-        )
-
-        sentinel_client = sentinel.master_for(
             opts.sentinel_master,
             db=opts.db,
+            timeout=opts.timeout,
             username=opts.username,
             password=opts.password,
+            sentinel_password=opts.sentinel_password,
+            use_ssl=opts.use_ssl,
             decode_responses=decode_responses,
-            socket_timeout=opts.timeout,
-            socket_connect_timeout=opts.timeout,
         )
 
         # Fail-fast probe: in some deployments (e.g. standalone Redis without Sentinel),
@@ -235,7 +309,9 @@ def _build_redis_client(opts: RedisOptions, decode_responses: bool) -> redis.Red
             return sentinel_client
 
         if opts.sentinel_strict:
-            logger.error(f"[redis-catalog] Sentinel unavailable (strict mode): {sentinel_err}")
+            logger.error(
+                f"[redis-catalog] Sentinel unavailable (strict mode): {sentinel_err}"
+                f"{sentinel_tls_hint(opts.use_ssl)}")
             raise sentinel_err
 
         logger.warning(

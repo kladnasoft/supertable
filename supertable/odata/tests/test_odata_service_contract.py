@@ -10,11 +10,16 @@ ImportError or a TypeError, which no test in this repo would otherwise catch.
 
 from __future__ import annotations
 
+import datetime
 import inspect
 import threading
+import time
 import uuid
+from decimal import Decimal
 
+import numpy as np
 import polars as pl
+import pyarrow as pa
 import pytest
 
 import supertable
@@ -196,6 +201,134 @@ def test_unknown_direction_is_refused():
             [{"column": "a", "direction": "sideways", "value": 1}]))
 
 
+def test_a_float_is_compared_as_the_double_it_is():
+    """DuckDB reads a bare 0.48756218905472637 as a DECIMAL, and its cast to
+    DOUBLE is another number: the row the value came from was not equal to it."""
+    duckdb = pytest.importorskip("duckdb")
+    values = [0.48756218905472637, 0.1, -0.0, 5e-324, 1e300, float("inf"), float("nan")]
+    literals = ", ".join(S._sql_literal(value) for value in values)
+    assert duckdb.sql(f"SELECT {literals}").fetchone()[:-1] == tuple(values[:-1])
+    assert S._sql_literal(np.float32(0.1)) == "CAST('0.10000000149011612' AS DOUBLE)"
+    assert S._sql_literal(np.int64(7)) == S._sql_literal(pa.scalar(7)) == "7"
+
+
+@pytest.mark.parametrize("value", [[datetime.date(2024, 1, 1)], {"a": Decimal(1)}, datetime.timedelta(1), Decimal("NaN"), object()])
+def test_a_value_without_a_literal_is_refused_not_written_as_its_text(value):
+    with pytest.raises(ValueError, match="no SQL literal"):
+        S.keyset_predicate(_boundary([{"column": "a", "value": value}]))
+
+
+@pytest.mark.parametrize("direction, value, nulls, want", [
+    ("asc", 1, "last", '(("c" > 1 OR "c" IS NULL)) OR ("c" = 1 AND "__rowid__" > 9)'),
+    ("desc", 1, "last", '(("c" < 1 OR "c" IS NULL)) OR ("c" = 1 AND "__rowid__" > 9)'),
+    ("asc", 1, "first", '("c" > 1) OR ("c" = 1 AND "__rowid__" > 9)'),
+    ("asc", None, "last", '("c" IS NULL AND "__rowid__" > 9)'),
+    ("desc", None, "first", '("c" IS NOT NULL) OR ("c" IS NULL AND "__rowid__" > 9)'),
+])
+def test_a_term_that_says_where_nulls_are_sorted(direction, value, nulls, want):
+    term = {"column": "c", "direction": direction, "value": value, "nulls": nulls}
+    assert S.keyset_predicate(_boundary([term], 9)) == want
+
+
+def test_an_unknown_position_of_nulls_is_refused():
+    with pytest.raises(ValueError, match="position of NULLs"):
+        S.keyset_predicate(_boundary([{"column": "a", "value": 1, "nulls": "middle"}]))
+
+
+@pytest.mark.parametrize("sql, nulls", [
+    ("SELECT * FROM t ORDER BY c, __rowid__", "last"),
+    ("SELECT * FROM t ORDER BY t.C DESC, __rowid__", "last"),
+    ('SELECT a AS c, __rowid__ FROM t ORDER BY a NULLS FIRST, __rowid__', "first"),
+    ("SELECT a, c FROM t ORDER BY 1 NULLS FIRST, 2 DESC NULLS FIRST", "first"),
+    ("WITH q AS (SELECT * FROM t ORDER BY c NULLS LAST) SELECT * FROM q ORDER BY c NULLS FIRST", "first"),
+    ("(SELECT c FROM t UNION ALL SELECT c FROM u ORDER BY c NULLS FIRST)", "first"),
+])
+def test_the_position_of_nulls_is_read_from_the_query(sql, nulls):
+    term = {"column": "c", "direction": "asc", "value": 1}
+    placed = S._with_null_positions(sql, _boundary([term]))["order"]
+    assert placed == [{**term, "nulls": nulls}]
+
+
+def test_a_boundary_the_query_is_not_ordered_by_is_refused():
+    """Its NULLs could be anywhere, and its rows as well. A term that says
+    where they are is taken at its word."""
+    sql, order = "SELECT * FROM t ORDER BY lower(name), __rowid__", [{"column": "name", "value": "a"}]
+    with pytest.raises(ValueError, match="'name', which the query's ORDER BY does not name"):
+        S._bounded_sql(sql, _boundary(order), 5)
+    order[0]["nulls"] = "last"
+    assert '"name" IS NULL' in S._bounded_sql(sql, _boundary(order), 5)
+
+
+def test_a_null_flag_in_the_boundary_places_the_nulls_itself():
+    """The service's own way: ``c IS NULL`` as a column before ``c``. The
+    condition stays the plain comparison it was."""
+    sql = ('SELECT "c", "__rowid__", "c" IS NULL AS "__odata_null_0__" FROM "t" '
+           'ORDER BY "c" DESC NULLS LAST, "__rowid__" ASC')
+    after = _boundary([{"column": "__odata_null_0__", "direction": "asc", "value": False},
+                       {"column": "c", "direction": "desc", "value": "x"}], 9)
+    assert S._bounded_sql(sql, after, 5) == (
+        f'SELECT * FROM ({sql}) AS _odata_src WHERE ("__odata_null_0__" > FALSE) '
+        'OR ("__odata_null_0__" = FALSE AND "c" < \'x\') '
+        'OR ("__odata_null_0__" = FALSE AND "c" = \'x\' AND "__rowid__" > 9) LIMIT 5')
+
+
+# --------------------------------------------------------------------------
+# A page the deadline cuts is an error, not a short page
+# --------------------------------------------------------------------------
+
+class _SlowHandle:
+    """Batches of one row; the fetch after *quick* of them takes until it is
+    cancelled, as a query that still sorts does."""
+
+    def __init__(self, quick, last=False):
+        self._quick, self._last, self.cancelled = quick, last, threading.Event()
+
+    def batches(self):
+        for n in range(self._quick):
+            yield pa.record_batch({"n": [n]})
+        if not self._last:
+            assert self.cancelled.wait(10), "nobody stopped the fetch"
+            raise OSError("INTERRUPT Error: Interrupted!")
+
+    def cancel(self):
+        self.cancelled.set()
+
+    def close(self):
+        pass
+
+
+def test_a_fetch_the_deadline_overtakes_is_stopped_and_the_page_is_an_error():
+    stream = S.ODataStream(_SlowHandle(2), deadline=time.monotonic() + 0.2, max_total_rows=5)
+    rows = []
+    with pytest.raises(TimeoutError, match="not complete, 2 rows"):
+        for batch in stream:
+            rows += batch.to_pylist()
+    assert len(rows) == 2 and stream.stopped_by == "deadline"
+
+
+def test_a_page_read_slowly_past_its_deadline_is_an_error():
+    stream = S.ODataStream(_SlowHandle(5, last=True), deadline=time.monotonic() + 0.1, max_total_rows=5)
+    with pytest.raises(TimeoutError):
+        for _ in stream:
+            time.sleep(0.06)
+    assert stream.stopped_by == "deadline"
+
+
+def test_a_whole_page_is_no_error_however_late_its_end_is_asked_for():
+    stream = S.ODataStream(_SlowHandle(2, last=True), deadline=time.monotonic() + 0.1, max_total_rows=5)
+    batches = iter(stream)
+    next(batches), next(batches)
+    time.sleep(0.15)
+    assert list(batches) == [] and stream.stopped_by is None
+
+
+def test_an_error_before_the_deadline_is_told_as_it_is():
+    handle = _SlowHandle(1)
+    handle.cancelled.set()
+    with pytest.raises(OSError, match="INTERRUPT"):
+        list(S.ODataStream(handle, deadline=time.monotonic() + 60))
+
+
 # --------------------------------------------------------------------------
 # Against a live table
 # --------------------------------------------------------------------------
@@ -333,5 +466,6 @@ def test_cancel_event_stops_the_stream(live):
     )
     try:
         assert _collect(stream) == []
+        assert stream.stopped_by == "cancelled"
     finally:
         stream.close()

@@ -31,9 +31,13 @@ What this replaces, and why:
     was told at every write that all its rows were new.
 
 A log that this writer cannot count on from (it was written by the writer
-before this one, or commits are missing from it) is replaced by a new one that
-begins at 0, under a new table id: to a reader that knew the old log this is
-another table, and it is.
+before this one, or commits are missing from it) is gone on above, and never
+emptied first: the next number of the log gets a commit and a checkpoint that
+hold the whole table by themselves, under a new table id (to a reader that
+knew the old log this is another table, and it is), and the files of the log
+below it are deleted after that.  A reader finds the old version or the new
+one at every moment, whatever fails in between, and a file of the old log that
+cannot be deleted lies below the checkpoint, where no reader looks.
 
 Every tenth version writes a Parquet checkpoint. Commit files remain in the
 log, and copies of files that left the table are deleted when the commit that
@@ -53,7 +57,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from supertable.config.defaults import logger
-from supertable.mirroring import mirror_common, mirror_schema
+from supertable.mirroring import mirror_cast, mirror_common, mirror_schema
 
 
 # ---- Delta stats normalization helpers ----
@@ -154,6 +158,8 @@ _CONFIGURATION = {
 _ENGINE = "Apache-Spark/3.4.3.5.3.20250511.1 Delta-Lake/2.4.0.24"
 
 _COMMIT = re.compile(r"^(\d{20})\.json$")
+_CHECKPOINT = re.compile(r"^(\d{20})\.checkpoint\.parquet$")
+_NUMBERED = re.compile(r"^(\d{20})\.")
 
 
 def _pad_version(version: int) -> str:
@@ -197,7 +203,7 @@ def _binary_copy_if_possible(storage, src_path: str, dst_path: str) -> bool:
     if callable(read_bytes) and callable(write_bytes):
         try:
             storage.makedirs(os.path.dirname(dst_path))
-            storage.write_bytes(dst_path, read_bytes(src_path))
+            mirror_common.put_whole(storage, dst_path, read_bytes(src_path))
             return True
         except Exception as e:
             logger.warning(f"[mirror][delta] byte copy failed ({src_path} -> {dst_path}): {e}")
@@ -217,9 +223,22 @@ def _records(add: Dict[str, Any]) -> int:
         return -1
 
 
-def _replayed(storage, log_dir: str, versions: List[int]) -> Optional[Dict[str, Any]]:
-    """The record the commits *versions* (0 to the newest, none missing) add
-    up to; ``None`` when they are not commits of this writer.
+def _actions(storage, log_dir: str, begins: int, version: int):
+    """The actions of the log up to *version*: those of the checkpoint
+    *begins* (-1: the log has none and begins at commit 0), then those of the
+    commits after it."""
+    if begins >= 0:
+        for row in pq.read_table(io.BytesIO(storage.read_bytes(_checkpoint_path(log_dir, begins)))).to_pylist():
+            yield {name: action for name, action in row.items() if action is not None}
+    for commit in range(begins + 1, version + 1):
+        for line in storage.read_bytes(_commit_path(log_dir, commit)).decode("utf-8").splitlines():
+            if line.strip():
+                yield json.loads(line)
+
+
+def _replayed(storage, log_dir: str, begins: int, version: int) -> Optional[Dict[str, Any]]:
+    """The record the log adds up to at *version* (``_actions``); ``None``
+    when it is not a log of this writer.
 
     The columns of the files are not in a commit: they are looked up again
     for the files the table still has, by the write that asked for this.
@@ -229,32 +248,27 @@ def _replayed(storage, log_dir: str, versions: List[int]) -> Optional[Dict[str, 
     protocol: Optional[Dict[str, Any]] = None
     files: Dict[str, List[Any]] = {}
     try:
-        for version in versions:
-            text = storage.read_bytes(_commit_path(log_dir, version)).decode("utf-8")
-            for line in text.splitlines():
-                if not line.strip():
-                    continue
-                action = json.loads(line)
-                if "metaData" in action:
-                    meta = action["metaData"]
-                elif "protocol" in action:
-                    protocol = action["protocol"]
-                elif "add" in action:
-                    path = str(action["add"]["path"])
-                    if not path.startswith("files/") or "/" in path[len("files/"):]:
-                        return None                    # a file this writer did not put there
-                    files[path[len("files/"):]] = [int(action["add"]["size"]), _records(action["add"]), None]
-                elif "remove" in action:
-                    path = str(action["remove"]["path"])
-                    if path.startswith("files/"):
-                        files.pop(path[len("files/"):], None)
+        for action in _actions(storage, log_dir, begins, version):
+            if "metaData" in action:
+                meta = action["metaData"]
+            elif "protocol" in action:
+                protocol = {name: value for name, value in action["protocol"].items() if value is not None}
+            elif "add" in action:
+                path = str(action["add"]["path"])
+                if not path.startswith("files/") or "/" in path[len("files/"):]:
+                    return None                        # a file this writer did not put there
+                files[path[len("files/"):]] = [int(action["add"]["size"]), _records(action["add"]), None]
+            elif "remove" in action:
+                path = str(action["remove"]["path"])
+                if path.startswith("files/"):
+                    files.pop(path[len("files/"):], None)
     except Exception as e:
         logger.warning(f"[mirror][delta] the commits in {log_dir} cannot be read through ({e})")
         return None
     if not isinstance(meta, dict) or not isinstance(protocol, dict) or not meta.get("schemaString"):
         return None
     state.update(
-        version=versions[-1],
+        version=version,
         id=str(meta.get("id") or uuid.uuid4()),
         created=int(meta.get("createdTime") or _now_ms()),
         schema=str(meta["schemaString"]),
@@ -265,21 +279,24 @@ def _replayed(storage, log_dir: str, versions: List[int]) -> Optional[Dict[str, 
 
 
 def _the_mirror_as_it_is(storage, base: str, log_dir: str, stable_id: str,
-                         whole: bool = False, snapshot_version: int = 0) -> Tuple[Dict[str, Any], bool]:
-    """The record of the mirror in *base*, and whether its folder is to be
-    looked through for copies no commit names.
+                         whole: bool = False, snapshot_version: int = 0) -> Tuple[Dict[str, Any], bool, List[str]]:
+    """The record of the mirror in *base*, whether its folder is to be
+    looked through for copies no commit names, and the files of a log that
+    is not counted on from (``[]`` for one that is).
 
     The record is the one kept beside the log when it is the log's: its
     commit is there and none after it.  Otherwise it is worked out from the
-    commits, when they are this writer's and none is missing; and when they
-    are not, the log is emptied and the mirror begins again at commit 0.
+    log, when that is this writer's and nothing a reader needs of it is
+    missing; and when it is not, the mirror begins again above it: the
+    record is a new one, of no files, whose version is the log's highest
+    number.  Nothing is removed here: the old log is what readers have until
+    the new version is complete.
 
     *whole*: look at every commit's name as well, which costs a listing of
     the log (a tidying asks for it).  A commit that was removed from the
     middle of a log is found by nothing less, and a reader refuses the log.
     """
-    state = mirror_common.read_state(storage, base, "delta")
-    recorded = state is not None
+    state = recorded = mirror_common.read_state(storage, base, "delta")
     names: Optional[List[str]] = None
     if state is not None:
         version = state["version"]
@@ -295,40 +312,56 @@ def _the_mirror_as_it_is(storage, base: str, log_dir: str, stable_id: str,
             state = None
         elif whole or missed_snapshot:
             names = mirror_common.names_in(storage, log_dir)
-            commits = _commits_in(names)
-            if commits != list(range(version + 1)):
-                reason = ("the log holds unrecorded commits" if any(commit > version for commit in commits)
+            newest, begins = _the_log_of(names)
+            if newest != version or begins is None:
+                reason = ("the log holds unrecorded commits" if newest > version
                           else "commits are missing from the log")
                 logger.warning(f"[mirror][delta] {base}: {reason} at recorded version {version}")
                 state = None
         if state is not None:
-            return state, missed_snapshot
+            return state, missed_snapshot, []
 
     if names is None:
         names = mirror_common.names_in(storage, log_dir)
-    versions = _commits_in(names)
-    if versions and versions == list(range(len(versions))):
-        replayed = _replayed(storage, log_dir, versions)
+    newest, begins = _the_log_of(names)
+    if begins is not None:
+        replayed = _replayed(storage, log_dir, begins, newest)
         if replayed is not None:
-            return replayed, True
+            return replayed, True, []
     fresh = mirror_common.new_state("delta")
-    if names or recorded:
+    if recorded is not None:
+        # The columns keep their order, and a protocol only goes up.
+        fresh.update({name: recorded[name] for name in ("schema", "protocol") if recorded.get(name)})
+    if names or recorded is not None:
         # Commits named by the table's snapshot versions (the writer before
         # this one: they begin at 1 and have holes), or a log with commits
-        # missing.  No commit can be added that makes it a log again.
+        # missing.  No commit alone can be added that makes it a log again.
         logger.warning(f"[mirror][delta] {base}: the log cannot be counted on from "
-                       f"({len(versions)} commit(s), {len(names)} file(s)); the mirror begins again at commit 0")
-        for name in names:
-            mirror_common.remove(storage, os.path.join(log_dir, name), "a file of the log that is replaced")
+                       f"({len(names)} file(s)); the mirror begins again at commit {newest + 1}")
         fresh["id"] = str(uuid.uuid4())
     else:
         fresh["id"] = stable_id
-    return fresh, True
+    fresh["version"] = newest
+    return fresh, True, names
 
 
-def _commits_in(names: List[str]) -> List[int]:
-    """The versions of the commits among the names of a log's files, in order."""
-    return sorted(int(found.group(1)) for found in map(_COMMIT.match, names) if found)
+def _versions(pattern, names: List[str]) -> List[int]:
+    """The versions of the files of one kind among the names of a log's files, in order."""
+    return sorted(int(found.group(1)) for found in map(pattern.match, names) if found)
+
+
+def _the_log_of(names: List[str]) -> Tuple[int, Optional[int]]:
+    """The highest version *names*, the files of a log, have (-1: none), and
+    where a reader of it begins: at its newest checkpoint, or -1 for commit 0.
+    ``None`` in the place of that when a commit a reader needs is missing.
+
+    What lies below a checkpoint is not needed: a commit that is gone from
+    there, or an old one that is left, is no fault of the log.
+    """
+    commits, checkpoints = _versions(_COMMIT, names), _versions(_CHECKPOINT, names)
+    newest = max(_versions(_NUMBERED, names), default=-1)
+    begins = checkpoints[-1] if checkpoints else -1
+    return newest, (begins if newest >= 0 and set(range(begins + 1, newest + 1)) <= set(commits) else None)
 
 
 def _column_names(schema_string: Any) -> List[str]:
@@ -433,6 +466,17 @@ def _write_checkpoint(storage, base: str, state: Dict[str, Any], version: int) -
                             buffer.getvalue())
 
 
+def _columns_for_no_files(storage, files_dir: str, names: List[str]) -> List[Any]:
+    """The columns to state for a table that has no file and whose mirror
+    begins again: those of one of the copies *names* the old log left."""
+    for name in names:
+        try:
+            return [mirror_schema.read_columns(storage, os.path.join(files_dir, name))]
+        except Exception as e:
+            logger.warning(f"[mirror][delta] the columns of {name} could not be read: {e}")
+    return []
+
+
 def _checkpoint_if_due(storage, base: str, state: Dict[str, Any]) -> None:
     version = int(state.get("version", -1))
     if version <= 0 or version % _CHECKPOINT_EVERY:
@@ -445,10 +489,11 @@ def _checkpoint_if_due(storage, base: str, state: Dict[str, Any]) -> None:
     mirror_common.write_state(storage, base, state)
 
 
-def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> None:
+def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> Dict[str, str]:
     """
     Bring the Delta mirror of *table_name* to *simple_snapshot*: one commit
     with what changed since the mirror's last one, or none when nothing did.
+    Returns the columns that are not in the mirror's schema, each with why.
 
     Directory layout:
       base = <org>/<super>/delta/<table>
@@ -473,31 +518,49 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
         or simple_snapshot.get("metadata_id")
         or _stable_table_id(super_table.organization, super_table.super_name, table_name)
     )
-    state, look = _the_mirror_as_it_is(
+    state, look, old_log = _the_mirror_as_it_is(
         storage, base, log_dir, str(stable_id), whole=bool(options.get("tidy")),
         snapshot_version=snapshot_version)
     had: Dict[str, List[Any]] = state["files"]
-    first = state["version"] < 0
-    if first and not files:
+    # A log that is gone on above: this version says the whole table.
+    above = bool(old_log) and state["version"] >= 0
+    first = above or state["version"] < 0
+    if first and not above and not files:
         logger.info(f"[mirror][delta] '{table_name}' has no files yet; no commit")
-        return
+        return {}
+    there = set(mirror_common.names_in(storage, files_dir)) if above else set()
 
     # --- What the mirror holds after this, and what of it is new -------------
-    taken = mirror_common.stock(storage, files, state, footers)
+    # The copies whose columns are given the type of the others' are written here.
+    taken, files, cast, not_cast = mirror_cast.settled(
+        mirror_schema.DELTA, storage, files_dir, files, state, footers)
     holds, to_add, to_remove = taken.holds, taken.new, taken.gone
+    if above:
+        # What the old log may name.  A reader that is at its last version
+        # takes this commit for the next one, and has to let go of them.
+        to_remove = sorted(there - set(holds))
 
     # --- The table's columns --------------------------------------------------
     schema_string = state.get("schema")
     left: Dict[str, str] = state.get("left_out") or {}
     without_zone = False
-    if holds:
+    shapes = taken.shapes_as_read()
+    if above and not holds and not schema_string:
+        shapes = _columns_for_no_files(storage, files_dir, to_remove)
+        if not shapes:
+            # The old log has no row to show: it names no file, or none that
+            # is there.  The first write that adds one begins the mirror again.
+            logger.warning(f"[mirror][delta] '{table_name}' has no files and its mirror's old log no copy to take "
+                           f"the columns from; no commit")
+            return {}
+    if shapes:
         columns = mirror_schema.described(
-            mirror_schema.DELTA, taken.shapes_as_read(), first=_column_names(schema_string))
+            mirror_schema.DELTA, shapes, first=_column_names(schema_string))
         schema = mirror_schema.delta_schema(columns)
         if not schema["fields"]:
             raise RuntimeError(f"none of the columns of '{table_name}' has a Delta type")
         schema_string = json.dumps(schema, separators=(",", ":"))
-        left = mirror_schema.left_out(columns)
+        left = mirror_cast.with_reasons(mirror_schema.left_out(columns), not_cast)
         without_zone = mirror_schema.has_timestamp_without_zone(columns)
     if left and left != (state.get("left_out") or {}):
         logger.warning(
@@ -516,23 +579,29 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
         if tidy:
             _tidy(storage, files_dir, holds, files)
         if mirror_common.record_snapshot(state, snapshot_version) or taken.learned:
-            state.update(shapes=taken.shapes, files=holds, left_out=left)
+            state.update(shapes=taken.shapes, files=holds, left_out=left, **cast)
             mirror_common.write_state(storage, base, state)
         _checkpoint_if_due(storage, base, state)
         logger.info(f"[mirror][delta] '{table_name}': nothing changed since commit {state['version']}; no commit")
-        return
+        return left
 
     # --- The copies of the files that are new ---------------------------------
     # Before the commit that names them.  A write that stops here has copied
     # files no commit names; they are written over when it is tried again.
     for name, file in to_add:
+        if file.cast:
+            continue                                   # written above
+        if name in there and storage.size(os.path.join(files_dir, name)) == file.size:
+            # The copy the old log has of the same file, whole: a file of the
+            # table is never written over, and its copy is named by its path.
+            continue
         mirror_common.ask_before_change()
         if not _binary_copy_if_possible(storage, file.source, os.path.join(files_dir, name)):
             raise RuntimeError(f"Failed to copy data file into Delta table dir: {file.source}")
 
     # --- The commit -----------------------------------------------------------
     version = state["version"] + 1
-    if to_add and storage.exists(_commit_path(log_dir, version)):
+    if (to_add or above) and storage.exists(_commit_path(log_dir, version)):
         # Copying takes as long as the files are large, and the table lock
         # this runs under can be lost meanwhile: another writer has mirrored
         # a newer snapshot.  Its commit stands; this one is not written over
@@ -542,7 +611,7 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
     moment = _now_ms()
     created = int(state.get("created") or moment)
     # Files were added and nothing that was there was touched.
-    appended = bool(to_add) and not to_remove and not any(name in had for name, _file in to_add)
+    appended = bool(to_add) and not above and not to_remove and not any(name in had for name, _file in to_add)
     actions: List[Dict[str, Any]] = [{
         "commitInfo": {
             "timestamp": moment,
@@ -574,16 +643,10 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
             }
         })
     for name in to_remove:
-        actions.append({
-            "remove": {
-                "path": f"files/{name}",
-                "deletionTimestamp": moment,
-                "dataChange": True,
-                "extendedFileMetadata": True,
-                "partitionValues": {},
-                "size": int(had[name][0]),
-            }
-        })
+        remove: Dict[str, Any] = {"path": f"files/{name}", "deletionTimestamp": moment, "dataChange": True}
+        if name in had:
+            remove.update(extendedFileMetadata=True, partitionValues={}, size=int(had[name][0]))
+        actions.append({"remove": remove})
     for name, file in to_add:
         # A file whose row count the snapshot does not give (-1) is added
         # without one, as it was: a count that is said is one readers answer
@@ -625,10 +688,22 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
         shapes=taken.shapes,
         files=holds,
         left_out=left,
+        **cast,
     )
+    if above:
+        # With this the version is read without the log below it.  Until it
+        # is written a reader has that log and the commit, which are the
+        # same table where they can be read; when it fails the write says so,
+        # and the next one begins again above.
+        _write_checkpoint(storage, base, state, version)
+        state["checkpoint_version"] = version
     mirror_common.record_snapshot(state, snapshot_version)
     mirror_common.write_state(storage, base, state)
     _checkpoint_if_due(storage, base, state)
+    # The one file without a number is another library's word for where to
+    # begin (``_last_checkpoint``): it goes before the checkpoint it names.
+    for name in sorted(old_log, key=lambda name: (_NUMBERED.match(name) is not None, name)):
+        mirror_common.remove(storage, os.path.join(log_dir, name), "a file of the log below the mirror's checkpoint")
 
     # After the commit: until it is in, the commit before it names them.
     for name in to_remove:
@@ -640,3 +715,4 @@ def write_delta_table(super_table, table_name: str, simple_snapshot: Dict[str, A
         f"[mirror][delta] v{version} wrote {_pad_version(version)}.json  "
         f"(add={len(to_add)}, remove={len(to_remove)}; files={len(holds)})"
     )
+    return left

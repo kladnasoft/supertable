@@ -359,7 +359,7 @@ def test_cancelled_job_keeps_what_it_produced():
 
     if produced:
         got = sum(b.num_rows for b in iter_job_batches(
-            D.ORG, rec.job_id, follow=False))
+            D.ORG, rec.job_id, follow=False, allow_partial=True))
         assert got > 0, "a cancelled job discarded rows it had already spilled"
     store.delete(D.ORG, rec.job_id)
 

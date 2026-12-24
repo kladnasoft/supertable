@@ -19,6 +19,10 @@ hidden ``secret`` is at least 40 where a full scan returned all six, and by
 moving the constant a role read the hidden column file by file.  Asking for
 ``secret`` of ``t`` itself was refused all along.
 
+Such a query is refused now (``utils.hidden_names``).  What is told of the
+files is held here with that refusal off (``the_name_may_leave``), and that it
+is refused with it on.
+
 Here the real writer and reader run over the hermetic fake Redis.  Every
 answer is held against plain DuckDB over tables that hold what the reader is
 shown, and against the full scan.  The readers that are shown the column keep
@@ -26,14 +30,17 @@ their pruning.
 """
 from __future__ import annotations
 
+import dataclasses
 import uuid
 
 import duckdb
 import polars as pl
 import pytest
 
+from supertable.config.settings import settings as real_settings
 from supertable.data_reader import DataReader, Status, engine, query_sql
 from supertable.data_writer import DataWriter
+from supertable.engine import duckdb as engine_duckdb
 from supertable.rbac.role_manager import RoleManager
 from supertable.redis_catalog import RedisCatalog
 from supertable.super_table import SuperTable
@@ -111,6 +118,12 @@ def lake():
     return name
 
 
+@pytest.fixture
+def the_name_may_leave(monkeypatch):
+    monkeypatch.setattr(engine_duckdb, "settings", dataclasses.replace(
+        real_settings, SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES=False))
+
+
 def shown_to(reader):
     """Plain DuckDB holding what *reader* is shown: the oracle."""
     _, table, sees_secret = READERS[reader]
@@ -148,7 +161,22 @@ def stream(lake, sql, role):
 
 
 @pytest.mark.parametrize("reader", HIDDEN)
-def test_a_pruned_read_returns_what_the_reader_is_shown(lake, reader):
+def test_the_name_is_refused_and_tells_nothing_of_the_files(lake, reader):
+    role, table, _ = READERS[reader]
+    for shape, text in QUERIES.items():
+        asked = DataReader(super_name=lake, organization=ORG, query=text.format(t=table))
+        try:
+            frame, status, message = asked.execute(role_name=role, engine=engine.DUCKDB)
+        except PermissionError as refused:
+            frame, status, message = pl.DataFrame(), Status.ERROR, str(refused)
+        assert status is Status.ERROR and frame.is_empty(), shape
+        assert "don't have permission to columns: {'secret'}" in message, shape
+        counts = {key: value for stat in asked.plan_stats.stats for key, value in stat.items()}
+        assert counts.get("FILES_PRUNED", 0) == {"exists": 5, "beside a shown column": 3}.get(shape, 0), shape
+
+
+@pytest.mark.parametrize("reader", HIDDEN)
+def test_a_pruned_read_returns_what_the_reader_is_shown(lake, the_name_may_leave, reader):
     role, table, _ = READERS[reader]
     oracle = shown_to(reader)
     for shape, text in QUERIES.items():
@@ -167,7 +195,7 @@ def test_a_pruned_read_returns_what_the_reader_is_shown(lake, reader):
         assert counts["FILES_PRUNED"] == {"exists": 5, "beside a shown column": 3}.get(shape, 0), shape
 
 
-def test_the_answers_are_the_ones_worked_out_by_hand(lake):
+def test_the_answers_are_the_ones_worked_out_by_hand(lake, the_name_may_leave):
     """The oracle above is DuckDB; these are counted on the rows themselves."""
     read = lambda shape, role="only_id": execute(lake, QUERIES[shape].format(t="t"), role)[0]
     assert read("derived outer") == [((1, 2, 3, 4, 5, 6),)]     # 40 BETWEEN 40 AND 1000, for every row
@@ -181,7 +209,7 @@ def test_the_answers_are_the_ones_worked_out_by_hand(lake):
     assert read("in", ADMIN) == [(2,)]
 
 
-def test_the_answer_does_not_move_with_the_constant(lake):
+def test_the_answer_does_not_move_with_the_constant(lake, the_name_may_leave):
     """What a role read the hidden column with: each constant gave the rows of
     the files whose bounds of ``secret`` hold it."""
     for reader in HIDDEN:

@@ -20,22 +20,26 @@ from __future__ import annotations
 
 import os
 
+import pyarrow as pa
 import pytest
 
 os.environ.setdefault("SUPERTABLE_ORGANIZATION", "test_org")
 os.environ.setdefault("SUPERTABLE_SUPERUSER_TOKEN", "test_token")
 
 from supertable.data_classes import TombstoneDef  # noqa: E402
+from supertable.engine import spark_thrift  # noqa: E402
 from supertable.engine.spark_thrift import _spark_create_tombstone_view  # noqa: E402
 
 
 class Cursor:
-    """Enough of a PyHive cursor: ``DESCRIBE`` answers with *columns*."""
+    """Enough of a PyHive cursor: ``DESCRIBE`` answers with *columns*, and
+    ``EXPLAIN`` says that Spark found the files it was given."""
 
     def __init__(self, columns, describe_fails=False):
         self.columns = columns
         self.describe_fails = describe_fails
         self.executed = []
+        self.files_found = 2
 
     def execute(self, sql):
         self.executed.append(sql)
@@ -43,10 +47,22 @@ class Cursor:
             raise RuntimeError("Table or view not found")
 
     def fetchall(self):
+        if self.executed[-1].startswith("EXPLAIN"):
+            return [(f"Location: InMemoryFileIndex({self.files_found} paths)[s3a://...]",)]
         return [(name, "string", None) for name in self.columns]
 
     def views(self):
         return [sql for sql in self.executed if sql.startswith("CREATE")]
+
+
+@pytest.fixture(autouse=True)
+def footers(monkeypatch):
+    """The columns each part of the vector holds; {} is what the writer writes."""
+    held = {}
+    monkeypatch.setattr(spark_thrift, "_read_parquet_schema", lambda _storage, path: held.get(path, pa.schema([
+        ("__rowid__", pa.int64()), ("file", pa.string()),
+    ])))
+    return held
 
 
 def view(columns, tombstone, **cursor_options):
@@ -61,19 +77,35 @@ PARTS = ["s3://lake/org/sup/tables/t/tombstone/part-1.parquet",
 
 def test_a_vector_is_anti_joined_by_row_id_every_part_of_it():
     cursor = view(["id", "name", "__rowid__", "__timestamp__"], TombstoneDef(tombstone_path=PARTS))
-    (sql,) = cursor.views()
-    assert "LEFT ANTI JOIN (SELECT DISTINCT `__rowid__` FROM (" in sql
-    assert sql.count("UNION ALL") == 1
-    for part in PARTS:
-        assert f"parquet.`{part.replace('s3://', 's3a://')}`" in sql
+    files, vector, sql = cursor.views()
+    assert "LEFT ANTI JOIN (SELECT DISTINCT `__rowid__` FROM tv_abc_dv) AS __dv__" in sql
+    assert "FROM tv_abc_dv_f0" in vector
+    assert files.endswith("USING parquet OPTIONS "
+                          "(path 's3a://lake/org/sup/tables/t/tombstone/{part-1.parquet,part-2.parquet}')")
     assert "ON src.`__rowid__` = __dv__.`__rowid__`" in sql
     assert "SELECT src.`id`, src.`name` FROM st_abc AS src" in sql      # the system columns stay out
 
 
 def test_a_vector_of_one_file_as_older_snapshots_name_it():
     cursor = view(["id", "__rowid__"], TombstoneDef(tombstone_path=PARTS[0]))
-    (sql,) = cursor.views()
-    assert "LEFT ANTI JOIN" in sql and "UNION ALL" not in sql and "part-1.parquet" in sql
+    files, vector, sql = cursor.views()
+    assert "LEFT ANTI JOIN" in sql and "UNION ALL" not in vector and "part-1.parquet" in files
+
+
+def test_a_part_spark_does_not_find_stops_the_read():
+    """A glob leaves out a file that is not there; without the part, the rows it names would be back."""
+    cursor = Cursor(["id", "__rowid__"])
+    cursor.files_found = 1
+    with pytest.raises(RuntimeError, match="found 1 of the 2 files"):
+        _spark_create_tombstone_view(cursor, "st_abc", "tv_abc", TombstoneDef(tombstone_path=PARTS))
+    assert not any("tv_abc AS" in sql for sql in cursor.views())
+
+
+def test_a_part_without_row_ids_stops_the_read(footers):
+    """Its rows would be NULL in the join, which matches nothing."""
+    footers[PARTS[1]] = pa.schema([("file", pa.string())])
+    with pytest.raises(RuntimeError, match="no __rowid__ column"):
+        view(["id", "__rowid__"], TombstoneDef(tombstone_path=PARTS))
 
 
 @pytest.mark.parametrize("columns", [["id", "name", "__timestamp__"], ["id", "name"]])

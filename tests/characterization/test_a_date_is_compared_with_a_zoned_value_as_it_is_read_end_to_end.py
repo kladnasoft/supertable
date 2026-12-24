@@ -181,6 +181,34 @@ def test_date_expressions_agree_with_local_midnight_across_query_routes(monkeypa
         assert_ids_on_every_route(sup, query, sorted(key for key, stamp in live if matches(stamp, comparison)), "north")
 
 
+@pytest.mark.parametrize("zone", ["Europe/Budapest", "America/New_York"])
+@pytest.mark.parametrize("today", ["current_date", "CURRENT_DATE", "Current_Date"])
+def test_the_day_of_today_is_known_in_any_spelling(monkeypatch, zone, today):
+    """DuckDB keeps the spelling of CURRENT_DATE, and only the small one was
+    taken for a date: a join with it was decided from midnight in UTC."""
+    engine_in(monkeypatch, zone)
+    sup = f"today_{uuid.uuid4().hex[:10]}"
+    tz = ZoneInfo(zone)
+    midnight = T.combine(T.now(tz).date(), dt.time(), tz).astimezone(dt.timezone.utc)
+    # east of UTC the newest event, west of it the oldest, lies between midnight here and midnight in UTC
+    events = {n: midnight + dt.timedelta(minutes=30) - n * dt.timedelta(days=1) for n in range(8)}
+    if zone.startswith("America"):
+        events = {n: midnight - dt.timedelta(minutes=30) + n * dt.timedelta(days=1) for n in range(8)}
+    DataWriter(sup, ORG).write(ADMIN, "ev", pl.DataFrame({"id": list(events), "seen": list(events.values())}), [])
+    since = sorted(n for n, seen in events.items() if seen >= midnight)
+    before = sorted(set(events) - set(since))
+    assert since and before
+    for sql, expected in (
+        (f"WITH p AS (SELECT {today} AS d) SELECT id FROM ev, p WHERE ev.seen >= p.d", since),
+        (f"SELECT id FROM ev JOIN (SELECT {today} AS d) p ON ev.seen < p.d", before),
+        (f"WITH p AS (SELECT {today} - 30 AS a, {today} AS b) "
+         "SELECT id FROM ev JOIN p ON ev.seen >= p.a AND ev.seen < p.b", before),
+        (f"SELECT id FROM (SELECT *, {today} AS d FROM ev) WHERE seen >= d", since),
+        (f"SELECT id FROM ev WHERE seen >= {today}", since),
+    ):
+        assert_ids_on_every_route(sup, sql, expected)
+
+
 def test_date_pool_settings_are_isolated_while_an_ordinary_stream_is_open(monkeypatch):
     zone = "Europe/Budapest"
     engine_in(monkeypatch, zone)
@@ -193,7 +221,8 @@ def test_date_pool_settings_are_isolated_while_an_ordinary_stream_is_open(monkey
     with ordinary.stream(ADMIN, engine=engine.DUCKDB) as handle:
         sql = "SELECT id FROM z JOIN (SELECT DATE '2024-03-31' AS day) d ON ts = d.day"
         assert read(sup, sql).rows() == [(1,)]
-        for pool, expected in ((engine_duckdb._POOL, ""), (engine_duckdb._DATE_POOL, "statistics_propagation")):
+        for pool, expected in ((engine_duckdb._POOL, ""),
+                               (engine_duckdb._DATE_POOL, "statistics_propagation,top_n_window_elimination")):
             assert len(pool.snapshot()) == 1
             con = pool._databases[0].state["con"]
             with con.cursor() as cursor:

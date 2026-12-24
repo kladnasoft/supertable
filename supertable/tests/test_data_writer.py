@@ -1007,7 +1007,8 @@ class TestWriteMirroring:
         MockST, MockCat, mock_from_arrow, mock_check_write,
         MockSimple, mock_find_overlap, mock_process, MockMirror, mock_get_mon,
     ):
-        """MirrorFormats.mirror_if_enabled failure must not crash the write."""
+        """MirrorFormats.mirror_if_enabled failure must not crash the write: the
+        rows are in, and the caller finds the failure in the status."""
         mock_st = MagicMock(super_name="s", organization="o")
         MockST.return_value = mock_st
         mock_cat = _catalog_mock()
@@ -1031,13 +1032,11 @@ class TestWriteMirroring:
         mock_get_mon.return_value = MagicMock()
 
         from supertable.data_writer import DataWriter
-        from supertable.errors import CommitOutcome, SecondaryOutputError
         dw = DataWriter("s", "o")
-        with pytest.raises(SecondaryOutputError) as raised:
-            dw.write("admin", "tbl", _arrow_table({"id": [1]}), ["id"])
+        assert dw.write("admin", "tbl", _arrow_table({"id": [1]}), ["id"])[2:] == (1, 0)
 
-        assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
-        assert raised.value.snapshot_path == "/np"
+        assert (dw.last_output_status["native"], dw.last_output_status["secondary"]) == ("published", "failed")
+        assert dw.last_output_status["errors"][0]["snapshot_path"] == "/np"
         MockMirror.mirror_if_enabled.assert_called_once()
 
 

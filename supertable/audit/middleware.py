@@ -29,6 +29,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
+from supertable.utils.diagnostic_redaction import MAX_CLIENT_IP, loggable_path
+
 logger = logging.getLogger(__name__)
 
 # Paths excluded from audit logging (health probes are noise)
@@ -47,6 +49,18 @@ def _is_excluded(path: str) -> bool:
     if path.startswith("/static/"):
         return True
     return False
+
+
+def _short_path(request: Request) -> str:
+    """The URL path, cut: an anonymous client chooses it, and every refused
+    request leaves it in the audit log."""
+    return loggable_path(request.url.path)
+
+
+def _client_host(request: Request) -> str:
+    """The address of the client, cut: behind a proxy the server takes it over
+    from ``X-Forwarded-For``, where a client can write anything."""
+    return str(request.client.host or "")[:MAX_CLIENT_IP] if request.client else ""
 
 
 def _extract_org(request: Request) -> str:
@@ -159,14 +173,14 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 category=EventCategory.AUTHENTICATION,
                 action=Actions.TOKEN_AUTH_FAILURE,
                 organization=org,
-                actor_ip=request.client.host if request.client else "",
+                actor_ip=_client_host(request),
                 actor_user_agent=(request.headers.get("user-agent") or "")[:256],
                 correlation_id=getattr(getattr(request, "state", None), "correlation_id", ""),
                 resource_type="endpoint",
-                resource_id=request.url.path,
+                resource_id=_short_path(request),
                 detail=make_detail(
                     method=request.method,
-                    path=request.url.path,
+                    path=_short_path(request),
                     status=status,
                 ),
                 outcome=Outcome.FAILURE,
@@ -190,16 +204,16 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 category=EventCategory.AUTHORIZATION,
                 action=Actions.ACCESS_DENIED,
                 organization=org,
-                actor_ip=request.client.host if request.client else "",
+                actor_ip=_client_host(request),
                 actor_user_agent=(request.headers.get("user-agent") or "")[:256],
                 actor_username=getattr(getattr(request, "state", None), "session_username", ""),
                 actor_id=getattr(getattr(request, "state", None), "session_user_hash", ""),
                 correlation_id=getattr(getattr(request, "state", None), "correlation_id", ""),
                 resource_type="endpoint",
-                resource_id=request.url.path,
+                resource_id=_short_path(request),
                 detail=make_detail(
                     method=request.method,
-                    path=request.url.path,
+                    path=_short_path(request),
                     status=status,
                 ),
                 outcome=Outcome.DENIED,
@@ -225,15 +239,15 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 category=EventCategory.SYSTEM,
                 action=Actions.HEALTH_CHECK_FAILURE,
                 organization=org,
-                actor_ip=request.client.host if request.client else "",
+                actor_ip=_client_host(request),
                 actor_user_agent=(request.headers.get("user-agent") or "")[:256],
                 actor_username=getattr(getattr(request, "state", None), "session_username", ""),
                 correlation_id=getattr(getattr(request, "state", None), "correlation_id", ""),
                 resource_type="endpoint",
-                resource_id=request.url.path,
+                resource_id=_short_path(request),
                 detail=make_detail(
                     method=request.method,
-                    path=request.url.path,
+                    path=_short_path(request),
                     status=status,
                     error=error_msg[:500] if error_msg else "",
                     duration_ms=duration_ms,

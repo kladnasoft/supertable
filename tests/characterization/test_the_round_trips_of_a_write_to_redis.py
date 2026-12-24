@@ -84,7 +84,8 @@ COMMIT = ("EVALSHA meta:leaf:doc:orders meta:root lock:leaf:doc:orders "
 THREE_STEPS = ["GET lock:leaf:doc:orders", "EVALSHA meta:leaf:doc:orders", "EVALSHA meta:root"]
 LOCK_KEYS = "lock:leaf:doc:orders meta:deletion-intent meta:deletion-intent:table:orders"
 ACQUIRE_LOCK = f"EVALSHA {LOCK_KEYS} meta:leaf:doc:orders unpublished_first_write:<id>"
-AFTER_THE_COMMIT = f"EVALSHA {LOCK_KEYS} schema:doc:orders meta:table_names meta:mirrors"
+AFTER_THE_COMMIT = (f"EVALSHA {LOCK_KEYS} schema:doc:orders meta:table_names meta:mirrors "
+                    "meta:root:operations:orders:output-repair:current")
 # A mirror step claims the table's storage, with the schema.  A write to a
 # lake this process last saw without a mirror sends the schema as it did, and
 # when it finds a mirror on, asks for the claim by itself.  Either way it is
@@ -115,9 +116,10 @@ APPEND = [
     "GET meta:leaf:doc:orders",
     COMMIT,
     AFTER_THE_COMMIT,                                   # one round trip
-    "DEL meta:root:operations:orders:output-repair:current",  # clear durable repair marker
     "EVALSHA lock:leaf:doc:orders",                     # unlock
 ]
+#: Sent by a write that was told, with the schema, of an earlier failure of
+#: the outputs, and by none that was not.
 CLEAR_REPAIR = "DEL meta:root:operations:orders:output-repair:current"
 RECORD_REPAIR = "SET meta:root:operations:orders:output-repair:current"
 # The same append before: five reads for the access check, the entry asked for
@@ -379,7 +381,7 @@ def test_an_append_goes_to_redis_these_eight_times(lake):
     result, trips = lake.write(_rows(3))
 
     assert trips == APPEND
-    assert len(trips) == 9
+    assert len(trips) == 8
     assert result[2] == 3, "three rows inserted"
     assert lake.read() == _expected(range(6))
 
@@ -532,17 +534,17 @@ def test_the_same_writes_both_ways_leave_the_same_everything(hermetic_fakeredis,
     assert by_step["a write that widens the schema"]["redis"]["schema"].get("note") == "String"
     assert by_step["a compaction"]["redis"]["files"] == 1
     assert now[-1]["rows"] == _expected([20, 21, 22])
-    # ten round trips fewer on a table that exists, eleven on the write that
+    # eleven round trips fewer on a table that exists, twelve on the write that
     # creates it (three of them the entry of an empty table and the two
     # reads of its snapshot, which a first write no longer makes), six on a
-    # compaction (which opens its table as it did), and eleven on a mirrored
+    # compaction (which opens its table as it did), and twelve on a mirrored
     # write once this process knows the lake is mirrored: the claim on the
     # mirror's storage then comes with the schema instead of by itself
     fewer = {after["step"]: before["trips"] - after["trips"] for before, after in zip(was, now)}
-    assert fewer.pop("the first write") == 11
+    assert fewer.pop("the first write") == 12
     assert fewer.pop("a compaction") == 6
-    assert [fewer.pop(step) for step in ("an upsert", "a delete")] == [11, 11]
-    assert set(fewer.values()) == {10}
+    assert [fewer.pop(step) for step in ("an upsert", "a delete")] == [12, 12]
+    assert set(fewer.values()) == {11}
 
 
 def test_the_way_it_was_is_the_sequence_these_changes_started_from(hermetic_fakeredis, monkeypatch):
@@ -553,7 +555,7 @@ def test_the_way_it_was_is_the_sequence_these_changes_started_from(hermetic_fake
     engine_duckdb.reset_shared_duckdb_state()
 
     assert trips == APPEND_AS_IT_WAS
-    assert (len(APPEND_AS_IT_WAS), len(APPEND)) == (19, 9)
+    assert (len(APPEND_AS_IT_WAS), len(APPEND)) == (19, 8)
 
 
 # ---------------------------------------------------------------------------
@@ -734,17 +736,17 @@ def test_the_formats_read_after_the_commit_are_the_ones_mirrored_to(lake):
     _result, trips = lake.write(_rows(3))
 
     assert trips.count("GET meta:mirrors") == 0, "no read of its own: it came with the two writes"
-    assert trips[-4:] == [AFTER_THE_COMMIT, MIRROR_CLAIM, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
+    assert trips[-3:] == [AFTER_THE_COMMIT, MIRROR_CLAIM, UNLOCK_AND_RELEASE]
     assert len(lake.mirrored()) == 2, "both files of the table are in the mirror"
 
     # a mirrored write goes to Redis as often as one that is not
     _result, trips = lake.write(_rows(6))
-    assert trips == APPEND[:-3] + [AFTER_THE_COMMIT_MIRRORED, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
+    assert trips == APPEND[:-2] + [AFTER_THE_COMMIT_MIRRORED, UNLOCK_AND_RELEASE]
     assert len(lake.mirrored()) == 3
 
     MirrorFormats.set_with_lock(lake.super_table, [])
     _result, trips = lake.write(_rows(9))
-    assert trips[-3:] == [AFTER_THE_COMMIT_MIRRORED, CLEAR_REPAIR,
+    assert trips[-2:] == [AFTER_THE_COMMIT_MIRRORED,
                           "EVALSHA lock:leaf:doc:orders"], "nothing was claimed"
     _result, trips = lake.write(_rows(12))
     assert trips == APPEND
@@ -758,18 +760,21 @@ def test_a_bookkeeping_trip_that_fails_does_not_fail_the_write_or_its_mirror(lak
     MirrorFormats.set_with_lock(lake.super_table, ["PARQUET"])
     lake.state["fail"] = lambda trip: trip == AFTER_THE_COMMIT
 
-    from supertable.errors import CommitOutcome, SecondaryOutputError
-    with pytest.raises(SecondaryOutputError) as raised:
-        lake.write(_rows(3))
+    lake.write(_rows(3))
     trips = list(lake.trips)
 
     lake.state["fail"] = None
-    assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
-    assert "schema" in raised.value.failed_outputs
+    status = lake.writer.last_output_status
+    assert (status["native"], status["secondary"]) == ("published", "failed")
     assert trips[6:] == [AFTER_THE_COMMIT, AFTER_THE_COMMIT, "GET meta:mirrors",
                          MIRROR_CLAIM, RECORD_REPAIR, UNLOCK_AND_RELEASE]
     assert len(lake.mirrored()) == 2
     assert lake.read() == _expected(range(6))
+
+    # The next write is told of it by the trip it makes anyway, and clears it.
+    _result, trips = lake.write(_rows(6))
+    assert trips == APPEND[:-1] + [MIRROR_CLAIM, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
+    assert lake.writer.last_output_status["secondary"] == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -1003,7 +1008,7 @@ def test_a_redis_that_does_not_run_a_script_sent_as_a_read_is_written_to_as_befo
     engine_duckdb.reset_shared_duckdb_state()
 
     assert trips == FIVE_READS + APPEND[1:]
-    assert len(trips) == 13 and result[2] == 3
+    assert len(trips) == 12 and result[2] == 3
     assert (refusal, refused) == ("This SuperTable is locked. Cannot write to this table.", FIVE_READS[:1])
     assert old.read() == _expected(range(6))
 

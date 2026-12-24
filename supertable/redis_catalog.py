@@ -20,7 +20,14 @@ try:
 except ImportError:  # pragma: no cover
     from redis_connector import RedisConnector, RedisOptions
 
-from supertable.errors import DeletionInProgressError, LockLostError, OperationReceiptError, SnapshotSupersededError
+from supertable.config.settings import settings
+from supertable.errors import (
+    CommitNotReplicatedError,
+    DeletionInProgressError,
+    LockLostError,
+    OperationReceiptError,
+    SnapshotSupersededError,
+)
 from supertable.locking.redis_lock import RedisLocking
 from supertable.rbac.permissions import RoleType as _RoleType
 from supertable import redis_keys as RK
@@ -39,6 +46,37 @@ def _role_error(error):
     return kind("Could not read the role from Redis. Retry the request.")
 
 
+def scan_pages(client, pattern: str, count: int) -> Iterator[List[Any]]:
+    """The pages of one SCAN for *pattern*, from its start to its end.
+
+    Raises when the end is not reached.  A listing that stopped at an error of
+    Redis and returned what it had was taken for all there is: a backup with
+    half of the tables reported success.
+
+    A connection that drops is made up for once, from the start again and not
+    from the last cursor, which means nothing to another server (the one a
+    failover has put in the first one's place).  Pages then come twice, as
+    SCAN may return a key twice anyway; callers take each key once.
+    """
+    cursor, again = 0, False
+    while True:
+        try:
+            cursor, keys = client.scan(cursor=cursor, match=pattern, count=max(1, int(count)))
+        except (redis.ConnectionError, redis.TimeoutError) as e:
+            if again:
+                logger.error(f"[redis-catalog] SCAN error: {e}")
+                raise
+            logger.warning(f"[redis-catalog] SCAN interrupted, starting again: {e}")
+            cursor, again = 0, True
+            continue
+        except redis.RedisError as e:
+            logger.error(f"[redis-catalog] SCAN error: {e}")
+            raise
+        yield keys
+        if cursor == 0:
+            return
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -53,6 +91,10 @@ class LeafPayloadNotStorable(redis.ResponseError):
     encoded it.  The writers answer by storing an entry without payload, which
     readers follow to the snapshot file.
     """
+
+
+class RoleChangedError(ValueError):
+    """A role was updated between the read an update was built on and its write."""
 
 
 class ReplicaBootstrapRefused(PermissionError):
@@ -476,19 +518,21 @@ end
     _LUA_STORE_OWNED_SCHEMA = _LUA_REQUIRE_OUTPUT_FENCE + """
 redis.call('SET', KEYS[4], ARGV[2])
 redis.call('SADD', KEYS[5], ARGV[3])
-return {1, redis.call('GET', KEYS[6])}
+return {1, redis.call('GET', KEYS[6]), redis.call('EXISTS', KEYS[7])}
 """
     # The same for a lake not known to this process to be without a mirror
     # (``_UNMIRRORED_LAKES``): it claims the table's storage for the mirror
-    # step too, where a mirror is on.  KEYS: the six, then the claims.  ARGV: the three, then a claim's
-    # life in ms.  Returns {1, mirrors, claimed}; *claimed*: 0 where no mirror
+    # step too, where a mirror is on.  KEYS: the seven, then the claims.  ARGV: the three, then a claim's
+    # life in ms.  Returns {1, mirrors, claimed, recorded}; *claimed*: 0 where no mirror
     # is on, -3 for another worker's claim, else the ms the claim lasts.
+    # *recorded*, last in both: 1 while a failure of the table's outputs is on
+    # record (KEYS[7]), which the write clears once its own are in.
     _LUA_STORE_OWNED_SCHEMA_AND_CLAIM = _LUA_REQUIRE_OUTPUT_FENCE + _LUA_STORAGE_CLAIMS + """
 redis.call('SET', KEYS[4], ARGV[2])
 redis.call('SADD', KEYS[5], ARGV[3])
 local mirrors = redis.call('GET', KEYS[6])
-local claimed = claim_where_mirrored(mirrors, KEYS[7], ARGV[3], ARGV[1], KEYS[1], tonumber(ARGV[4]))
-return {1, mirrors, claimed}
+local claimed = claim_where_mirrored(mirrors, KEYS[8], ARGV[3], ARGV[1], KEYS[1], tonumber(ARGV[4]))
+return {1, mirrors, claimed, redis.call('EXISTS', KEYS[7])}
 """
     # The same without the schema.  KEYS: output fence, mirrors, claims.
     # ARGV: lock token, table, life.
@@ -1048,7 +1092,7 @@ return nil
     #         {2, leaf version}: the leaf is not at the version given
     #         {3}: the receipt is expired or no longer claimed by this attempt
     #         {4} / {5}: table / lake deletion pending
-    #         {6}: the lake has become a replica
+    #         {6} / {7}: the lake has become a replica / was set read-only
     #
     # The lock says that no other writer is at work now.  The version says
     # that none was at work since this one read the table: a lock that was
@@ -1097,7 +1141,11 @@ end
         + "return new_version, new_val\nend\n"
         + "local function bump_root(KEYS, ARGV)\n"
         + _LUA_ROOT_DOCUMENT
-        + "if is_replica(doc, ARGV[2]) then return nil end\n"
+        + "if is_replica(doc, ARGV[2]) then return nil, 6 end\n"
+        # As the access check reads the flag: what is false in Python is not set.
+        + "local locked = doc['read_only']\n"
+        + "if locked and locked ~= cjson.null and locked ~= 0 and locked ~= ''\n"
+        + "   and not (type(locked) == 'table' and next(locked) == nil) then return nil, 7 end\n"
         + "return doc['version'], new_val\nend\n"
         + "local function version_of_leaf(key)\n"
         + _LUA_LEAF_OLD_VERSION
@@ -1166,7 +1214,7 @@ else
 end
 local root_version, root_document = bump_root({KEYS[2]}, {ARGV[3], ARGV[8]})
 if not root_version then
-  return {6}
+  return {root_document}
 end
 -- Remove before publication. Redis does not roll back earlier commands
 -- on a script error. Missing evidence can only leave an unknown outcome.
@@ -1345,13 +1393,22 @@ local new_type = ARGV[4]
 local rename = ARGV[5]
 local new_name = ARGV[6]
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+-- ARGV[7] and ARGV[8]: the hash ('=' before it) and the time of the document
+-- the caller built its fields from; ARGV[7] is empty when it built on none.
+local modified = redis.call('HGET', KEYS[1], 'modified_ms') or ''
+if ARGV[7] ~= '' and (ARGV[7] ~= '=' .. (redis.call('HGET', KEYS[1], 'content_hash') or '')
+        or ARGV[8] ~= modified) then return -8 end
+-- Two updates never leave the same time behind, so the time tells them apart.
+if tonumber(modified) and tonumber(modified) >= tonumber(now_ms) then
+    now_ms = string.format('%.0f', tonumber(modified) + 1)
+end
 local old_type = (redis.call('HGET', KEYS[1], 'role') or ''):lower()
 local old_name = redis.call('HGET', KEYS[1], 'role_name') or ''
 if old_type ~= 'superadmin' and new_type == 'superadmin' then return -6 end
 if old_type == 'superadmin' then
     if new_type ~= '' and new_type ~= old_type then return -4 end
     if rename == '1' and new_name ~= 'superadmin' then return -5 end
-    for i = 7, #ARGV, 2 do
+    for i = 9, #ARGV, 2 do
         if ARGV[i] == 'enabled' then
             local enabled = ARGV[i + 1]:lower()
             if enabled == 'false' or enabled == '0' or enabled == '' then return -7 end
@@ -1362,7 +1419,7 @@ if rename == '1' and new_name ~= '' and new_name ~= old_name:lower() then
     local owner = redis.call('HGET', KEYS[3], new_name)
     if owner and owner ~= role_id then return -2 end
 end
-for i = 7, #ARGV, 2 do
+for i = 9, #ARGV, 2 do
     redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
 end
 redis.call('HSET', KEYS[1], 'modified_ms', now_ms)
@@ -1405,7 +1462,7 @@ for _, uid in ipairs(user_ids) do
                 if r == role_id then changed = true else new_roles[#new_roles + 1] = r end
             end
             if changed then
-                redis.call('HSET', ukey, 'roles', cjson.encode(new_roles))
+                redis.call('HSET', ukey, 'roles', #new_roles == 0 and '[]' or cjson.encode(new_roles))
                 redis.call('HSET', ukey, 'modified_ms', now_ms)
             end
         end
@@ -1504,11 +1561,30 @@ for _, r in ipairs(roles) do
 end
 if not changed then return 0 end
 
-redis.call('HSET', KEYS[1], 'roles', cjson.encode(new_roles))
+redis.call('HSET', KEYS[1], 'roles', #new_roles == 0 and '[]' or cjson.encode(new_roles))
 redis.call('HSET', KEYS[1], 'modified_ms', now_ms)
 redis.call('HINCRBY', KEYS[2], 'version', 1)
 redis.call('HSET', KEYS[2], 'last_updated_ms', now_ms)
 return 1
+"""
+
+    # Role lists stored as the object ``{}``, which is what Redis's cjson makes
+    # of an empty list.  The two scripts above stored it for a user whose last
+    # role was taken away, up to 3.5.9; a reader that wants a list refuses it.
+    _LUA_RBAC_REPAIR_ROLE_LISTS = """
+local repaired = 0
+for _, uid in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+    local ukey = ARGV[1] .. uid
+    if redis.call('HGET', ukey, 'roles') == '{}' then
+        redis.call('HSET', ukey, 'roles', '[]')
+        repaired = repaired + 1
+    end
+end
+if repaired > 0 then
+    redis.call('HINCRBY', KEYS[2], 'version', 1)
+    redis.call('HSET', KEYS[2], 'last_updated_ms', ARGV[2])
+end
+return repaired
 """
 
     _LUA_RBAC_ADD_ROLE_TO_USER = """
@@ -1638,8 +1714,10 @@ redis.call('SET', KEYS[1], string.format('%d', generation))
 return generation
 """
 
-    def __init__(self, options: Optional[RedisOptions] = None):
-        self.r = RedisConnector(options).r
+    def __init__(self, options: Optional[RedisOptions] = None, *, client: Optional[redis.Redis] = None):
+        # *client* is for a caller that has one already (``redis_infra``, whose
+        # client may still be waiting for the Sentinels to answer).
+        self.r = RedisConnector(options).r if client is None else client
 
         # Register scripts
         self._leaf_cas_set = self.r.register_script(self._LUA_LEAF_CAS_SET)
@@ -1660,6 +1738,7 @@ return generation
         self._rbac_update_role = self.r.register_script(self._LUA_RBAC_UPDATE_ROLE)
         self._rbac_delete_role = self.r.register_script(self._LUA_RBAC_DELETE_ROLE)
         self._rbac_remove_role_from_user = self.r.register_script(self._LUA_RBAC_REMOVE_ROLE_FROM_USER)
+        self._rbac_repair_role_lists = self.r.register_script(self._LUA_RBAC_REPAIR_ROLE_LISTS)
         self._rbac_add_role_to_user = self.r.register_script(self._LUA_RBAC_ADD_ROLE_TO_USER)
 
         # Provider-share Lua scripts
@@ -1866,39 +1945,36 @@ return generation
         """Return names of supertables that are read-only clones of *source_sup*.
 
         Each clone is named once: SCAN may return a root twice (see
-        :meth:`scan_leaf_keys`), and a repeated root is skipped.
+        :meth:`scan_leaf_keys`), and a repeated root is skipped.  Raises
+        ``redis.RedisError`` when a root cannot be read: a clone that is left
+        out looks like one that is not there.
         """
         clones: List[str] = []
-        pattern = RK.meta_root_pattern_for_org(org)
-        cursor = 0
         seen: Set[str] = set()
-        try:
-            while True:
-                cursor, keys = self.r.scan(cursor=cursor, match=pattern, count=500)
-                for k in keys:
-                    ks = k if isinstance(k, str) else k.decode("utf-8")
-                    if ks in seen:
+        for keys in scan_pages(self.r, RK.meta_root_pattern_for_org(org), 500):
+            for k in keys:
+                ks = k if isinstance(k, str) else k.decode("utf-8")
+                if ks in seen:
+                    continue
+                seen.add(ks)
+                parsed = RK.parse_lake_key(ks)
+                if parsed is None:
+                    continue
+                _, sup_name = parsed
+                if sup_name == source_sup:
+                    continue
+                try:
+                    raw = self.r.get(ks)
+                    if not raw:
                         continue
-                    seen.add(ks)
-                    parsed = RK.parse_lake_key(ks)
-                    if parsed is None:
-                        continue
-                    _, sup_name = parsed
-                    if sup_name == source_sup:
-                        continue
-                    try:
-                        raw = self.r.get(ks)
-                        if not raw:
-                            continue
-                        doc = json.loads(raw)
-                        if doc.get("read_only") and doc.get("cloned_from") == source_sup:
-                            clones.append(sup_name)
-                    except Exception:
-                        continue
-                if cursor == 0:
-                    break
-        except redis.RedisError as e:
-            logger.error(f"[redis-catalog] find_readonly_clones error: {e}")
+                    doc = json.loads(raw)
+                    if doc.get("read_only") and doc.get("cloned_from") == source_sup:
+                        clones.append(sup_name)
+                except redis.RedisError as e:
+                    logger.error(f"[redis-catalog] find_readonly_clones error: {e}")
+                    raise
+                except Exception:
+                    continue
         return clones
 
     def bump_root(self, org: str, sup: str, now_ms: Optional[int] = None) -> int:
@@ -2105,6 +2181,11 @@ return generation
         the lock key holds something else.  Without a *lock_token* nothing is
         checked.
 
+        Raises ``PermissionError``, with nothing written, for a lake whose
+        root says ``read_only`` or that has become a live replica: the access
+        check of a write is made before it waits for the lock and builds its
+        files, and the flag may have been set since.
+
         *expected_version* is the version of the entry the snapshot was built
         from (``get_leaf(...)["version"]``).  Raises
         ``SnapshotSupersededError``, with nothing written, when the entry is
@@ -2137,6 +2218,10 @@ return generation
 
         A claimed *receipt* supplies the operation ID, fingerprint and result
         to store atomically with the leaf and root.
+
+        With ``SUPERTABLE_REDIS_WAIT_REPLICAS`` above 0, returns once that many
+        replicas have the commit.  Raises ``CommitNotReplicatedError`` when
+        they do not confirm it in time: the snapshot is published then.
         """
         lock_key = RK.lock_leaf(org, sup, simple)
         if lock_token and self._locker.is_known_lost(lock_key, lock_token):
@@ -2155,13 +2240,19 @@ return generation
             args.extend((fingerprint, json.dumps(result, allow_nan=False)))
         if over_nothing and lock_token:
             keys.append(RK.unpublished_first_write(org, keys[0], lock_token))
+        replicas, held_by = settings.SUPERTABLE_REDIS_WAIT_REPLICAS, None
         try:
-            reply = self._leaf_commit_fenced(keys=keys, args=args)
+            if replicas > 0:
+                reply, held_by = self._commit_and_wait(keys, args, replicas)
+            else:
+                reply = self._leaf_commit_fenced(keys=keys, args=args)
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] commit_leaf_and_bump_root error: {e}")
             raise
         if isinstance(reply, (list, tuple)) and reply:
             if int(reply[0]) == 1 and len(reply) == 3:
+                if replicas > 0 and held_by < replicas:
+                    raise CommitNotReplicatedError(org, sup, simple, path, receipt and receipt[0], replicas, held_by)
                 return int(reply[1] or 0), int(reply[2] or 0)
             if int(reply[0]) == 0:
                 raise LockLostError(org, sup, simple)
@@ -2177,7 +2268,46 @@ return generation
                 raise DeletionInProgressError(org, sup, simple if int(reply[0]) == 4 else None)
             if int(reply[0]) == 6:
                 raise PermissionError("This SuperTable is a live replica. Cannot publish this snapshot.")
+            if int(reply[0]) == 7:
+                raise PermissionError("This SuperTable was set read-only. Cannot publish this snapshot.")
         raise redis.ResponseError(f"unexpected reply from the commit script: {reply!r}")
+
+    def _commit_and_wait(self, keys, args, replicas: int) -> Tuple[Any, int]:
+        """The commit script's reply, and how many replicas hold what it wrote.
+
+        ``WAIT`` speaks of the writes of its own connection, and cannot be
+        asked inside a script, so the two are sent together on one.  The wait
+        ends well before the client gives up on the connection: it would take
+        the commit for one without an answer.
+        """
+        return self._run_and_wait(
+            lambda p: self._leaf_commit_fenced(keys=keys, args=args, client=p), replicas)
+
+    def replicas_in_step(self, org: str, sup: str, simple: str, token: str, replicas: int) -> int:
+        """How many replicas hold a commit that an earlier call made; waits for
+        *replicas* of them as a commit does.
+
+        ``WAIT`` speaks of the last write of its own connection, and replicas
+        take the writes in their order: the table's lock, held with *token*,
+        is renewed on it first.
+        """
+        renewed, held_by = self._run_and_wait(lambda p: self._locker._extend_if_token(
+            keys=[RK.lock_leaf(org, sup, simple)], args=[token, 30_000], client=p), replicas)
+        return held_by if renewed == 1 else 0
+
+    def _run_and_wait(self, run: Callable, replicas: int) -> Tuple[Any, int]:
+        wait_ms = min(settings.SUPERTABLE_REDIS_WAIT_REPLICAS_TIMEOUT_MS,
+                      int(settings.SUPERTABLE_REDIS_TIMEOUT * 800))
+        with self.r.pipeline(transaction=False) as p:
+            run(p)
+            p.wait(replicas, max(1, wait_ms))       # 0 would wait for ever
+            reply, held_by = p.execute(raise_on_error=False)
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(held_by, Exception):
+            logger.error(f"[redis-catalog] WAIT for {replicas} replica(s) refused: {held_by}")
+            held_by = 0
+        return reply, int(held_by)
 
     @staticmethod
     def _operation_keys(org: str, sup: str, simple: str, operation_id: str) -> list[str]:
@@ -2453,10 +2583,11 @@ return 0
         """
         if lock_token is not None:
             keys = [*self._output_fence_keys(org, sup, simple), RK.schema(org, sup, simple),
-                    RK.meta_table_names(org, sup), RK.meta_mirrors(org, sup)]
+                    RK.meta_table_names(org, sup), RK.meta_mirrors(org, sup),
+                    RK.meta_output_repair_current(org, sup, simple)]
             if (org, sup) not in _UNMIRRORED_LAKES:
                 sent = _claim_now()
-                _, raw, claimed = self._checked_output_reply(
+                _, raw, claimed, recorded = self._checked_output_reply(
                     org, sup, simple, self._claim_script(self._LUA_STORE_OWNED_SCHEMA_AND_CLAIM)(
                         keys=[*keys, RK.meta_storage_workers(org, sup)],
                         args=[lock_token, schema_json, simple, self._STORAGE_CLAIM_MS]),
@@ -2464,9 +2595,10 @@ return 0
                 if int(claimed or 0) > 0:
                     self._storage_claim_given(org, sup, simple, lock_token, int(claimed), sent)
             else:
-                _, raw = self._checked_output_reply(
+                _, raw, recorded = self._checked_output_reply(
                     org, sup, simple, self._store_owned_schema(keys=keys, args=[lock_token, schema_json, simple]),
                 )
+            self.__dict__.setdefault("_outputs_on_record", {})[(org, sup, simple)] = bool(recorded)
         else:
             with self.r.pipeline(transaction=False) as pipe:
                 pipe.set(RK.schema(org, sup, simple), schema_json)
@@ -2483,6 +2615,13 @@ return 0
             formats = []
         (_UNMIRRORED_LAKES.discard if formats else _UNMIRRORED_LAKES.add)((org, sup))
         return formats
+
+    def output_failure_on_record(self, org: str, sup: str, simple: str) -> bool:
+        """Whether the table had a failure of its outputs on record when its
+        writer last stored its schema (:meth:`store_schema_and_read_mirrors`,
+        which asks in its own round trip).  True where that was not asked:
+        the caller then clears what may be there.  An answer is given once."""
+        return self.__dict__.get("_outputs_on_record", {}).pop((org, sup, simple), True)
 
     def set_mirrors(self, org: str, sup: str, formats: List[str], now_ms: Optional[int] = None) -> List[str]:
         """Atomically set enabled mirror formats."""
@@ -2537,6 +2676,15 @@ return 0
     def _decode_member(m) -> str:
         return m if isinstance(m, str) else m.decode("utf-8")
 
+    @staticmethod
+    def _role_list(raw: Any) -> List[Any]:
+        """A user's stored role list; empty for what is none (see :meth:`rbac_repair_role_lists`)."""
+        try:
+            roles = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return []
+        return roles if isinstance(roles, list) else []
+
     def get_users(self, org: str, sup: str) -> List[Dict[str, Any]]:
         """Get all users for organization (pipeline batch, not N+1 reads)."""
         users: List[Dict[str, Any]] = []
@@ -2555,10 +2703,7 @@ return 0
                     data: Dict[str, Any] = dict(raw)
                     data.setdefault("user_id", uid)
                     if "roles" in data:
-                        try:
-                            data["roles"] = json.loads(data["roles"])
-                        except (json.JSONDecodeError, TypeError):
-                            data["roles"] = []
+                        data["roles"] = self._role_list(data["roles"])
                     users.append(data)
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] get_users error: {e}")
@@ -2629,10 +2774,7 @@ return 0
             data: Dict[str, Any] = dict(raw)
             data.setdefault("user_id", user_id)
             if "roles" in data:
-                try:
-                    data["roles"] = json.loads(data["roles"])
-                except (json.JSONDecodeError, TypeError):
-                    data["roles"] = []
+                data["roles"] = self._role_list(data["roles"])
             return data
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] get_user_details error: {e}")
@@ -2732,8 +2874,13 @@ return 0
         if result != 1:
             raise redis.ResponseError(f"Unexpected role-create reply: {result!r}")
 
-    def rbac_update_role(self, org: str, sup: str, role_id: str, fields: Dict[str, Any]) -> None:
+    def rbac_update_role(self, org: str, sup: str, role_id: str, fields: Dict[str, Any],
+                         built_from: Optional[Dict[str, Any]] = None) -> None:
         """Update specific fields of an existing role in-place.
+
+        *built_from*: the role as the caller read it, when *fields* depend on
+        it.  Nothing is written and :class:`RoleChangedError` is raised when
+        the stored role has been updated since.
 
         Validates ``role_name`` (when the update touches it) so direct
         callers can't introduce unsafe names via a partial update either.
@@ -2823,6 +2970,8 @@ return 0
             new_type,
             "1" if "role_name" in fields else "0",
             str(fields.get("role_name") or "").lower(),
+            "" if built_from is None else f"={built_from.get('content_hash') or ''}",
+            "" if built_from is None else str(built_from.get("modified_ms") or ""),
         ]
         for field, value in fields.items():
             args.append(str(field))
@@ -2846,6 +2995,11 @@ return 0
             raise ValueError(f"Role type {RESERVED_ROLE_TYPE!r} is reserved")
         if result == -7:
             raise ValueError("The superadmin role cannot be disabled")
+        if result == -8:
+            raise RoleChangedError(
+                f"Role {role_id} was changed by somebody else at the same moment. "
+                f"Nothing was written; read the role and update it again."
+            )
         if result == 0:
             raise ValueError(f"Role {role_id} does not exist")
         if result != 1:
@@ -3241,6 +3395,18 @@ return 0
             args=[role_id, str(_now_ms())],
         ) or 0) == 1
 
+    def rbac_repair_role_lists(self, org: str, sup: str) -> int:
+        """Store ``[]`` for the users of a lake whose empty role list is stored as ``{}``.
+
+        Releases up to 3.5.9 left that behind when a user's last role was
+        taken away or deleted.  Returns the number of users repaired.  One
+        round trip; ``UserManager`` makes it when it is constructed.
+        """
+        return int(self._rbac_repair_role_lists(
+            keys=[RK.rbac_user_index(org, sup), RK.rbac_user_meta(org, sup)],
+            args=[RK.rbac_user_doc_prefix(org, sup), str(_now_ms())],
+        ) or 0)
+
     # ------------- Organization auth tokens (login tokens) -------------
 
     def list_auth_tokens(self, org: str) -> List[Dict[str, Any]]:
@@ -3392,35 +3558,34 @@ return 0
         listed twice, and a reader that took every listed leaf for a snapshot
         (``DataEstimator`` did, on every read) scanned the table's files
         twice and returned each row doubled, with nothing to show for it.
+
+        Raises ``redis.RedisError`` when the listing cannot be completed, after
+        the keys it had by then: a listing that ends is a complete one.
         """
         info = self._resolve_replica_info(org, sup)
         effective_sup = info[0] if info else sup
         allowed = info[1] if info else None
 
         pattern = RK.meta_leaf_pattern(org, effective_sup)
-        cursor = 0
         seen: Set[str] = set()
-        try:
-            while True:
-                cursor, keys = self.r.scan(cursor=cursor, match=pattern, count=max(1, int(count)))
-                for k in keys:
-                    ks = k if isinstance(k, str) else k.decode('utf-8')
-                    if ks in seen:
+        for keys in scan_pages(self.r, pattern, count):
+            for k in keys:
+                ks = k if isinstance(k, str) else k.decode('utf-8')
+                if ks in seen:
+                    continue
+                seen.add(ks)
+                if allowed:
+                    simple = ks.rsplit("meta:leaf:doc:", 1)[-1]
+                    if simple not in allowed:
                         continue
-                    seen.add(ks)
-                    if allowed:
-                        simple = ks.rsplit("meta:leaf:doc:", 1)[-1]
-                        if simple not in allowed:
-                            continue
-                    yield ks
-                if cursor == 0:
-                    break
-        except redis.RedisError as e:
-            logger.error(f"[redis-catalog] SCAN error: {e}")
-            return
+                yield ks
 
     def scan_leaf_items(self, org: str, sup: str, count: int = 1000) -> Iterator[Dict]:
-        """Iterates SCAN pages and fetches values in batches (pipeline)."""
+        """Iterates SCAN pages and fetches values in batches (pipeline).
+
+        Raises ``redis.RedisError`` when a page or a batch cannot be read, as
+        :meth:`scan_leaf_keys` does.
+        """
         batch: List[str] = []
         for key in self.scan_leaf_keys(org, sup, count=count):
             batch.append(key)
@@ -3431,14 +3596,17 @@ return 0
             yield from self._fetch_batch(batch)
 
     def _fetch_batch(self, keys: List[str]) -> Iterator[Dict]:
-        try:
-            with self.r.pipeline() as p:
-                for k in keys:
-                    p.get(k)
-                vals = p.execute()
-        except redis.RedisError as e:
-            logger.error(f"[redis-catalog] pipeline GET error: {e}")
-            return
+        for again in (False, True):
+            try:
+                with self.r.pipeline() as p:
+                    for k in keys:
+                        p.get(k)
+                    vals = p.execute()
+                break
+            except redis.RedisError as e:
+                if again or not isinstance(e, (redis.ConnectionError, redis.TimeoutError)):
+                    logger.error(f"[redis-catalog] pipeline GET error: {e}")
+                    raise
 
         yield from self._leaf_items(keys, vals)
 
@@ -3502,9 +3670,8 @@ return 0
         scan's items to a query's names case-insensitively, lowercases the
         name itself and goes to the scan for a name that has no leaf here.
 
-        Unlike the scan, raises when Redis cannot answer.  The scan logs the
-        error and yields what it has, which reads as "no such table"; a leaf
-        that could not be read is not an absent one (see :meth:`_get_leaf_raw`).
+        Raises when Redis cannot answer, as the scan does: a leaf that could
+        not be read is not an absent one (see :meth:`_get_leaf_raw`).
         An organization or lake name no key can be built from raises
         ``ValueError``, as it does where the scan builds its pattern.
         """
@@ -4566,7 +4733,10 @@ return ARGV[1]
         return out_metas
 
     def list_pipes(self, org: str, sup: str, staging_name: str, *, count: int = 1000) -> List[str]:
-        """List pipe names for a staging. Prefers the pipe index set; falls back to SCAN."""
+        """List pipe names for a staging. Prefers the pipe index set; falls back to SCAN.
+
+        Raises ``redis.RedisError`` when neither could be read to its end.
+        """
         if not (org and sup and staging_name):
             return []
         try:
@@ -4579,21 +4749,14 @@ return ARGV[1]
         # Fallback: scan pipe definition keys.
         pattern = RK.pipe_pattern(org, sup, staging_name)
         seen = set()
-        cursor = 0
-        try:
-            while True:
-                cursor, keys = self.r.scan(cursor=cursor, match=pattern, count=max(1, int(count)))
-                for k in keys or []:
-                    kk = k if isinstance(k, str) else k.decode("utf-8")
-                    if kk.endswith(":meta"):
-                        continue
-                    name = kk.rsplit(":pipe:", 1)[-1]
-                    if name:
-                        seen.add(name)
-                if cursor == 0:
-                    break
-        except redis.RedisError as e:
-            logger.error(f"[redis-catalog] list_pipes scan error: {e}")
+        for keys in scan_pages(self.r, pattern, count):
+            for k in keys or []:
+                kk = k if isinstance(k, str) else k.decode("utf-8")
+                if kk.endswith(":meta"):
+                    continue
+                name = kk.rsplit(":pipes:doc:", 1)[-1]
+                if name:
+                    seen.add(name)
         return sorted(seen)
 
     def delete_pipe_meta(self, org: str, sup: str, staging_name: str, pipe_name: str) -> int:

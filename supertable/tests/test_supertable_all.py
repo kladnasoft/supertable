@@ -1302,15 +1302,14 @@ class TestDataWriterWrite:
 
         dw = DataWriter("test_super", "test_org")
         arrow = _arrow_table({"x": [1]})
-        from supertable.errors import CommitOutcome, SecondaryOutputError
-        with pytest.raises(SecondaryOutputError) as raised:
-            dw.write("user_hash", "my_table", arrow, ["x"])
+        dw.write("user_hash", "my_table", arrow, ["x"])
 
-        # The primary commit is explicit; the caller must repair the output,
-        # not repeat the append or mistake it for an unpublished write.
-        assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
-        assert raised.value.snapshot_path == "ns.json"
-        assert raised.value.failed_outputs
+        # The rows are in, and an error would have the caller append them
+        # again: the output's failure is in the status.
+        status = dw.last_output_status
+        assert (status["native"], status["secondary"]) == ("published", "failed")
+        assert status["errors"][0]["snapshot_path"] == "ns.json"
+        assert status["errors"][0]["message"] == "mirror fail"
         mock_catalog.commit_leaf_and_bump_root.assert_called_once()
 
     @patch("supertable.data_writer.MonitoringWriter")

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import base64
 import datetime
+import getpass
 import hashlib
 import json
 import logging
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import uuid
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -29,6 +33,7 @@ from supertable.data_classes import Reflection, RbacViewDef, has_row_filter_or_e
 from supertable.redis_catalog import RedisCatalog
 from supertable.utils.diagnostic_redaction import redact_data, redact_text
 
+from supertable.engine import spark_proven_sql as proven
 from supertable.engine.engine_common import (
     quote_if_needed,
     # Kept under this name for whoever imports it from here; Spark's own
@@ -86,6 +91,20 @@ def _spark_statement_timeout_seconds() -> int:
         return settings.SUPERTABLE_SPARK_STATEMENT_TIMEOUT
     except (ValueError, TypeError):
         return 120
+
+
+def _spark_probe_timeout_seconds() -> int:
+    """How long a server is waited for where nothing depends on its answer:
+    AUTO's probe, the first call on a kept session, closing a session.
+
+    Default: 5 s.  Override with SUPERTABLE_SPARK_PROBE_TIMEOUT.
+    """
+    return max(1, settings.SUPERTABLE_SPARK_PROBE_TIMEOUT)
+
+
+class SparkQueryStopped(RuntimeError):
+    """The query overran a time limit or was cancelled; it is not run again
+    on DuckDB."""
 
 
 def _to_s3a_path(file_path: str) -> str:
@@ -256,19 +275,21 @@ def _spark_empty_projection(column_types: Dict[str, str]) -> str:
 def _spark_type_for_arrow(arrow_type) -> str:
     if pa.types.is_null(arrow_type):
         return "VOID"
+    if pa.types.is_dictionary(arrow_type):
+        return _spark_type_for_arrow(arrow_type.value_type)
     if pa.types.is_boolean(arrow_type):
         return "BOOLEAN"
     if pa.types.is_integer(arrow_type):
         if not pa.types.is_signed_integer(arrow_type):
-            if arrow_type.bit_width == 64:
-                raise RuntimeError("Spark cannot represent an unsigned 64-bit Parquet column")
-            return {8: "SMALLINT", 16: "INT", 32: "BIGINT"}[arrow_type.bit_width]
+            return {8: "SMALLINT", 16: "INT", 32: "BIGINT", 64: "DECIMAL(20,0)"}[arrow_type.bit_width]
         return {8: "TINYINT", 16: "SMALLINT", 32: "INT", 64: "BIGINT"}[arrow_type.bit_width]
     if pa.types.is_floating(arrow_type):
         return "FLOAT" if arrow_type.bit_width == 32 else "DOUBLE"
-    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
+    if (pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
+            or pa.types.is_string_view(arrow_type)):
         return "STRING"
-    if pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type):
+    if (pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type)
+            or pa.types.is_binary_view(arrow_type) or pa.types.is_fixed_size_binary(arrow_type)):
         return "BINARY"
     if pa.types.is_date(arrow_type):
         return "DATE"
@@ -294,6 +315,113 @@ def _spark_type_for_arrow(arrow_type) -> str:
     raise RuntimeError(f"unsupported Parquet-to-Spark type {arrow_type}")
 
 
+#: Footer schemas of data files and vector parts, which never change once
+#: written, kept for the process; a table is read many times.
+_FOOTERS: "OrderedDict[tuple, Any]" = OrderedDict()
+_FOOTERS_LOCK = threading.Lock()
+_FOOTERS_LIMIT = 65536
+#: Each schema of _FOOTERS once: a table's files mostly have the same, and
+#: that of 200 columns takes a quarter of a megabyte.
+_SCHEMAS: Dict[tuple, Any] = {}
+
+
+def _footer_key(storage, path: str) -> Optional[tuple]:
+    """What names one stored file for the whole process, or None: a local
+    file is opened again, which costs no request."""
+    bucket = getattr(storage, "bucket_name", None)
+    if not isinstance(bucket, str):
+        return None
+    return (type(storage).__name__, getattr(storage, "endpoint_url", None), bucket, _to_s3a_path(path))
+
+
+def _read_footers(storage, paths: Sequence[str], schemas: Dict[str, Any]) -> None:
+    """Fill *schemas* with the footer schema of each of *paths*, several at a
+    time; a footer that cannot be read stops the read."""
+    missing = []
+    for path in dict.fromkeys(paths):
+        if path in schemas:
+            continue
+        with _FOOTERS_LOCK:
+            known = _FOOTERS.get(_footer_key(storage, path))
+        if known is not None:
+            schemas[path] = known
+        else:
+            missing.append(path)
+
+    def read(path):
+        try:
+            schema = _read_parquet_schema(storage, path)
+        except Exception as error:
+            raise RuntimeError(
+                "Cannot prepare a Spark view because a Parquet footer could "
+                f"not be read: {redact_diagnostic(path)}"
+            ) from error
+        if schema is None:
+            raise RuntimeError(
+                "Cannot prepare a Spark view because a Parquet footer could "
+                f"not be read: {redact_diagnostic(path)}"
+            )
+        return schema
+
+    if len(missing) > 4:
+        with ThreadPoolExecutor(8, thread_name_prefix="spark-footers") as pool:
+            found = list(pool.map(read, missing))
+    else:
+        found = [read(path) for path in missing]
+    for path, schema in zip(missing, found):
+        columns = tuple((field.name, field.type) for field in schema)
+        key = _footer_key(storage, path)
+        with _FOOTERS_LOCK:
+            if len(_SCHEMAS) >= 1024:
+                _SCHEMAS.clear()        # what is in use stays with _FOOTERS
+            schemas[path] = schema = _SCHEMAS.setdefault(columns, schema.remove_metadata())
+            if key is not None:
+                _FOOTERS[key] = schema
+                while len(_FOOTERS) > _FOOTERS_LIMIT:
+                    _FOOTERS.popitem(last=False)
+
+
+#: A path that means itself in a glob and between quotes.
+_PLAIN_PATH = re.compile(r"[\w./:=@+%~ -]+", re.ASCII)
+#: Branches of one UNION ALL: Spark's parser goes one call deeper for each,
+#: and overflowed its stack at about a thousand.
+_UNION_BRANCHES = 50
+
+
+def _spark_glob(paths: Sequence[str]) -> str:
+    """One Hadoop glob for *paths*, which share everything up to a slash."""
+    if len(paths) == 1:
+        return paths[0]
+    start = os.path.commonprefix(list(paths))
+    start = start[:start.rfind("/") + 1]
+    return start + "{" + ",".join(path[len(start):] for path in paths) + "}"
+
+
+def _spark_create_files_view(cursor, name: str, columns: Sequence[tuple], paths: Sequence[str]) -> None:
+    """Create view *name* over the files *paths*, which all hold *columns*,
+    ``(name, Spark type)``.
+
+    The schema is declared, so Spark opens no file to find it: the number of
+    its jobs does not depend on the number of files. A glob leaves out a
+    file that is not there without a word, so Spark is asked how many it
+    found; its plan says it, and no job is run for it.
+    """
+    declared = ", ".join(f"{_spark_identifier(column)} {kind}" for column, kind in columns)
+    cursor.execute(
+        f"CREATE OR REPLACE TEMPORARY VIEW {name} ({declared}) "
+        f"USING parquet OPTIONS (path '{_spark_glob(paths)}')"
+    )
+    if len(paths) == 1:
+        return              # Spark refuses a path that is not there
+    cursor.execute(f"EXPLAIN SELECT * FROM {name}")
+    plan = "\n".join(str(row[0]) for row in cursor.fetchall() if row)
+    found = re.search(r"InMemoryFileIndex\s?\((\d+) paths?\)", plan)
+    if found is None:
+        raise RuntimeError("This Spark server does not say how many files it found (Spark 3.2 or later does)")
+    if int(found.group(1)) != len(paths):
+        raise RuntimeError(f"Spark found {found.group(1)} of the {len(paths)} files of the table's snapshot")
+
+
 def _spark_create_parquet_view(
         cursor,
         table_name: str,
@@ -306,10 +434,12 @@ def _spark_create_parquet_view(
 ) -> List[str]:
     """Create one name-aligned, schema-checked Spark temporary view.
 
-    Every file uses the same canonical column order. Missing columns get typed
-    NULLs, name variants get explicit aliases, and footer-confirmed nanosecond
-    timestamps are restored before an ordinary positional union. No per-file or
-    batch views are created.
+    Files that hold the same columns are one relation (see
+    ``_spark_create_files_view``), and every relation is projected onto the
+    same canonical columns before an ordinary positional union: missing
+    columns get typed NULLs, name variants get explicit aliases, and
+    footer-confirmed nanosecond timestamps are restored. Returns the names of
+    the views it made underneath.
     """
     if not files:
         projection = _spark_empty_projection(column_types or {})
@@ -323,25 +453,13 @@ def _spark_create_parquet_view(
     if len(originals) != len(files):
         raise ValueError("Spark original and resolved file lists must have equal length")
     cache = schema_cache if schema_cache is not None else {}
+    _read_footers(storage, originals, cache)
     prepared = []
     order = []
     canonical_names = {}
     canonical_types = {}
     for original, resolved in zip(originals, files):
-        if original not in cache:
-            try:
-                cache[original] = _read_parquet_schema(storage, original)
-            except Exception as error:
-                raise RuntimeError(
-                    "Cannot prepare a Spark view because a Parquet footer could "
-                    f"not be read: {redact_diagnostic(original)}"
-                ) from error
         schema = cache[original]
-        if schema is None:
-            raise RuntimeError(
-                "Cannot prepare a Spark view because a Parquet footer could "
-                f"not be read: {redact_diagnostic(original)}"
-            )
         if not len(schema):
             raise RuntimeError("Cannot create a Spark view from a Parquet schema with no columns")
 
@@ -375,33 +493,72 @@ def _spark_create_parquet_view(
                 f"{canonical_names[key]!r}"
             )
 
-    projections = []
+    # Files with the same columns under one bucket are read as one relation.
+    groups: Dict[tuple, List[str]] = {}
     for resolved, fields in prepared:
+        columns = tuple(
+            (key, fields[key].name, "ns" if pa.types.is_timestamp(fields[key].type) and fields[key].type.unit == "ns"
+             else _spark_type_for_arrow(fields[key].type))
+            for key in order if key in fields and not pa.types.is_null(fields[key].type)
+        )
+        if columns and _PLAIN_PATH.fullmatch(resolved) and not resolved.startswith(("http://", "https://")):
+            place = tuple(urlparse(resolved)[:2])
+        else:
+            place = resolved
+        groups.setdefault((columns, place), []).append(resolved)
+
+    views: List[str] = []
+    selects = []
+    for (held, place), paths in groups.items():
+        held = {key: (name, kind) for key, name, kind in held}
         columns = []
         for key in order:
             target_name = canonical_names[key]
-            field = fields.get(key)
-            if field is None:
+            if key not in held:
+                # A column a file holds no value of has no type there either.
+                missing = canonical_types[key]
                 columns.append(
-                    f"CAST(NULL AS {_spark_type_for_arrow(canonical_types[key])}) "
+                    f"CAST(NULL AS {'INT' if pa.types.is_null(missing) else _spark_type_for_arrow(missing)}) "
                     f"AS {_spark_identifier(target_name)}"
                 )
-            elif pa.types.is_timestamp(field.type) and field.type.unit == "ns":
-                columns.append(_ts_to_timestamp_expr(field.name, "ns", alias=target_name))
+                continue
+            name, kind = held[key]
+            if kind == "ns":
+                columns.append(_ts_to_timestamp_expr(
+                    name, "ns", alias=target_name,
+                    exact=settings.SUPERTABLE_SPARK_PROVEN_SQL_ONLY and key not in _SPARK_SYSTEM_COLS))
             else:
-                source = _spark_identifier(field.name)
+                source = _spark_identifier(name)
                 columns.append(
-                    source if field.name == target_name
+                    source if name == target_name
                     else f"{source} AS {_spark_identifier(target_name)}"
                 )
-        relation = "parquet." + _spark_identifier(resolved)
-        projections.append(f"SELECT {', '.join(columns)} FROM {relation}")
+        if isinstance(place, str):
+            relation = "parquet." + _spark_identifier(place)
+        else:
+            relation = f"{table_name}_f{len(views)}"
+            _spark_create_files_view(cursor, relation, [
+                (name, "BIGINT" if kind == "ns" else kind) for name, kind in held.values()
+            ], paths)
+            views.append(relation)
+        selects.append(f"SELECT {', '.join(columns)} FROM {relation}")
 
+    while len(selects) > _UNION_BRANCHES:
+        merged = []
+        for start in range(0, len(selects), _UNION_BRANCHES):
+            relation = f"{table_name}_f{len(views)}"
+            cursor.execute(
+                f"CREATE OR REPLACE TEMPORARY VIEW {relation} AS "
+                + " UNION ALL ".join(selects[start:start + _UNION_BRANCHES])
+            )
+            views.append(relation)
+            merged.append(f"SELECT * FROM {relation}")
+        selects = merged
     cursor.execute(
         f"CREATE OR REPLACE TEMPORARY VIEW {table_name} AS "
-        + " UNION ALL ".join(projections)
+        + " UNION ALL ".join(selects)
     )
-    return []
+    return views
 
 
 def _spark_create_rbac_view(
@@ -438,8 +595,9 @@ def _spark_create_tombstone_view(
         view_name: str,
         tombstone_def,
         storage=None,
-) -> None:
+) -> List[str]:
     """Create a view that hides system columns and drops tombstoned rows.
+    Returns the names of the views it made underneath.
 
     Spark has no ``EXCLUDE`` syntax, so the source schema is introspected via
     ``DESCRIBE`` and an explicit column list is built that omits the system
@@ -490,29 +648,34 @@ def _spark_create_tombstone_view(
         # same access method — direct s3a:// by default, presigned when
         # SUPERTABLE_SPARK_PRESIGNED is on — instead of a bare key or a
         # DuckDB-shaped presigned URL.
-        # The vector is a LIST of parts (a legacy pointer is one string).
-        # Spark's ``parquet.`path`` `` syntax takes a SINGLE path, so the parts
-        # are UNION ALL-ed before the DISTINCT.  Every part must appear —
-        # dropping one resurrects exactly the rows it recorded.
+        # The vector is a LIST of parts (a legacy pointer is one string),
+        # read as the data files are.  Every part must appear — dropping one
+        # resurrects exactly the rows it recorded.
         _parts = ([tomb_path] if isinstance(tomb_path, str)
                   else [x for x in (tomb_path or []) if x])
-        _union = " UNION ALL ".join(
-            "SELECT `__rowid__` FROM parquet.`"
-            + _resolve_spark_file(storage, x).replace("`", "``") + "`"
-            for x in _parts
-        )
+        schemas: Dict[str, Any] = {}
+        _read_footers(storage, _parts, schemas)
+        if any("__rowid__" not in schema.names for schema in schemas.values()):
+            raise RuntimeError("a part of the deletion vector has no __rowid__ column")
+        vector = f"{view_name}_dv"
+        views = _spark_create_parquet_view(
+            cursor, vector, [_resolve_spark_file(storage, x) for x in _parts],
+            storage=storage, original_files=_parts, schema_cache=schemas,
+        ) + [vector]
         sql = (
             f"CREATE OR REPLACE TEMPORARY VIEW {view_name} AS "
             f"SELECT {select_cols} FROM {source_table} AS src "
-            f"LEFT ANTI JOIN (SELECT DISTINCT `__rowid__` FROM ({_union})) AS __dv__ "
+            f"LEFT ANTI JOIN (SELECT DISTINCT `__rowid__` FROM {vector}) AS __dv__ "
             f"ON src.`__rowid__` = __dv__.`__rowid__`"
         )
     else:
+        views = []
         sql = (
             f"CREATE OR REPLACE TEMPORARY VIEW {view_name} AS "
             f"SELECT {select_cols} FROM {source_table} AS src"
         )
     cursor.execute(sql)
+    return views
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +752,7 @@ def _parquet_timestamp_units(storage, original_path: str) -> Optional[Dict[str, 
         return None
 
 
-def _ts_to_timestamp_expr(col_name: str, unit: str, alias: Optional[str] = None) -> str:
+def _ts_to_timestamp_expr(col_name: str, unit: str, alias: Optional[str] = None, exact: bool = False) -> str:
     """Spark expression reinterpreting a BIGINT epoch column as TIMESTAMP.
 
     Uses the explicit ``timestamp_seconds/millis/micros`` builtins rather than
@@ -597,7 +760,8 @@ def _ts_to_timestamp_expr(col_name: str, unit: str, alias: Optional[str] = None)
     seconds-based AND gated behind ``spark.sql.legacy.allowCastNumericToTimestamp``
     in Spark 3.x, whereas the builtins are always enabled and unambiguous about
     the source unit.  Nanoseconds have no Spark timestamp type, so they are
-    reduced to microseconds with integer division (``DIV 1000``) first.
+    reduced to microseconds with integer division (``DIV 1000``) first; with
+    *exact* a value that has nanoseconds to lose stops the read.
     """
     q = _spark_identifier(col_name)
     if unit == "s":
@@ -606,6 +770,9 @@ def _ts_to_timestamp_expr(col_name: str, unit: str, alias: Optional[str] = None)
         expr = f"timestamp_millis({q})"
     elif unit == "us":
         expr = f"timestamp_micros({q})"
+    elif unit == "ns" and exact:
+        expr = (f"timestamp_micros(IF({q} % 1000 <> 0, raise_error('a timestamp of this table has nanoseconds, "
+                f"which Spark does not hold; use DuckDB'), {q} DIV 1000))")
     elif unit == "ns":
         expr = f"timestamp_micros({q} DIV 1000)"
     else:
@@ -648,6 +815,7 @@ def _spark_rewrite_query(
         alias_to_table: Dict[str, str],
         readings=None,
         row_cap: Optional[int] = None,
+        name_casts: bool = False,
 ) -> str:
     """Rewrite table references and write the query out in Spark's dialect.
 
@@ -674,6 +842,7 @@ def _spark_rewrite_query(
 
     *readings* is ``SQLParser.table_readings()``: the key each table of the
     query is replaced under.  *row_cap* holds the statement to that many rows.
+    *name_casts*: see ``spark_proven_sql.name_casts``.
     """
     rewritten = write_query_for_transpiling(
         original_sql, alias_to_table, readings=readings, row_cap=row_cap)
@@ -681,6 +850,8 @@ def _spark_rewrite_query(
     try:
         # Parse as DuckDB (which uses double-quote identifiers),
         # generate as Spark (which uses backtick identifiers).
+        if name_casts:
+            rewritten = proven.name_casts(rewritten)
         transpiled = sqlglot.transpile(
             rewritten,
             read="duckdb",
@@ -703,78 +874,64 @@ def _spark_rewrite_query(
 # S3/MinIO configuration for Spark
 # =========================================================
 
-def _configure_spark_s3(cursor, cluster: Optional[Dict] = None) -> None:
-    """Set S3/MinIO configuration on the Spark Thrift session.
+#: What a cluster's registration may say of the object store, and the setting
+#: of Hadoop's S3A client it stands for.
+_S3_OPTIONS = {
+    "s3_endpoint": "fs.s3a.endpoint",
+    "s3_access_key": "fs.s3a.access.key",
+    "s3_secret_key": "fs.s3a.secret.key",
+    "s3_session_token": "fs.s3a.session.token",
+    "s3_region": "fs.s3a.endpoint.region",
+    "s3_use_ssl": "fs.s3a.connection.ssl.enabled",
+    "s3_path_style": "fs.s3a.path.style.access",
+}
+_TOLD_OF_OPTIONS: set = set()
 
-    If the cluster registration includes s3_endpoint, s3_access_key, or
-    s3_secret_key, those values are SET on the session.
 
-    **Important**: when the cluster dict does NOT include these keys, the
-    function no longer falls back to host-side environment variables
-    (e.g. ``STORAGE_ENDPOINT_URL``).  The Spark Thrift Server is typically
-    launched with ``--conf spark.hadoop.fs.s3a.*`` set to Docker-internal
-    addresses (e.g. ``http://minio:9000``).  Overriding them with the
-    host-side ``localhost:9000`` breaks S3 access from within the container.
+def _configure_spark_s3(cluster: Optional[Dict] = None) -> Dict[str, str]:
+    """The S3 options of a cluster's registration, as settings to open its
+    session with.
 
-    To explicitly override S3 settings, include them in the cluster
-    registration dict (``s3_endpoint``, ``s3_access_key``, ``s3_secret_key``,
-    ``s3_region``).
+    They used to be sent as ``SET spark.hadoop.fs.s3a.secret.key=...``. Spark
+    writes every statement to its log and shows it in its web page, so the
+    secret stood in both; and it reads names that begin with
+    ``spark.hadoop.`` only when it starts, so the statement had no effect:
+    every server has read with its own configuration. The settings a session
+    is opened with are in no statement and no log line, and its files are
+    read with them; Spark's page of a query lists them, and strikes out what
+    ``spark.redaction.regex`` covers: by default the three keys.
+
+    They are sent with SUPERTABLE_SPARK_SEND_S3_OPTIONS=true only. A wrong
+    endpoint in a registration did no harm so far, and holds a read until
+    its time limit once it counts.
+
+    Only what the registration holds is sent, never this host's
+    ``STORAGE_*`` settings: the server may know the store by another address.
     """
-    _cluster = cluster or {}
+    options = {}
+    if not settings.SUPERTABLE_SPARK_SEND_S3_OPTIONS:
+        named = [option for option in _S3_OPTIONS if (cluster or {}).get(option)]
+        if named and cluster.get("cluster_id") not in _TOLD_OF_OPTIONS:
+            _TOLD_OF_OPTIONS.add(cluster.get("cluster_id"))
+            logger.warning(f"[spark.thrift] {', '.join(named)} of the cluster's registration are not used: the server "
+                           "reads with its own configuration (SUPERTABLE_SPARK_SEND_S3_OPTIONS)")
+        return options
+    for option, name in _S3_OPTIONS.items():
+        value = (cluster or {}).get(option)
+        if value is None or value == "":
+            continue
+        options[f"set:hiveconf:{name}"] = str(value).lower() if isinstance(value, bool) else str(value)
+    return options
 
-    # Only SET values that are explicitly provided in the cluster config.
-    # Falling back to host env vars (STORAGE_ENDPOINT_URL etc.) is wrong
-    # because those point to localhost which is unreachable from Docker.
-    settings = []
 
-    endpoint = _cluster.get("s3_endpoint")
-    if endpoint:
-        settings.append(("spark.hadoop.fs.s3a.endpoint", endpoint))
-
-    access_key = _cluster.get("s3_access_key")
-    if access_key:
-        settings.append(("spark.hadoop.fs.s3a.access.key", access_key))
-
-    secret_key = _cluster.get("s3_secret_key")
-    if secret_key:
-        settings.append(("spark.hadoop.fs.s3a.secret.key", secret_key))
-
-    session_token = _cluster.get("s3_session_token")
-    if session_token:
-        settings.append(("spark.hadoop.fs.s3a.session.token", session_token))
-
-    region = _cluster.get("s3_region")
-    if region:
-        settings.append(("spark.hadoop.fs.s3a.endpoint.region", region))
-
-    use_ssl = _cluster.get("s3_use_ssl")
-    if use_ssl is not None:
-        settings.append(("spark.hadoop.fs.s3a.connection.ssl.enabled", str(use_ssl).lower()))
-
-    path_style = _cluster.get("s3_path_style")
-    if path_style is not None:
-        settings.append(("spark.hadoop.fs.s3a.path.style.access", str(path_style).lower()))
-
-    # Always ensure the S3A filesystem impl is set (harmless if already set).
-    settings.append(("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem"))
-
-    if not settings:
-        logger.debug("[spark.thrift] no S3 overrides in cluster config; using spark-submit defaults")
-
-    sensitive_values = [
-        value for key, value in settings
-        if any(word in key.lower() for word in ("key", "secret", "token", "password", "credential"))
+def _secrets_of(cluster: Dict) -> List[str]:
+    return [
+        value for key, value in cluster.items()
+        if isinstance(value, str) and any(
+            word in str(key).lower()
+            for word in ("key", "secret", "token", "password", "credential")
+        )
     ]
-    for key, value in settings:
-        try:
-            sql = f"SET {key}={value}"
-            logger.debug("[spark.thrift] SET %s=<redacted>", key)
-            cursor.execute(sql)
-        except Exception as e:
-            logger.debug(
-                "[spark.thrift] SET %s failed: %s",
-                key, redact_diagnostic(str(e), secrets=sensitive_values),
-            )
 
 
 def _write_spark_plan(query_manager, spark_plan) -> None:
@@ -832,6 +989,69 @@ def _close_socket(tsocket) -> None:
         pass
 
 
+def _limit_calls(conn, seconds: Optional[float]) -> None:
+    """Give the server *seconds* to answer each later call on *conn*; None:
+    as long as it takes."""
+    set_timeout = getattr(_thrift_socket(conn), "setTimeout", None)
+    if set_timeout is not None:
+        set_timeout(None if seconds is None else seconds * 1000)
+
+
+def _close_connection(cursor, conn) -> None:
+    """Close a session's cursor and connection. The server is told, but not
+    waited for: it ends the session as well when it sees the connection go."""
+    tsocket = _thrift_socket(conn)
+    _limit_calls(conn, _spark_probe_timeout_seconds())
+    for obj in (cursor, conn):
+        try:
+            if obj is not None:
+                obj.close()
+        except Exception:
+            _shutdown_socket(tsocket)
+    _close_socket(tsocket)
+
+
+def _thrift_transport(hive, cluster: Dict, username: str, timeout: float):
+    """The transport PyHive makes for this registration, over a socket that
+    waits *timeout* seconds at most. PyHive's own has no limit, and its
+    handshake waited for ever on a server that accepts and does not answer.
+
+    None for what PyHive refuses: it then says why.
+    """
+    auth, password = cluster.get("auth") or "NONE", cluster.get("password") or None
+    if auth not in ("NOSASL", "NONE", "LDAP", "CUSTOM") or (password is not None) != (auth in ("LDAP", "CUSTOM")):
+        return None
+    from thrift.transport import TSocket, TTransport
+
+    host, port = cluster["thrift_host"], int(cluster.get("thrift_port", 10000))
+    if cluster.get("thrift_use_ssl"):
+        from thrift.transport.TSSLSocket import TSSLSocket
+        tsocket = TSSLSocket(host, port, ssl_context=ssl.create_default_context(
+            cafile=cluster.get("thrift_ca_file") or None))
+    else:
+        tsocket = TSocket.TSocket(host, port)
+    tsocket.setTimeout(timeout * 1000)
+    if auth == "NOSASL":
+        return TTransport.TBufferedTransport(tsocket)
+
+    import thrift_sasl
+
+    def sasl_client():
+        # In NONE mode the password is not looked at, but may not be empty.
+        login = {"host": host, "username": username, "password": password or "x"}
+        make = getattr(hive, "get_installed_sasl", None)
+        if make is not None:
+            return make(sasl_auth="PLAIN", service=None, **login)
+        import sasl         # PyHive before 0.7
+        client = sasl.Client()
+        for name, value in login.items():
+            client.setAttr(name, value)
+        client.init()
+        return client
+
+    return thrift_sasl.TSaslClientTransport(sasl_client, "PLAIN", tsocket)
+
+
 def _execute_with_stmt_timeout(
         cursor,
         sql: str,
@@ -885,7 +1105,8 @@ def _execute_with_stmt_timeout(
 
 
 class _SparkSession:
-    __slots__ = ("connection", "cursor", "table_map", "query_map", "original_files", "views", "tables", "last_used")
+    __slots__ = ("connection", "cursor", "table_map", "query_map", "original_files", "views", "tables", "last_used",
+                 "relations", "kept_since")
 
     def __init__(self, connection, cursor):
         self.connection = connection
@@ -896,6 +1117,9 @@ class _SparkSession:
         self.views = []
         self.tables = []
         self.last_used = time.monotonic_ns()
+        #: The columns each table shows, for spark_proven_sql.
+        self.relations = None
+        self.kept_since = time.monotonic()
 
 
 _SPARK_SESSIONS: Dict[tuple, List[_SparkSession]] = {}
@@ -954,35 +1178,75 @@ def _spark_session_key(cluster, organization, reflection, parser):
     return state_digest, group_digest
 
 
+def _unlink_idle_sessions() -> List[_SparkSession]:
+    """Take out what was not used for SUPERTABLE_SPARK_SESSION_IDLE_SEC: a
+    firewall may have forgotten its connection. The caller holds the lock,
+    and closes them once it has let it go."""
+    oldest = time.monotonic() - settings.SUPERTABLE_SPARK_SESSION_IDLE_SEC
+    unlinked = []
+    for key, sessions in list(_SPARK_SESSIONS.items()):
+        unlinked += [session for session in sessions if session.kept_since <= oldest]
+        sessions[:] = [session for session in sessions if session.kept_since > oldest]
+        if not sessions:
+            _SPARK_SESSIONS.pop(key, None)
+    return unlinked
+
+
 def _take_spark_session(key):
     with _SPARK_SESSIONS_LOCK:
+        unlinked = _unlink_idle_sessions()
         idle = _SPARK_SESSIONS.get(key)
-        if not idle:
-            return None
-        session = idle.pop()
-        if not idle:
+        session = idle.pop() if idle else None
+        if idle is not None and not idle:
             # A failed/cancelled checked-out session is never offered back. Do
             # not retain its empty key forever, especially for unique snapshots.
             _SPARK_SESSIONS.pop(key, None)
-        session.last_used = time.monotonic_ns()
+        if session is not None:
+            session.last_used = time.monotonic_ns()
+    for expired in unlinked:
+        _close_spark_session(expired)
+    return session
+
+
+def _take_live_spark_session(key):
+    """A kept session whose server still answers, or None."""
+    session = _take_spark_session(key)
+    if session is None:
+        return None
+    try:
+        _limit_calls(session.connection, _spark_probe_timeout_seconds())
+        # Its first setting again: one short call, whatever the cluster is at.
+        session.cursor.execute(f"SET {_SESSION_SETTINGS[0][0]}={_SESSION_SETTINGS[0][1]}")
+        _limit_calls(session.connection, None)
         return session
+    except Exception as error:
+        logger.info("[spark.thrift] a kept session no longer answers; opening another: "
+                    f"{redact_text(error)}")
+    # The others of this key went the same way, or cost a wait to find out.
+    with _SPARK_SESSIONS_LOCK:
+        others = _SPARK_SESSIONS.pop(key, [])
+    for lost in (session, *others):
+        _close_spark_session(lost)
+    return None
 
 
 def _close_spark_session(session):
+    """Give up a session without a word to its server, which may be gone: it
+    ends the session when it sees the connection go."""
     if session is None:
         return
-    for obj in (session.cursor, session.connection):
-        try:
-            obj.close()
-        except Exception:
-            pass
-    _close_socket(_thrift_socket(session.connection))
+    _shutdown_socket(_thrift_socket(session.connection))
+    _close_connection(session.cursor, session.connection)
 
 
 def _offer_spark_session(key, session):
+    evicted = []
+
     def evict_oldest(candidates):
+        # Only unlinked here. Closing one is a call to its server, and every
+        # read of the process waits for this lock.
         oldest = min(candidates, key=lambda candidate: candidate.last_used)
-        _close_spark_session(oldest)
+        evicted.append(oldest)
         for cached_key, sessions in list(_SPARK_SESSIONS.items()):
             if oldest in sessions:
                 sessions.remove(oldest)
@@ -992,7 +1256,9 @@ def _offer_spark_session(key, session):
 
     with _SPARK_SESSIONS_LOCK:
         session.last_used = time.monotonic_ns()
+        session.kept_since = time.monotonic()
         _SPARK_SESSIONS.setdefault(key, []).append(session)
+        evicted += _unlink_idle_sessions()
         # At most five idle versions of the same table/group.  A newer snapshot
         # does not delete the old one immediately, but the least-recently-used
         # idle version is closed once the cap is exceeded.
@@ -1011,6 +1277,40 @@ def _offer_spark_session(key, session):
         while len(idle) > int(os.environ.get("SUPERTABLE_SPARK_SESSION_CACHE_MAX", "64")):
             evict_oldest(idle)
             idle = [cached for sessions in _SPARK_SESSIONS.values() for cached in sessions]
+    for unlinked in evicted:
+        _close_spark_session(unlinked)
+
+
+#: What a session must be told before a query runs in it, in this order. If
+#: one is refused, no query runs.
+_SESSION_SETTINGS = [
+    # Spark expands ${...} in SQL text from the session's settings before
+    # parsing, and those hold the object-store secret.
+    ("spark.sql.variable.substitute", "false"),
+    # Timestamps are read and shown in this zone, which is the server's own
+    # unless it is said. The library's timestamps without a zone are taken
+    # for UTC, and files are ruled out by bounds that hold in UTC.
+    ("spark.sql.session.timeZone", "UTC"),
+    # Work around Spark's inability to read TIMESTAMP(NANOS, false) parquet
+    # columns written by DuckDB, which Spark 3.x rejects by default:
+    # nanosAsLong (Spark 3.4+) reads them as LongType, and without NTZ
+    # inference every timestamp is one type. outputTimestampType is for
+    # writes (harmless if read-only).
+    ("spark.sql.legacy.parquet.nanosAsLong", "true"),
+    ("spark.sql.parquet.inferTimestampNTZ.enabled", "false"),
+    ("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS"),
+    # Dates before 1583 are read as the file has them.
+    ("spark.sql.parquet.datetimeRebaseModeInRead", "CORRECTED"),
+    # A file that is gone or broken is an error, not no rows.
+    ("spark.sql.files.ignoreMissingFiles", "false"),
+    ("spark.sql.files.ignoreCorruptFiles", "false"),
+]
+#: For the SQL of spark_proven_sql: overflow, a bad cast and x/0 are errors.
+_ANSI_SETTING = ("spark.sql.ansi.enabled", "true")
+
+
+#: ``(host, port)`` -> when a probe of it last failed (monotonic seconds).
+_FAILED_PROBES: Dict[tuple, float] = {}
 
 
 # =========================================================
@@ -1034,8 +1334,13 @@ class SparkThriftExecutor:
         self.organization = organization
         self.catalog = RedisCatalog()
 
-    def _get_connection(self, cluster: Dict) -> object:
-        """Create a PyHive connection to the Thrift Server."""
+    def _get_connection(self, cluster: Dict, timeout: Optional[float] = None) -> object:
+        """Create a PyHive connection to the Thrift Server.
+
+        Each answer of the server is waited for SUPERTABLE_SPARK_CONNECT_TIMEOUT
+        seconds until the session is open; *timeout* is that limit for this
+        connection, and holds for every later call on it as well.
+        """
         try:
             from pyhive import hive
         except ImportError as e:
@@ -1052,28 +1357,30 @@ class SparkThriftExecutor:
         username = cluster.get("username")
         password = cluster.get("password")
 
-        connect_kwargs = {
-            "host": host,
-            "port": port,
-            "auth": auth,
-        }
+        limit = timeout if timeout is not None else max(1, settings.SUPERTABLE_SPARK_CONNECT_TIMEOUT)
+        connect_kwargs = {}
+        transport = _thrift_transport(hive, cluster, username or getpass.getuser(), limit)
+        if transport is not None:
+            connect_kwargs["thrift_transport"] = transport
+        else:
+            connect_kwargs.update(host=host, port=port, auth=auth)
+            if password:
+                connect_kwargs["password"] = password
         if username:
             connect_kwargs["username"] = username
-        if password:
-            connect_kwargs["password"] = password
-
-        # Socket timeout prevents the connection from hanging indefinitely
-        # when the Thrift server is unreachable or overloaded.
-        try:
-            socket_timeout = settings.SUPERTABLE_SPARK_CONNECT_TIMEOUT
-        except (ValueError, TypeError):
-            socket_timeout = 30
-        connect_kwargs["configuration"] = {
-            "hive.server2.session.check.interval": str(socket_timeout * 1000),
-        }
+        connect_kwargs["configuration"] = _configure_spark_s3(cluster) or {}
 
         logger.debug(f"[spark.thrift] connecting to {host}:{port} (auth={auth})")
-        return hive.connect(**connect_kwargs)
+        try:
+            conn = hive.connect(**connect_kwargs)
+        except AttributeError as error:
+            # Thrift's TLS socket fails to close when it never opened, and
+            # that error stands in front of the reason.
+            raise RuntimeError(f"cannot connect to {host}:{port}: {redact_text(error.__context__ or error)}") from error
+        if timeout is None:
+            # Statements have limits of their own.
+            _limit_calls(conn, None)
+        return conn
 
     def thrift_available(self, job_bytes: int = 0) -> bool:
         """Validate a real Thrift round trip before AUTO selects Spark.
@@ -1081,37 +1388,42 @@ class SparkThriftExecutor:
         This deliberately probes the server instead of trusting a Redis record.
         Any selection, connection, statement, or response failure is unavailable;
         the caller can then use DuckDB.  Forced Spark never depends on this probe.
+
+        Each answer is waited for SUPERTABLE_SPARK_PROBE_TIMEOUT seconds, and a
+        server that failed is not asked again for
+        SUPERTABLE_SPARK_PROBE_RETRY_SEC, so that not every read waits for it.
         """
         conn = None
         cursor = None
+        place = None
         try:
             cluster = self._select_cluster(job_bytes)
-            conn = self._get_connection(cluster)
+            place = (cluster["thrift_host"], cluster.get("thrift_port", 10000))
+            failed = _FAILED_PROBES.get(place)
+            if failed is not None and time.monotonic() - failed < settings.SUPERTABLE_SPARK_PROBE_RETRY_SEC:
+                logger.debug("[spark.thrift] Thrift did not answer a moment ago; AUTO will use DuckDB")
+                return False
+            limit = _spark_probe_timeout_seconds()
+            conn = self._get_connection(cluster, timeout=limit)
             cursor = conn.cursor()
             _execute_with_stmt_timeout(
-                cursor, "SELECT 1", conn, _spark_statement_timeout_seconds(),
+                cursor, "SELECT 1", conn, limit,
                 threading.Event(), "[spark.thrift.availability] ",
             )
             cursor.fetchall()
+            _FAILED_PROBES.pop(place, None)
             return True
         except Exception as error:
+            if place is not None:
+                _FAILED_PROBES[place] = time.monotonic()
             logger.warning(
                 "[spark.thrift] Thrift is unavailable; AUTO will use DuckDB: "
                 f"{redact_text(error)}"
             )
             return False
         finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
             if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                _close_socket(_thrift_socket(conn))
+                _close_connection(cursor, conn)
 
     def _select_cluster(self, job_bytes: int, force: bool = False) -> Dict:
         """Select the best cluster from Redis, or raise if none available."""
@@ -1145,7 +1457,8 @@ class SparkThriftExecutor:
         Flow:
         1. Select cluster from Redis based on job size
         2. Connect to Thrift Server
-        3. Configure S3 credentials on the Spark session
+        3. Settle the session's settings, and that the query was proven to
+           answer on Spark as it does on DuckDB (spark_proven_sql)
         4. Register parquet files as temp views
         5. Create RBAC-filtered views if needed
         6. Rewrite and execute the user query
@@ -1161,6 +1474,11 @@ class SparkThriftExecutor:
         """
         if has_row_filter_or_exclusions(reflection):
             raise PermissionError("Use DuckDB for queries with row filters or column exclusions.")
+        # A role's column list is applied here: Spark, too, looks further out
+        # for a name that the role's view does not show.
+        from supertable.engine.duckdb import refuse_a_hidden_name
+
+        refuse_a_hidden_name(parser, reflection)
         query_timeout = _spark_timeout_seconds()
         stmt_timeout = _spark_statement_timeout_seconds()
 
@@ -1177,12 +1495,16 @@ class SparkThriftExecutor:
         # original one-shot lifecycle (and are used by the low-level tests).
         session_key = (_spark_session_key(cluster, self.organization, reflection, parser)
                        if parser.get_table_tuples() else None)
-        session = _take_spark_session(session_key) if session_key is not None else None
-        base_table_map = {}
-        base_query_map = {}
-        base_original_files = {}
-        base_views: List[str] = []
-        base_tables: List[str] = []
+        session = _take_live_spark_session(session_key) if session_key is not None else None
+        base_table_map = dict(session.table_map) if session is not None else {}
+        base_query_map = dict(session.query_map) if session is not None else {}
+        base_original_files = dict(session.original_files) if session is not None else {}
+        base_views: List[str] = list(session.views) if session is not None else []
+        base_tables: List[str] = list(session.tables) if session is not None else []
+        relations = session.relations if session is not None else None
+        # Whether this query is held to spark_proven_sql.
+        judged = (settings.SUPERTABLE_SPARK_PROVEN_SQL_ONLY and session_key is not None
+                  and isinstance(getattr(parser, "_parsed", None), exp.Expression))
         session_healthy = False
         session_released = False
 
@@ -1199,16 +1521,11 @@ class SparkThriftExecutor:
                 session.original_files = dict(base_original_files)
                 session.views = list(base_views)
                 session.tables = list(base_tables)
+                session.relations = relations
                 _offer_spark_session(session_key, session)
                 return
-            for obj in (cursor, conn):
-                try:
-                    if obj is not None:
-                        obj.close()
-                except Exception:
-                    pass
             if conn is not None:
-                _close_socket(_thrift_socket(conn))
+                _close_connection(cursor, conn)
 
         # Watchdog: if the overall timeout fires we shut the connection's
         # socket down from a background thread. This causes any blocked
@@ -1240,42 +1557,21 @@ class SparkThriftExecutor:
                 conn = self._get_connection(cluster)
                 cursor = conn.cursor()
             _conn_ref.append(conn)
+            if _timed_out.is_set():
+                # The watchdog came and went before there was a connection to
+                # shut down: nothing would end a later wait on this one.
+                raise RuntimeError("the session was opened too late")
 
-            # 3. Configure S3
-            _configure_spark_s3(cursor, cluster)
-
-            # 3b. Spark expands ${...} in SQL text from the session conf before
-            #     parsing, and step 3 just put the object-store secret there:
-            #     "SELECT '${spark.hadoop.fs.s3a.secret.key}' FROM t" returned
-            #     it. Nothing this executor runs needs substitution. Not
-            #     guarded: if the SET fails, the query must not run.
-            cursor.execute("SET spark.sql.variable.substitute=false")
-
-            # 3a. Work around Spark's inability to read TIMESTAMP(NANOS, false)
-            #     parquet columns written by DuckDB.  DuckDB writes
-            #     __timestamp__ and other timestamp columns as INT64
-            #     nanosecond-precision non-UTC-adjusted timestamps.
-            #     Spark 3.x rejects this type by default.
-            #
-            #     spark.sql.legacy.parquet.nanosAsLong=true  (Spark 3.4+)
-            #       → reads nanos INT64 as LongType instead of crashing.
-            #     spark.sql.parquet.inferTimestampNTZ.enabled=false
-            #       → disables NTZ timestamp inference, falls back to
-            #         treating all timestamps as UTC-adjusted.
-            #     spark.sql.parquet.outputTimestampType=TIMESTAMP_MICROS
-            #       → if Spark writes parquet, use micros (harmless if read-only).
-            _timestamp_workarounds = [
-                ("spark.sql.legacy.parquet.nanosAsLong", "true"),
-                ("spark.sql.parquet.inferTimestampNTZ.enabled", "false"),
-                ("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS"),
-            ]
-            for _tw_key, _tw_val in _timestamp_workarounds:
+            # 3. Settle what the session reads by. A kept one has it already.
+            #    Not guarded: if a SET fails, the query must not run.
+            for name, value in ([] if session is not None else _SESSION_SETTINGS + (
+                    [_ANSI_SETTING] if settings.SUPERTABLE_SPARK_PROVEN_SQL_ONLY else [])):
                 try:
-                    cursor.execute(f"SET {_tw_key}={_tw_val}")
-                except Exception as _tw_err:
+                    cursor.execute(f"SET {name}={value}")
+                except Exception as refused:
                     raise RuntimeError(
-                        f"Required Spark timestamp setting {_tw_key} could not be applied"
-                    ) from _tw_err
+                        f"Required Spark setting {name} could not be applied: {redact_text(refused)}"
+                    ) from refused
 
             # 4. Register reflection tables
             snapshots_by_key = {
@@ -1290,6 +1586,26 @@ class SparkThriftExecutor:
                 dict(session.original_files) if session is not None else {}
             )
             parquet_schema_cache: Dict[str, Any] = {}
+
+            if judged:
+                if relations is None:
+                    relations = {}
+                    for td in table_defs:
+                        sup = snapshots_by_key.get((td.super_name, td.simple_name))
+                        if sup is None:
+                            continue
+                        _read_footers(self.storage, sup.files or [], parquet_schema_cache)
+                        relations[td.alias] = proven.shown_to_role(
+                            proven.relation_of_files(parquet_schema_cache[path] for path in sup.files)
+                            if sup.files else proven.relation_of_declaration(getattr(sup, "column_types", None)),
+                            (getattr(reflection, "rbac_views", None) or {}).get(td.alias),
+                        )
+                try:
+                    proven_columns = proven.proven_columns(parser, relations)
+                    expected_schema = proven.duckdb_result_schema(parser, relations)
+                except proven.SparkQueryNotProven:
+                    session_healthy = session is not None       # nothing ran on it
+                    raise
 
             # An existing session already owns the base file and batch views.
             # Timestamp conversion and deletion/RBAC views are still built below.
@@ -1334,10 +1650,11 @@ class SparkThriftExecutor:
                     )
 
             if session_key is not None:
-                base_table_map = dict(alias_to_table_name)
-                base_original_files = dict(table_original_files)
-                base_views = list(session.views) if session is not None else list(created_views)
-                base_tables = list(session.tables) if session is not None else list(created_tables)
+                if session is None:
+                    base_table_map = dict(alias_to_table_name)
+                    base_original_files = dict(table_original_files)
+                    base_views = list(created_views)
+                    base_tables = list(created_tables)
                 # Query cleanup drops only timestamp/tombstone/RBAC layers.  The
                 # session owns the immutable base and batch views.
                 created_views = []
@@ -1363,7 +1680,8 @@ class SparkThriftExecutor:
                 source = query_alias_to_name[alias]
                 tomb_def = tombstone_views.get(alias)
                 tomb_view = f"tomb_{source}_{query_suffix}"
-                _spark_create_tombstone_view(cursor, source, tomb_view, tomb_def, self.storage)
+                created_views.extend(_spark_create_tombstone_view(
+                    cursor, source, tomb_view, tomb_def, self.storage) or ())
                 created_views.append(tomb_view)
                 query_alias_to_name[alias] = tomb_view
 
@@ -1398,9 +1716,13 @@ class SparkThriftExecutor:
                 parser.original_query, query_alias_to_name,
                 readings=planned_readings_of(parser),
                 row_cap=row_cap_of(parser),
+                name_casts=judged,
             )
             parser.executing_query = executing_query
-            result_schema = _spark_query_schema(cursor, executing_query)
+            result_schema = _spark_query_schema(cursor, executing_query, required=judged)
+            if judged:
+                result_schema = proven.result_schema(result_schema, expected_schema, proven_columns)
+            _refuse_text_inside(result_schema)
             query_fingerprint = hashlib.sha256(executing_query.encode("utf-8")).hexdigest()[:16]
 
             logger.debug(
@@ -1445,13 +1767,7 @@ class SparkThriftExecutor:
                     "analyzed_logical_plan": plan_sections.get("analyzed_logical_plan", ""),
                     "optimized_logical_plan": plan_sections.get("optimized_logical_plan", ""),
                     "physical_plan": plan_sections.get("physical_plan", ""),
-                }, secrets=[
-                    value for key, value in cluster.items()
-                    if isinstance(value, str) and any(
-                        word in str(key).lower()
-                        for word in ("key", "secret", "token", "password", "credential")
-                    )
-                ])
+                }, secrets=_secrets_of(cluster))
 
                 # Write to the local plan path so plan_extender finds it.
                 if query_manager and query_manager.query_plan_path:
@@ -1538,7 +1854,7 @@ class SparkThriftExecutor:
 
         except Exception as e:
             if _timed_out.is_set():
-                raise RuntimeError(
+                raise SparkQueryStopped(
                     f"Spark query timed out after {query_timeout}s"
                 ) from e
             raise
@@ -1554,6 +1870,9 @@ class SparkThriftExecutor:
             # instead of its stream handle.
             if not handed_to_stream:
                 if cursor:
+                    if created_views or created_tables:
+                        # The watchdog is off already.
+                        _limit_calls(conn, _spark_probe_timeout_seconds())
                     for view in created_views:
                         try:
                             cursor.execute(f"DROP VIEW IF EXISTS {view}")
@@ -1730,7 +2049,7 @@ def _spark_type_node_to_arrow(node) -> pa.DataType:
 def _spark_type_to_arrow(type_text: str) -> pa.DataType:
     from sqlglot import exp
 
-    if type_text.strip().lower() == "null":
+    if type_text.strip().lower() in ("null", "void"):
         return pa.null()
     try:
         cast = sqlglot.parse_one(f"CAST(NULL AS {type_text})", read="spark")
@@ -1746,23 +2065,49 @@ def _spark_schema_from_describe(rows) -> Optional[pa.Schema]:
         return None
     fields = []
     for row in rows:
-        if len(row) < 2 or not row[0] or not row[1]:
+        if len(row) < 2 or row[0] is None or not row[1]:      # SELECT '' has the name ''
             raise RuntimeError("Spark returned an incomplete result-column description")
         fields.append(pa.field(str(row[0]), _spark_type_to_arrow(str(row[1]))))
     return pa.schema(fields)
 
 
-def _spark_query_schema(cursor, executing_query: str) -> Optional[pa.Schema]:
+def _spark_query_schema(cursor, executing_query: str, required: bool = False) -> Optional[pa.Schema]:
     """Analyze the statement without executing it and retain its complete types."""
     try:
         cursor.execute(f"DESCRIBE {executing_query}")
         return _spark_schema_from_describe(cursor.fetchall())
     except Exception as error:
+        if required:
+            raise
         logger.debug(
             "[spark.thrift] full result schema unavailable; complex results will be refused: %s",
             redact_diagnostic(str(error)),
         )
         return None
+
+
+def _refuse_text_inside(schema: Optional[pa.Schema]) -> None:
+    """Refuse a result with text inside a list, a map or a struct.
+
+    Spark's server writes such a value as ``["a","b"]`` and escapes nothing
+    in it: a quote, a comma or a backslash of the text cannot be told from
+    those around it, and came back as other text or another element.
+    """
+    def ambiguous(kind) -> bool:
+        if (pa.types.is_string(kind) or pa.types.is_binary(kind)):
+            return True
+        if pa.types.is_map(kind):
+            return ambiguous(kind.key_type) or ambiguous(kind.item_type)
+        if pa.types.is_list(kind):
+            return ambiguous(kind.value_type)
+        if pa.types.is_struct(kind):
+            return any(set(field.name) & set('"\\') or ambiguous(field.type) for field in kind)
+        return False
+
+    for field in schema or ():
+        if pa.types.is_nested(field.type) and ambiguous(field.type):
+            raise UnsupportedSparkResultType(
+                f"Spark cannot return column {field.name!r} exactly: it holds text inside {field.type}; use DuckDB")
 
 
 def _spark_arrow_schema(description, preserve_names=(), described_rows=None) -> Optional[pa.Schema]:
@@ -2086,9 +2431,13 @@ class SparkStreamHandle:
         #: Why the stream was stopped (cancelled, or a fetch timed out), once
         #: it has been. The socket is shut down from then on.
         self._stopped = None
+        #: A fetch failed: the session is not kept for another read.
+        self._failed = False
         # Same race as the DuckDB handle: a stop must not reach a socket that
         # close() is tearing down.
         self._teardown_lock = threading.Lock()
+        #: The thread a fetch is under way in, or None.
+        self._fetching_in = None
         self.rows_streamed = 0
         self.on_close = None
         self._release = release
@@ -2116,8 +2465,10 @@ class SparkStreamHandle:
             self.close()
 
     def _fetchmany(self):
-        if self._stopped:
-            raise RuntimeError(self._stopped)
+        with self._teardown_lock:
+            if self._stopped or self._closed:
+                raise SparkQueryStopped(self._stopped or "Spark stream was interrupted: it is closed")
+            self._fetching_in = threading.get_ident()
         timer = threading.Timer(self._fetch_timeout, self._stop, args=(
             f"Spark fetch timed out after {self._fetch_timeout}s",))
         timer.daemon = True
@@ -2125,10 +2476,12 @@ class SparkStreamHandle:
         try:
             return self._cursor.fetchmany(self._batch_rows)
         except Exception as e:
+            self._failed = True
             if self._stopped:
-                raise RuntimeError(self._stopped) from e
+                raise SparkQueryStopped(self._stopped) from e
             raise
         finally:
+            self._fetching_in = None
             timer.cancel()
 
     def _stop(self, reason: str) -> None:
@@ -2161,10 +2514,16 @@ class SparkStreamHandle:
             if self._closed:
                 return
             self._closed = True
+            if not self._stopped and self._fetching_in not in (None, threading.get_ident()):
+                # Another thread waits for its rows on this socket: a call made
+                # now would take its answer, or wait behind it. See cancel().
+                self._stopped = "Spark stream was interrupted by close()"
+                _shutdown_socket(self._socket)
         # After a stop the socket is shut down and no call would arrive, so
         # none is made: the server drops the views with the session when it
         # sees the connection go.
-        if not self._stopped:
+        if not self._stopped and (self._views or self._tables):
+            _limit_calls(self._con, _spark_probe_timeout_seconds())
             for name in list(self._views) + list(self._tables):
                 try:
                     self._cursor.execute(f"DROP VIEW IF EXISTS {name}")
@@ -2173,16 +2532,11 @@ class SparkStreamHandle:
         if self._release is not None:
             # Query-owned layers were dropped above.  The callback returns only
             # a healthy session; cancellation/timeouts close it instead.
-            self._release(not self._stopped)
-        else:
-            if not self._stopped:
-                for obj in (self._cursor, self._con):
-                    try:
-                        if obj is not None:
-                            obj.close()
-                    except Exception:
-                        pass
+            self._release(not self._stopped and not self._failed)
+        elif self._stopped:
             _close_socket(self._socket)
+        else:
+            _close_connection(self._cursor, self._con)
         if self.on_close is not None:
             try:
                 ncols = len(self.schema) if self.schema is not None else 0

@@ -270,6 +270,180 @@ def test_only_that_subquery_is_taken_for_the_list():
         assert not same(f"SELECT * FROM {values}", other), other
 
 
+@pytest.mark.parametrize("grouping", [
+    "ROLLUP (flag, n), code", "CUBE (flag), code, n", "ROLLUP (flag), CUBE (n), code",
+    "ROLLUP (flag, date_trunc('month', d)), lower(code)", "GROUPING SETS ((flag, n), (flag), ()), code",
+    "code, ROLLUP (flag, n)",
+])
+def test_grouping_sets_are_held_by_what_is_in_them(con, grouping):
+    """DuckDB writes ``ROLLUP (flag, n), code`` as GROUPING SETS with
+    ``code`` first, which numbers the same expressions otherwise; the query
+    was refused as another one."""
+    named = "lower(code), date_trunc('month', d)" if "lower" in grouping else "code, n"
+    sql = f"SELECT flag, {named}, count(*), sum(k) FROM ev GROUP BY {grouping}"
+    written = rewrite_query_with_hashed_tables(sql, {"ev": "st_ev"})
+    (columns, rows), (named_as, expected) = answer(con, written), answer(con, sql)
+    assert columns == named_as and sorted(rows, key=repr) == sorted(expected, key=repr)
+
+
+def test_other_grouping_sets_are_another_query():
+    def same(a: str, b: str) -> bool:
+        trees = [er._values_as_they_are(er._without_locations(er._statement_of(
+            er._ask(er._READ, f"SELECT 1 FROM ev GROUP BY {grouping}")[0], "a test"))) for grouping in (a, b)]
+        return er._first_difference(*trees) is None
+
+    assert same("ROLLUP (a, b), c", "GROUPING SETS ((c), (a, c), (a, b, c))")
+    for other in ("GROUPING SETS ((c), (b, c), (a, b, c))",            # another column
+                  "GROUPING SETS ((c), (a, c), (a, c), (a, b, c))",    # a set twice
+                  "GROUPING SETS ((c), (a, c))", "ROLLUP (b, a), c", "a, b, c"):
+        assert not same("ROLLUP (a, b), c", other), other
+
+
+def _over_the_view(sql):
+    """The statement *sql* is sent as, every table of it ``st_ev``."""
+    reading = engine_reading(sql)
+    written = reading.template
+    for table in reading.tables:
+        if table.placeholder:
+            written = written.replace(table.placeholder, "st_ev")
+    return written
+
+
+@pytest.mark.parametrize("relations", [
+    "ev a CROSS JOIN ev b JOIN ev c ON c.k = a.k",
+    "ev a CROSS JOIN ev b LEFT JOIN ev c ON c.k = a.n AND c.flag IS NOT NULL",
+    "ev a CROSS JOIN ev b RIGHT JOIN ev c ON c.k = a.n",
+    "ev a CROSS JOIN ev b FULL JOIN ev c ON c.k = a.n",
+    "ev a CROSS JOIN ev b SEMI JOIN ev c ON c.k = a.n",
+    "ev b CROSS JOIN (SELECT k AS k2 FROM ev) d ANTI JOIN ev c ON c.k = d.k2",
+    "ev b, ev a JOIN ev c ON c.k = a.k CROSS JOIN ev e",
+    "ev a CROSS JOIN (ev b JOIN ev d ON d.k > b.k) JOIN ev c ON c.k = a.k",
+    "ev a CROSS JOIN LATERAL (SELECT a.n + 1 AS up) u JOIN ev c ON c.k = a.k",
+    "ev a CROSS JOIN ev b CROSS JOIN ev c",
+    "ev a, ev b, ev c",
+])
+def test_a_cross_join_before_a_join_with_a_condition(con, relations):
+    """DuckDB writes a cross join as a comma, and a condition after a comma
+    cannot name what is before it."""
+    of = "b" if " b" in relations else "a"
+    for sql in (f"SELECT * FROM {relations} WHERE {of}.d IS NOT NULL",
+                f"SELECT {of}.k, date_trunc('month', {of}.d) AS m, count(*) FROM {relations} "
+                f"WHERE {of}.code NOT LIKE 'z%' GROUP BY ALL"):
+        written = _over_the_view(sql)
+        (columns, rows), (named_as, expected) = answer(con, written), answer(con, sql)
+        assert columns == named_as and sorted(rows, key=repr) == sorted(expected, key=repr), sql
+
+
+def test_a_list_of_tables_is_written_as_it_was():
+    for sql in ("SELECT a.k FROM ev a, ev b WHERE a.d IS NOT NULL",
+                "SELECT a.k FROM ev a CROSS JOIN ev b WHERE a.d IS NOT NULL"):
+        assert "1 = 1" not in _over_the_view(sql)
+
+
+def test_a_join_on_the_right_that_names_what_is_outside_it_is_refused():
+    """DuckDB does not give such a join the same rows under a cross join and
+    under an inner join that always holds."""
+    with pytest.raises(EngineReadingError, match="its own writing"):
+        engine_reading("SELECT a.k FROM ev a, ev b JOIN ev c ON c.k = a.k CROSS JOIN ev d WHERE a.d IS NOT NULL")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM ev PIVOT (sum(n) FOR code IN ('abc', 'zabc') GROUP BY flag)",
+    "SELECT * FROM (SELECT flag, code, n FROM ev) PIVOT (sum(n) FOR code IN ('abc' AS a, NULL))",
+    "SELECT flag, a_s, b_n FROM (SELECT flag, code, n FROM ev) PIVOT (sum(n) AS s, count(*) AS n FOR code IN ('abc' AS a, 'zabc' AS b))",
+    "SELECT p.a + 1 AS up FROM ev x PIVOT (max(d) - DATE '2020-01-01' FOR code IN ('abc' AS a) GROUP BY k) AS p WHERE p.a > 3",
+    "SELECT * FROM ev PIVOT (count(*) FOR flag IN (true, false) k IN (1, 2) GROUP BY n)",
+    "SELECT * FROM ev PIVOT (sum(CASE WHEN d > '2024-01-01' THEN 1.5e0 END) FOR (code, flag) IN (('abc', true)) GROUP BY k)",
+    "SELECT * FROM ev PIVOT (count(*) FOR d IN (DATE '2024-01-31' AS last) GROUP BY n)",
+    "WITH q AS (SELECT k, code, n FROM ev WHERE d IS NOT NULL) SELECT a FROM q PIVOT (sum(n) FOR code IN ('abc' AS a))",
+    "SELECT * FROM (SELECT k, n, f::INT AS f FROM ev) UNPIVOT (val FOR name IN (n, f AS 'an f'))",
+    "SELECT name, val FROM ev UNPIVOT INCLUDE NULLS (val FOR name IN (k, n)) AS u WHERE u.val > 3",
+    "SELECT * FROM (SELECT k, n FROM ev) UNPIVOT (val FOR name IN (COLUMNS('n.*')))",
+    "SELECT * FROM (PIVOT ev ON code IN ('abc') USING sum(n) GROUP BY flag)",
+    "SELECT e.k, p.a FROM ev e JOIN (SELECT k AS k2, code, n FROM ev) PIVOT (sum(n) FOR code IN ('abc' AS a)) p ON p.k2 = e.k",
+    "SELECT * FROM (ev a CROSS JOIN (SELECT k AS k2 FROM ev) b) PIVOT (sum(n) FOR code IN ('abc') GROUP BY k2)",
+])
+def test_a_pivot_is_written_back(con, sql):
+    (columns, rows), (named_as, expected) = answer(con, _over_the_view(sql)), answer(con, sql)
+    assert columns == named_as and sorted(rows, key=repr) == sorted(expected, key=repr)
+
+
+def test_the_text_of_an_unnamed_aggregate_names_the_columns_of_a_pivot(con):
+    """Its constants cannot be written otherwise there."""
+    sql = ("SELECT * FROM ev PIVOT (max(n), sum(CASE WHEN d > DATE '2024-01-01' THEN 1e3 END) "
+           "FOR code IN ('abc') GROUP BY flag)")
+    try:
+        written = _over_the_view(sql)
+    except EngineReadingError as refused:
+        assert "give the column an alias" in str(refused)
+    else:
+        assert answer(con, written)[0] == answer(con, sql)[0]
+    named = sql.replace("max(n)", "max(n) AS a").replace("END)", "END) AS b")
+    assert sorted(answer(con, _over_the_view(named))[1], key=repr) == sorted(answer(con, named)[1], key=repr)
+
+
+def test_a_table_under_a_pivot_is_read_in_full():
+    """What no aggregate and no value uses up is what the rows are grouped by."""
+    def in_full(sql):
+        return [table.all_columns for table in engine_reading(sql).tables if not table.is_cte]
+
+    pivot = "PIVOT (sum(n) FOR code IN ('abc' AS a))"
+    assert in_full(f"SELECT a FROM ev {pivot}") == [True]
+    assert in_full(f"SELECT a FROM ev x JOIN ev y USING (k) {pivot}") == [True, True]
+    assert in_full(f"SELECT a FROM (SELECT code, n FROM ev) {pivot}") == [False]
+    assert in_full("SELECT val FROM ev UNPIVOT (val FOR name IN (k, n))") == [True]
+
+
+@pytest.mark.parametrize("sql, reason", [
+    ("SELECT * FROM ev PIVOT (sum(n) FILTER (WHERE flag) FOR code IN ('abc') GROUP BY k)", "FILTER"),
+    ("SELECT * FROM (PIVOT ev ON code USING sum(n))", "has to name its values"),
+    ("SELECT * FROM ev PIVOT (sum(n) FOR code IN (" + ", ".join(f"'v{i}'" for i in range(101)) + "))", "letters"),
+    ("SELECT * FROM ev PIVOT (max(getenv('HOME')) FOR code IN ('abc'))", "getenv"),
+    ("SELECT * FROM read_csv('/etc/passwd') PIVOT (count(*) FOR a IN ('b'))", "table functions"),
+])
+def test_a_pivot_that_is_refused(sql, reason):
+    with pytest.raises(ValueError, match=reason):
+        engine_reading(sql)
+
+
+def test_a_pivot_by_many_numbers_is_no_question_of_letters():
+    assert engine_reading("SELECT * FROM ev PIVOT (sum(n) FOR k IN (" + ", ".join(map(str, range(150))) + "))")
+
+
+@pytest.mark.parametrize("zero, answered", [
+    ("0.0", False), ("-0.0", False), ("'-0.0'", False), ("0e0", False), ("'0.0'::DOUBLE", False),
+    ("0", True), ("'0'", True), ("0.00", True), ("0.5", True), ("NULL", True)])
+def test_a_pivot_by_many_floats_has_no_zero_among_them(zero, answered):
+    """0.0 and -0.0 are one value with two texts, and DuckDB answers a large
+    PIVOT from one text of each value."""
+    def sql(count):
+        return f"SELECT * FROM ev PIVOT (sum(n) FOR k IN ({zero}, " + ", ".join(f"{i}.5" for i in range(1, count)) + "))"
+
+    assert engine_reading(sql(100))
+    if answered:
+        assert engine_reading(sql(101))
+    else:
+        with pytest.raises(ValueError, match="0.0"):
+            engine_reading(sql(101))
+
+
+def test_duckdb_loses_a_zero_of_a_large_pivot():
+    """Why.  The day this fails, those can be answered."""
+    con = duckdb.connect()
+    sql = ("SELECT * FROM (VALUES (1, '-0.0'::DOUBLE), (1, 0.0)) v(k, f) PIVOT (count(*) FOR f IN (0.0, "
+           + ", ".join(f"{i}.5" for i in range(1, 30)) + "))")
+    con.execute("SET pivot_filter_threshold=100")
+    assert con.execute(sql).fetchone()[1] == 1
+    con.execute("SET pivot_filter_threshold=20")
+    assert con.execute(sql).fetchone()[1] == 0
+
+
+def test_duckdb_ignores_the_filter_of_an_aggregate_in_a_pivot(con):
+    """Why such a query is refused.  The day this fails it can be answered."""
+    assert answer(con, "SELECT * FROM ev PIVOT (sum(n) FILTER (WHERE FALSE) FOR code IN ('zabc' AS z) "
+                       "GROUP BY k)")[1].count((5, 6)) == 1
+
+
 # --------------------------------------------------------------------------
 # The reading that runs is judged
 # --------------------------------------------------------------------------

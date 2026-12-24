@@ -830,11 +830,10 @@ class TestWriteMirroring:
 
         with patch("supertable.data_writer.MirrorFormats", mock_mirror):
             data = _simple_arrow(3)
-            from supertable.errors import CommitOutcome, SecondaryOutputError
-            with pytest.raises(SecondaryOutputError) as raised:
-                writer.write("admin", "t1", data, overwrite_columns=[])
-            assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
-            assert raised.value.failed_outputs
+            writer.write("admin", "t1", data, overwrite_columns=[])
+        assert writer.last_output_status["native"] == "published"
+        assert writer.last_output_status["secondary"] == "failed"
+        assert writer.last_output_status["errors"][0]["message"] == "mirror failed"
 
     def test_mirror_called_with_correct_args(self, writer):
         mock_mirror = writer._mocks["mirror"]

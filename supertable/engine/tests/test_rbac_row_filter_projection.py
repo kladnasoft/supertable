@@ -39,6 +39,7 @@ from supertable.engine.engine_common import (
     row_filter_columns,
     widen_projection_for_row_filter,
 )
+from supertable.utils.exact_text import compared_exactly
 from supertable.utils.sql_parser import SQLParser
 
 SUPER = "s"
@@ -463,7 +464,8 @@ class TestWidenProjectionForRowFilter:
 
 class TestCreateRbacViewSql:
     """The emitted SQL must be byte-identical to the old one wherever the old
-    one worked, so only the broken shapes change."""
+    one worked, so only the broken shapes change.  (The row filter is written
+    so that it compares text exactly: ``utils.exact_text``.)"""
 
     def _sql(self, **kwargs):
         con = MagicMock()
@@ -472,7 +474,7 @@ class TestCreateRbacViewSql:
 
     def test_star_reflection_unrestricted_columns(self):
         sql = self._sql(rbac_view_def=EU_ROWS, projected_columns=[])
-        assert "SELECT * FROM base WHERE \"region\" = 'EU'" in sql
+        assert "SELECT * FROM base WHERE " + compared_exactly("\"region\" = 'EU'") in sql
 
     def test_star_reflection_masked_columns(self):
         sql = self._sql(rbac_view_def=MASK_AND_ROWS, projected_columns=[])
@@ -508,7 +510,7 @@ class TestCreateRbacViewSql:
             filter_only_columns=["region"],
         )
         assert "NOT IN (encode('region'))" in sql
-        assert "WHERE \"region\" = 'EU'" in sql
+        assert "WHERE " + compared_exactly("\"region\" = 'EU'") in sql
 
     def test_filter_only_column_excluded_from_the_allowed_intersection(self):
         sql = self._sql(

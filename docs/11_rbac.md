@@ -58,6 +58,10 @@ The key `"*"` grants a default table definition. A table-specific entry is chose
 
 A table's entry is found whatever case the role writes its name in. A table's name is always in lower case, so an entry `"Orders"` can only be meant for `orders`; it used to be looked for by its exact spelling, was never found, and beside a `"*"` entry the table was given the wildcard's access: a role written `{"Orders": <two columns, one region>, "*": <everything>}` read every column and row of `orders`. The entry under the table's own name comes first. Two entries for one table that differ only in case (`"Orders"` and `"ORDERS"`) say two things about it, and neither is taken: the role then does not cover that table, not by its `"*"` either. The name asked for is taken as it is: a table asked for as `ORDERS` is no table, and is refused as before. This is one lookup for reads, writes and metadata (`_resolve_table_entry`), so a role whose only entry for a table is misspelt, which used to be refused for that table, is now held to that entry.
 
+Beside a `"*"` entry, an entry must stand under a name a table can have. `create_role` and `update_role` refuse a key such as `"hr_*"`, `"lake.payroll"`, `"payroll "` or `'"payroll"'`: only `"*"` alone stands for several tables, and an entry under any other pattern was stored and never found, so beside a `"*"` entry the table was read whole. A role an older release stored with such a key goes on working, but where the entry restricts and may be meant for a table, that table is refused to the role instead of read under `"*"` (a key such as `"payroll, salaries"` is meant for each table it lists). A write is refused only where the entry denies the table: columns and filters do not hold a write under the right name either. The refusal names the entry, and the log lists such entries once for each role. Rewrite the table map with one entry for each table to repair it. An entry under a possible name of a table the lake does not have is stored (a role may be made before its tables) and reported as a warning when it restricts beside a `"*"` entry.
+
+The `"*"` entry covers the table `__data_quality__` only for a role that sees every table whole. The quality checks write to it, as `superadmin`, the smallest, largest and average value of the columns of every table, so a role that is denied, masked or filtered on any table reads it only with an entry of its own for it, for example one with a filter on `table_name`. A superadmin, and an admin its entries do not hold, read it as before.
+
 ```python
 role_data = {
     "role_name": "report_reader",
@@ -124,13 +128,17 @@ filters = {
 
 Operand types are:
 
-- `value`: renders an escaped, quoted SQL string literal, including when the supplied Python value is numeric. The engine handles any needed type conversion.
+- `value`: a text, a number or a boolean. It is written as a quoted literal and compared in the column's type without being rounded to it: `price <= 99.5` on a column of whole numbers does not include 100, and `day >= "2024-01-02 12:00:00"` on a DATE column does not include 2 January. A FLOAT or DOUBLE column is compared with the nearest value it can hold. A number given as a number (`500`, not `"500"`) orders a column of text as numbers with `<`, `<=`, `>` and `>=`, and text that is no number meets none of them; `=` and `!=` compare its text. A number that is not whole is refused above 37 digits, and a whole number given as a number above 38.
 - `reference`: renders a quoted column identifier, for example comparing `owner_id` with another source column.
-- `null`: renders SQL `NULL`, normally paired with `IS` or `IS NOT`.
+- `null`: renders SQL `NULL`, for `IS` and `IS NOT`.
 
-Accepted operator names are `=`, `!=`, `<>`, `<`, `>`, `<=`, `>=`, `LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE`, `IN`, `NOT IN`, `IS`, `IS NOT`, `BETWEEN`, and `NOT BETWEEN`. The formatter still renders a single operand for each condition: there is no special list or two-endpoint operand renderer for IN/BETWEEN. Use OR conditions for membership and a `range` list for bounded intervals.
+Accepted operator names are `=`, `!=`, `<>`, `<`, `>`, `<=`, `>=`, `LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE`, `IN`, `NOT IN`, `IS`, and `IS NOT`. A condition has one operand. `IN` and `NOT IN` take a `reference` to a column that holds lists; use OR conditions for several values. `IS` and `IS NOT` take `null`. `BETWEEN` and `NOT BETWEEN` are refused: use a `range` list. They used to be accepted with one value and took the `AND` of the next condition for their own, so that condition was lost and the role saw the rows it was there to hide.
 
-Column names in predicates must match an ASCII letter or underscore followed by ASCII letters, digits, or underscores. Values escape single quotes and reject semicolons and SQL comment delimiters. ILIKE/NOT ILIKE value operands can also specify `escape`.
+A condition holds `operation`, `type` and `value`, with `escape` (one character) for the four LIKE operators, or a `range` alone. Anything else in it is refused, when the role is saved and when a role that was saved before is read: the read ends in a `PermissionError` that names the role. Such a part used to be left out without a word. `SUPERTABLE_RBAC_STRICT_FILTERS=false` leaves it out again, with a warning in the log at each read; the role may then see more rows than its filter says.
+
+Text is compared exactly, in the filters of roles and of shares: `tenant = "acme"` does not show the rows of `ACME`. This does not depend on how queries compare text (`SUPERTABLE_DUCKDB_TEXT_COLLATION`, see [Query engine](09_query_engine.md)). Use ILIKE, or `COLLATE NOCASE` in a share's filter, to compare without regard to case.
+
+Column names in predicates must match an ASCII letter or underscore followed by ASCII letters, digits, or underscores. Values escape single quotes and reject semicolons and SQL comment delimiters.
 
 `["*"]` is the explicit unrestricted filter. Malformed or empty elements in a configured filter fail validation, even beside a valid condition. Creating or updating a role validates its filter structure. A read binds the resulting predicate against the table and refuses an unusable stored policy.
 
@@ -168,7 +176,7 @@ The example assumes a trusted administrator is authorized to act as `superadmin`
 | Method | Result/behavior |
 | --- | --- |
 | `create_role(data, allow_reserved=False)` | Creates a UUID-hex role ID |
-| `update_role(role_id, data)` | Replaces supplied role type/table definition or name; returns the new content hash |
+| `update_role(role_id, data)` | Replaces supplied role type/table definition or name, and writes nothing else; returns the content hash |
 | `delete_role(role_id)` | Deletes a non-superadmin role and returns a boolean |
 | `get_role(role_id)` | Returns the role dictionary or `{}` |
 | `get_role_by_name(role_name)` | Returns the role dictionary or `{}` |
@@ -180,7 +188,7 @@ Create, update, and delete require `actor_role_name`; without it they raise `Per
 
 Preparation fills missing column/filter defaults, sorts and deduplicates explicit columns, and computes an MD5 content hash of the role type and tables. The UUID is the role identity; the hash changes when policy changes. Re-creating the same name with the same normalized content returns the existing ID. Reusing a name with different content raises `ValueError` and requires an update instead.
 
-`update_role(..., {"tables": ...})` replaces the table map rather than merging individual entries. Its supported policy fields are `role`, `tables`, and `role_name`; arbitrary fields such as `enabled` are not forwarded by this manager method. Catalog role updates contain additional low-level validation.
+`update_role(..., {"tables": ...})` replaces the table map rather than merging individual entries. Its supported policy fields are `role`, `tables`, and `role_name`; arbitrary fields such as `enabled` are not forwarded by this manager method. Catalog role updates contain additional low-level validation. An update that names no `tables` leaves the stored grants alone, so a rename that overlaps a revocation no longer writes the revoked grants back. The hash covers the type and the grants together: an update of either is published only over the role it was built from, is built again when the role changed meanwhile, and raises `RoleChangedError` (a `ValueError`) with nothing written after ten attempts. Two callers that both send a whole table map still replace each other's: the last one stands.
 
 ### Reserved defaults
 
@@ -221,6 +229,13 @@ All these mutations require an actor with RBAC permission; getters and lists hav
 
 Creating an existing username returns its current user ID without replacing its role assignments. `modify_user(..., {"roles": [...]})` replaces the complete role list and validates each ID. Adding a role validates that the role exists. The catalog's role deletion also removes assignments to that role.
 
+A user without roles has the role list `[]`. Releases up to 3.5.9 stored `{}` in the user's Redis document when the last role was taken away or the only role was deleted. The library reads both as an empty list, but a host that reads the documents itself may refuse `{}` and with it the whole user list. Constructing a `UserManager` for the lake mends the stored documents (`RedisCatalog.rbac_repair_role_lists()`). After an upgrade, run it once for each lake:
+
+```python
+for super_name in list_supers(organization, role_name="superadmin"):
+    UserManager(super_name=super_name, organization=organization)
+```
+
 Initialization creates a default `superuser` if the superadmin role exists and the default account is absent. `get_or_create_default_user()` returns or establishes that account. `delete_user()` refuses deletion when the stored username is `superuser`. `get_user_hash_by_name()` is a compatibility alias returning the user details dictionary, not a hash string.
 
 These records contain IDs, names, role assignments, and timestamps. Creating a user here does not issue credentials or authenticate a session.
@@ -258,7 +273,7 @@ DuckDB carries columns needed by the policy and omits filter-only columns from t
 
 A table payload's share `_row_filter` is combined with the role predicate using AND. Administrative READ bypass does not remove that separate share filter. The filter is admitted before it is used: it has to be a single SQL expression over the row, with no subquery and no function the read gate refuses, and a filter that is not text or is not admitted fails the read instead of being skipped or run; see [share predicates](10_data_reader.md#4-read-arrow-batches). Unusable configured role filters cause permission errors. Exceptions that escape the per-table deletion-control lookup cause a read error, including a Redis error from the catalog's leaf getter, which raises rather than returning `None`. The deletion vector and the share filter are taken from the snapshot the table's files were listed from, whether the leaf holds it inline or only its path.
 
-WRITE, CONTROL, and RBAC operations also consult the root's `read_only` flag. A true flag blocks those operations for replicas, read-only clones, or locked roots. Table mutations also refuse roots that redirect reads to a live replica source. READ and META use their own access checks. The guard propagates explicit permission failures, refuses unexpected lookup failures, but currently returns without a read-only decision on a Redis-specific `RedisError` from `get_root()`, relying on the role lookup that follows to fail as well. This check alone is therefore not a guarantee of immutability during Redis failures.
+WRITE, CONTROL, and RBAC operations also consult the root's `read_only` flag. A true flag blocks those operations for replicas, read-only clones, or locked roots. Table mutations also refuse roots that redirect reads to a live replica source. READ and META use their own access checks. A flag that cannot be read refuses the operation. When Redis does not answer, the error is a `redis.ConnectionError`, `redis.TimeoutError`, or `redis.RedisError` that says so, and the call can be repeated; a root document that is malformed, that is held in another type of key, or that the Redis user may not read is a `PermissionError`. The flag is read again by the script that publishes a snapshot, so a write or a compaction that was let in before the flag was set, and waited for the lock or built its files since, is refused at its commit with `PermissionError` and publishes nothing. The files it wrote stay unreferenced; the flag does not stop uploads that are under way.
 
 `check_write_access` makes the guard's decision and the role's on one read of Redis. `RedisCatalog.rbac_access_read()` reads, in one Lua script, the root's text, whether the role store's meta key exists, the superadmin ids listed, and the document of the role the name stands for; `RoleManager.read_for_access_check()` hands the root and the role over when the role store is initialised (the meta key is there and a superadmin is listed, with no empty id beside it), which is when constructing a `RoleManager` would only look and change nothing. The checks made on them are the ones the separate reads lead to, in the same order: the read-only flag first (an unreadable root document refuses the write), then the role's existence and `enabled` field, its type's `WRITE` permission, and the table grant. Nothing is remembered between two checks: a role changed, disabled or deleted decides the next write.
 
@@ -270,13 +285,19 @@ A query's check, `restrict_read_access`, reads its role the same way: the same s
 
 The other checks (`check_control_access`, `check_rbac_access`, `check_meta_access`, `check_create_access`, and `resolve_role_access_context` with the helpers built on it) read as they did.
 
-Table column and row rules are applied by the read path. The WRITE and CONTROL access helpers check role type and table membership; they do not enforce those read predicates on incoming writes.
+Table column and row rules are applied by the read path. A row filter is compared with a value as its file stores it, also where the table's files hold the column as several types; see [Query engine](09_query_engine.md#how-a-column-of-several-types-is-read). The WRITE and CONTROL access helpers check role type and table membership; they do not enforce those read predicates on incoming writes.
 
 Role/user mutations attempt to emit audit events when the audit package is available. Audit errors are caught and do not roll back an otherwise successful mutation.
+
+### Names of hidden columns
+
+A query that names a column its role may not see is refused, also when the name is written without its table and another table of the query has a column of that name: in `SELECT o.id FROM orders o WHERE o.customer_id IN (SELECT c.id FROM customers c WHERE status = 'active')`, a role without `customers.status` was answered with `orders.status`. A bare name is refused when the SELECT it stands in reads a table that hides a column of that name, and neither an alias of that SELECT nor another relation in its FROM gives the name. (An alias gives no name to a JOIN's ON, and in the select list none to what stands before it.) The right side of a SEMI or ANTI JOIN gives names to the join's condition only, and what a PIVOT reads gives them to the PIVOT only. `c.status` is refused as well when a table further out is also called `c`. Write the table's name before the column when another table's is meant. Spark is not sent such a query either. `SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES=false` lets the other table answer, as before.
 
 ## 7. Boundaries to account for in applications
 
 A linked share narrows a read by a row filter (`_row_filter`) and a list of the columns that may be read (`_allowed_columns`), both taken from the snapshot the read takes its files from: the catalog entry's payload when it holds the snapshot, the snapshot file the entry names otherwise. The column list is a mask like a role's (`["*"]` is every column, an empty list none; beside a role's own list the columns both allow are left); nothing on the read path used to look at it. Written on the entry itself, or in a payload that holds no snapshot, neither can be applied, and the read is refused; such a read used to return the whole table.
+
+A linked share is read only. A write, a compaction, a mirror and an export work on whole files, which hold the rows and columns the share hides, and would copy them into this SuperTable; each is refused with `PermissionError`. Dropping the share stays possible. `SUPERTABLE_LINKED_SHARE_WRITES=true` allows them again.
 
 `SELECT *` under a role's column list follows the stored order of the role's permitted columns. EXPLAIN commands require every referenced table to have no effective row filter, column mask or deletion vector.
 

@@ -234,6 +234,25 @@ def test_files_join_the_first_group_they_agree_with():
     assert groups_that_may_be_merged(["b", "a"], kinds) == [["b"], ["a"]]
 
 
+@pytest.mark.parametrize("empty, stacked", [
+    (pl.Int64, True), (pl.Int32, False), (pl.Decimal(10, 2), False), (pl.Float64, True), (pl.Utf8, True),
+    (pl.Date, True), (pl.Time, True), (pl.Boolean, True),
+], ids=str)
+def test_a_file_whose_column_has_no_value_is_grouped_as_it_is_merged(tmp_path, empty, stacked):
+    """Grouped with files it is not stacked with, it was read by every merge
+    of theirs, and counted towards it."""
+    table = _Table(tmp_path, [pl.DataFrame({"v": pl.Series([None], dtype=empty)}), pl.DataFrame({"v": [1]}),
+                              pl.DataFrame({"v": [2]})])
+
+    assert len(groups_that_may_be_merged(table.files, table.kinds())) == (1 if stacked else 2)
+    assert table.kinds() == kinds_for_merging(None, table.files, footers=table.footers)
+    chunk = processing._MergeChunk()
+    for name in table.files[:2]:
+        frame = pl.read_parquet(name)
+        assert chunk.takes(frame) == (stacked or not chunk.files)
+        chunk.add(name, frame, 0)
+
+
 def test_the_small_files_of_a_table_as_groups(tmp_path):
     frames = [_of(1, *WHOLE), _of(2, *FRACTION), _of(3, *WHOLE), _of(4, *TEXT), _of(5, *FRACTION)]
     table = _Table(tmp_path, frames)

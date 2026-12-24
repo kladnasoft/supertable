@@ -106,7 +106,8 @@ def test_filtering_a_derived_expression_uses_its_projected_value(lake, expr, exp
     ("WHERE f<3.0", [(1,)]),
     ("JOIN (SELECT 3.0 AS cutoff) c ON f>=cutoff", [(2,)]),
 ])
-def test_bounds_that_leave_out_nan_cannot_decide_the_answer(lake, predicate, want):
+def test_bounds_that_leave_out_nan_cannot_decide_the_answer(
+        lake, predicate, want, every_frame_is_taken_as_it_is):
     DataWriter(lake, ORG).write(ADMIN, "floats", pl.DataFrame({"id": [1, 2], "f": [2.5, float("nan")]}), [])
     resource = RedisCatalog().get_leaf(ORG, lake, "floats")["payload"]["resources"][0]
     path = Path(get_app_home()) / resource["file"]

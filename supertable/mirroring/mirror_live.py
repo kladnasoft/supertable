@@ -47,6 +47,7 @@ import polars
 
 from supertable.config.defaults import logger
 from supertable.mirroring.mirror_common import put_whole, sha256_object
+from supertable.storage.local_storage import LocalStorage
 from supertable.storage.storage_interface import ask_before_change
 
 #: The folder, beside a table's ``data``, of the files made for its mirrors.
@@ -275,6 +276,17 @@ def live_snapshot(super_table, table_name: str, simple_snapshot: Dict[str, Any],
                     out.append(resource)
                     continue
         found = made.get(state)
+        if found is not None and not verified and isinstance(storage, LocalStorage):
+            # A file on a disk can be the beginning of one: its write was cut
+            # off (a full disk, a killed process) after the name was there.
+            # The name says how long it is.  An object store has an object
+            # whole or not at all, and is not asked.
+            try:
+                if storage.size(found[0]) != found[2]:
+                    logger.warning(f"[mirror] {found[0]} is not whole and is made again")
+                    found = None
+            except FileNotFoundError:
+                found = None
         if found is not None and verified:
             live_path, _, _ = found
             match = _VERIFIED_NAME.match(os.path.basename(live_path))
@@ -333,15 +345,10 @@ def forget_live_files(super_table, table_name: str) -> int:
     return len({entry[0] for entry in made.values()})
 
 
-def _make(processing, storage, directory: str, state: str, path: str, resource: Dict[str, Any],
-          named: Optional[polars.DataFrame], elsewhere: polars.DataFrame,
-          rowid_col: str, footers: Optional[Dict[str, Any]] = None,
-          *, verified: bool = False, ranges=None, range_key=None,
-          global_state=None) -> Tuple[str, Optional[Tuple[str, int, int]]]:
-    """Return the state and the live file, or the state and ``None`` for an untouched file."""
+def read_whole(processing, storage, path: str, size: int) -> polars.DataFrame:
+    """Every row and column of the table's file at *path*; raises when it cannot be read."""
     try:
-        frame = processing._read_parquet_safe(
-            path, file_size=int(resource.get("file_size") or 0), must_exist=True)
+        frame = processing._read_parquet_safe(path, file_size=size, must_exist=True)
     except processing.SnapshotFileMissing:
         raise
     except Exception as first:
@@ -359,6 +366,16 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
         logger.warning(f"[mirror] {path} was read by the engine's own reader after: {first}")
     if frame is None:                                  # pragma: no cover - must_exist raises
         raise RuntimeError(f"{path}: named by the table's snapshot and could not be read")
+    return frame
+
+
+def _make(processing, storage, directory: str, state: str, path: str, resource: Dict[str, Any],
+          named: Optional[polars.DataFrame], elsewhere: polars.DataFrame,
+          rowid_col: str, footers: Optional[Dict[str, Any]] = None,
+          *, verified: bool = False, ranges=None, range_key=None,
+          global_state=None) -> Tuple[str, Optional[Tuple[str, int, int]]]:
+    """Return the state and the live file, or the state and ``None`` for an untouched file."""
+    frame = read_whole(processing, storage, path, int(resource.get("file_size") or 0))
     if range_key is not None:
         # Use the system column read by this mirror, not a file name in the
         # older vector. These bounds describe an immutable data file.
@@ -401,10 +418,8 @@ def _make(processing, storage, directory: str, state: str, path: str, resource: 
     name = f"{state}{fallback}_r{live.height}_s{len(data)}_{suffix}"
     live_path = os.path.join(directory, name)
     storage.makedirs(directory)
-    if verified:
-        put_whole(storage, live_path, data)
-    else:
-        storage.write_bytes(live_path, data)
+    # Whole or not at all: the name says it is whole, and later mirrors go by it.
+    put_whole(storage, live_path, data)
     if footers is not None and data:
         try:
             import pyarrow.parquet as pq

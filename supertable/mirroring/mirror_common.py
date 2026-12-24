@@ -70,11 +70,14 @@ def copy_name(source: str) -> str:
 
 class Wanted(NamedTuple):
     """A file a mirror is to hold.  ``rows`` is -1 when the snapshot does not
-    give the file's row count."""
+    give the file's row count.  ``cast``: the columns the copy has in another
+    type than the file, and which (``mirror_cast``, which writes that copy);
+    ``size`` is then the copy's."""
     source: str
     size: int
     rows: int
     resource: Dict[str, Any]
+    cast: Optional[Dict[str, str]] = None
 
 
 def _rows(resource: Dict[str, Any]) -> int:
@@ -367,7 +370,11 @@ def tidy_copies(storage, directory: str, holds: Dict[str, Any], files: Dict[str,
         if file is not None:
             ask_before_change()
             try:
-                put_back = bool(copy(storage, file.source, os.path.join(directory, name)))
+                if file.cast:
+                    from supertable.mirroring.mirror_cast import copy_again
+                    put_back = copy_again(storage, file, os.path.join(directory, name))
+                else:
+                    put_back = bool(copy(storage, file.source, os.path.join(directory, name)))
             except Exception as e:
                 logger.warning(f"{said} {name}: {e}")
         logger.warning(

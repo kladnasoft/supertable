@@ -3,8 +3,8 @@
 Audit event query interface.
 
 Provides a unified query API that automatically routes to Redis Streams
-(hot tier, last 24h) or Parquet files (warm tier, historical) based
-on the requested time range.
+(hot tier, the newest events) or Parquet files (warm tier, all events) based
+on the requested time range and on how far back the stream reaches.
 
 Also provides chain integrity verification: replays the SHA-256 chain
 from Parquet batch files for a given day and compares against the stored
@@ -14,9 +14,11 @@ Compliance: DORA Art. 12 (record keeping), SOC 2 CC7.3 (forensic integrity).
 """
 from __future__ import annotations
 
+import heapq
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, Iterable, List, Optional
 
 from supertable.audit.chain import (
     GENESIS_HASH,
@@ -28,6 +30,60 @@ from supertable.audit.chain import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_DAY_MS = 24 * 3600 * 1000
+# Allowed difference between the clock of the Redis server and a writer's.
+_CLOCK_MARGIN_MS = 5 * 60 * 1000
+# An event is recorded after it happened: normally some 50 ms later, more when
+# a sink is slow or the queue is long. Entries of the stream are looked at up
+# to this long after the end of the asked range,
+_REDIS_DELAY_MS = 15 * 60 * 1000
+# and files of the next day up to this long after it.
+_PARQUET_DELAY_MS = 6 * 3600 * 1000
+_REDIS_PAGE_MAX = 10_000
+# A longer range is read from the list of the days that exist.
+_MAX_DAYS_ASKED_ONE_BY_ONE = 62
+
+
+class AuditEvents(list):
+    """The events of a query, newest first.
+
+    ``truncated`` is True when the asked range may hold more events than the
+    list, and ``reasons`` says why.
+    """
+
+    def __init__(self, events: Iterable[Dict[str, Any]] = (), reasons: Iterable[str] = ()):
+        super().__init__(events)
+        self.reasons: List[str] = list(dict.fromkeys(reasons))
+        # Set by the Redis reader when it read the whole range: when the
+        # oldest event of the stream was recorded (None: the stream is empty).
+        self.stream_start_ms: Optional[int] = None
+
+    @property
+    def truncated(self) -> bool:
+        return bool(self.reasons)
+
+
+def _limit_reason(limit: int) -> str:
+    return f"more than {limit} events may match (limit={limit})"
+
+
+def _event_ms(event: Dict[str, Any]) -> int:
+    try:
+        return int(event.get("timestamp_ms", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _newest_are_found(matched: List[Dict[str, Any]], limit: int, unread_ms: int) -> bool:
+    """Whether *limit* events are found that are all newer than *unread_ms*,
+    the newest time an event not read yet can have. Events are recorded in
+    another order than they happened, so the first *limit* found need not be
+    the newest ones."""
+    if len(matched) < limit:
+        return False
+    return heapq.nlargest(limit, map(_event_ms, matched))[-1] >= unread_ms
 
 
 # ---------------------------------------------------------------------------
@@ -106,27 +162,34 @@ def _query_redis(
     end_ms: Optional[int],
     limit: int,
     filters: Optional[Dict[str, Any]] = None,
-) -> List[Dict[str, Any]]:
-    """Read filtered Redis pages without treating the first raw page as a limit."""
-    from supertable.redis_infra import redis_client
-    from supertable.audit.writer_redis import RedisAuditWriter
+) -> "AuditEvents":
+    """Read filtered Redis pages, newest first, until the newest *limit*
+    matches are found or the range is read.
+
+    The ID of an entry is the time it was recorded, which is later than the
+    event. The range is read with a margin at both ends, and the events are
+    then judged by their own time.
+    """
+    from supertable.audit.writer_redis import RedisAuditWriter, audit_redis
 
     if limit <= 0:
-        return []
-    writer = RedisAuditWriter(redis_client, organization, "", maxlen=0)
+        return AuditEvents()
+    writer = RedisAuditWriter(audit_redis(), organization, "", maxlen=0)
     filters = dict(filters or {"limit": limit})
+    # A little more than asked: often the only page. Then larger ones, so that
+    # a rare event does not take a round trip for every few entries.
+    page_size = min(limit + 200, _REDIS_PAGE_MAX)
     matched: List[Dict[str, Any]] = []
     seen_ids = set()
     before_id = None
-    while len(matched) < limit:
+    exhausted = False
+    while not exhausted:
         page = writer.query(
-            start_ms=start_ms,
-            end_ms=end_ms,
-            count=limit,
+            start_ms=max(1, start_ms - _CLOCK_MARGIN_MS) if start_ms else None,
+            end_ms=end_ms + _REDIS_DELAY_MS if end_ms else None,
+            count=page_size,
             before_id=before_id,
         )
-        if not page:
-            break
         unique = []
         for event in page:
             event_id = event.get("event_id", "")
@@ -135,20 +198,46 @@ def _query_redis(
             if event_id:
                 seen_ids.add(event_id)
             unique.append(event)
-        page_filters = dict(filters)
-        page_filters["limit"] = limit - len(matched)
-        matched.extend(_apply_filters(unique, **page_filters))
-        if len(matched) >= limit or len(page) < limit:
+        matched.extend(_apply_filters(unique, **{**filters, "limit": len(unique)}))
+        if len(page) < page_size:
+            exhausted = True
             break
-        before_id = _previous_stream_id(page[-1].get("_stream_id", ""))
-        if before_id is None:
+        last_id = page[-1].get("_stream_id", "")
+        before_id = _previous_stream_id(last_id)
+        exhausted = before_id is None
+        if _newest_are_found(matched, limit, int(last_id.split("-", 1)[0]) + 5_000):
             break
-    return _apply_filters(matched, **filters)
+        page_size = min(max(limit, 1_000), _REDIS_PAGE_MAX)
+
+    more = len(matched) > limit or not exhausted
+    events = AuditEvents(
+        _apply_filters(matched, **filters), [_limit_reason(limit)] if more else [],
+    )
+    if exhausted:
+        # Asked last: whatever the stream lost while it was read is older.
+        events.stream_start_ms = writer.oldest_entry_ms()
+    return events
 
 
 # ---------------------------------------------------------------------------
 # Parquet (warm tier) query
 # ---------------------------------------------------------------------------
+
+def _day(at_ms: int) -> date:
+    return datetime.fromtimestamp(at_ms / 1000, tz=timezone.utc).date()
+
+
+def _days_newest_first(writer, organization: str, first: Optional[date], last: date) -> Iterable[date]:
+    if first is not None and (last - first).days <= _MAX_DAYS_ASKED_ONE_BY_ONE:
+        return [last - timedelta(days=back) for back in range((last - first).days + 1)]
+    from supertable.audit.retention import _parse_partition_date
+
+    stored = {_parse_partition_date(path) for path in writer.list_partitions(organization)}
+    days = {found.date() for found in stored if found is not None}
+    return sorted(
+        (day for day in days if day <= last and (first is None or day >= first)), reverse=True,
+    )
+
 
 def _query_parquet(
     organization: str,
@@ -156,34 +245,41 @@ def _query_parquet(
     end_ms: Optional[int],
     limit: int,
     filters: Optional[Dict[str, Any]] = None,
-) -> List[Dict[str, Any]]:
-    """Stream newest-first Parquet batches until the filtered limit is met."""
-    from datetime import datetime, timedelta, timezone
-    from supertable.audit.writer_parquet import ParquetAuditWriter
+    written_to_ms: Optional[int] = None,
+) -> "AuditEvents":
+    """Read Parquet batches, newest first, until the newest *limit* matches
+    are found or the range is read.
+
+    A batch lies in the folder of the day it was written, so the first hours
+    of the day after the range belong to it as well. ``written_to_ms`` leaves
+    out newer files (the caller has their events from Redis).
+    """
+    from supertable.audit.writer_parquet import ParquetAuditWriter, written_at_ms
 
     if limit <= 0:
-        return []
+        return AuditEvents()
     writer = ParquetAuditWriter()
-    now_ms = int(time.time() * 1000)
-    eff_start_ms = start_ms if start_ms else 0
-    eff_end_ms = end_ms if end_ms else now_ms
-    start_dt = datetime.fromtimestamp(eff_start_ms / 1000, tz=timezone.utc)
-    end_dt = datetime.fromtimestamp(eff_end_ms / 1000, tz=timezone.utc)
+    # Nothing is written in the future, but for the clocks of other hosts.
+    newest_ms = int(time.time() * 1000) + 3600 * 1000
+    end = min(end_ms, newest_ms) if end_ms else newest_ms
+    late_ms = min(end + _PARQUET_DELAY_MS, newest_ms)
+    if written_to_ms is not None:
+        late_ms = min(late_ms, written_to_ms)
+    first_day = _day(start_ms) if start_ms else None
 
     matched: List[Dict[str, Any]] = []
     seen_ids = set()
-    start_date = start_dt.date()
-    end_date = min(end_dt.date(), start_date + timedelta(days=366))
     filters = dict(filters or {"limit": limit})
-    current_date = end_date
-
-    while current_date >= start_date and len(matched) < limit:
+    stopped = False
+    for day in _days_newest_first(writer, organization, first_day, _day(late_ms)):
         batches = writer.iter_batch_events(
             organization,
-            year=current_date.year,
-            month=current_date.month,
-            day=current_date.day,
+            year=day.year,
+            month=day.month,
+            day=day.day,
             reverse=True,
+            written_from_ms=start_ms - _CLOCK_MARGIN_MS if start_ms else None,
+            written_to_ms=late_ms if day > _day(end) else written_to_ms,
         )
         for batch in batches:
             unique = []
@@ -194,14 +290,17 @@ def _query_parquet(
                 if event_id:
                     seen_ids.add(event_id)
                 unique.append(event)
-            batch_filters = dict(filters)
-            batch_filters["limit"] = limit - len(matched)
-            matched.extend(_apply_filters(unique, **batch_filters))
-            if len(matched) >= limit:
+            matched.extend(_apply_filters(unique, **{**filters, "limit": len(unique)}))
+            written = written_at_ms(batch.get("file_path", ""))
+            unread_ms = 0 if written is None else written + 1_000
+            if _newest_are_found(matched, limit, unread_ms):
+                stopped = True
                 break
-        current_date -= timedelta(days=1)
+        if stopped:
+            break
 
-    return _apply_filters(matched, **filters)
+    more = stopped or len(matched) > limit
+    return AuditEvents(_apply_filters(matched, **filters), [_limit_reason(limit)] if more else [])
 
 
 # ---------------------------------------------------------------------------
@@ -223,23 +322,29 @@ def query_audit_log(
     correlation_id: Optional[str] = None,
     limit: int = 500,
     source: str = "auto",
-) -> List[Dict[str, Any]]:
-    """Query audit events with filters.
+) -> "AuditEvents":
+    """Query audit events with filters; returns the newest *limit* matches.
+
+    The result is a list. Its ``truncated`` attribute is True when the range
+    may hold more events than it returns, and ``reasons`` says why.
 
     source="auto" (default):
-      - If the query range falls entirely within the last 24h, queries
-        Redis only (fast path).
-      - If the range extends beyond 24h, queries Parquet for the
-        historical portion and Redis for the recent portion, then
-        merges the results.
+      - The newest events are read from Redis, and those recorded before the
+        oldest entry of the stream from Parquet. For a range that begins more
+        than 24 h ago, the part before that is always read from Parquet.
+      - Without start_ms only Redis is asked, unless end_ms lies more than
+        24 h back; the result is then marked as truncated.
+      - An event that could not be stored in Redis in the last 24 h, because
+        Redis was unreachable, is only found by the sources below.
+    source="all": reads the whole range from both tiers. The compliance
+      exports use it.
     source="redis": queries Redis only (hot tier).
     source="parquet": queries Parquet only (warm tier).
     """
     if not organization or limit <= 0:
-        return []
+        return AuditEvents()
 
-    now_ms = int(time.time() * 1000)
-    cutoff_24h = now_ms - (24 * 3600 * 1000)
+    cutoff_24h = int(time.time() * 1000) - _DAY_MS
 
     filter_kwargs = dict(
         category=category,
@@ -255,51 +360,96 @@ def query_audit_log(
         limit=limit,
     )
 
-    results: List[Dict[str, Any]] = []
-
     if source == "redis":
-        results = _query_redis(organization, start_ms, end_ms, limit, filter_kwargs)
-        return _apply_filters(results, **filter_kwargs)
+        events = _query_redis(organization, start_ms, end_ms, limit, filter_kwargs)
+        if not events.truncated and not _stream_reaches(events, start_ms):
+            events.reasons.append(_stream_reason(events))
+        return events
 
     if source == "parquet":
-        results = _query_parquet(organization, start_ms, end_ms, limit, filter_kwargs)
-        return _apply_filters(results, **filter_kwargs)
+        return _query_parquet(organization, start_ms, end_ms, limit, filter_kwargs)
 
-    # source == "auto"
-    query_is_recent = (start_ms is None or start_ms >= cutoff_24h)
-
-    if query_is_recent:
-        # Everything falls within the Redis hot tier
-        results = _query_redis(organization, start_ms, end_ms, limit, filter_kwargs)
-        return _apply_filters(results, **filter_kwargs)
-
-    # Read each tier up to the filtered limit so older Parquet matches cannot
-    # crowd newer Redis matches out before the final newest-first merge.
-    parquet_events = _query_parquet(
-        organization, start_ms, cutoff_24h, limit, filter_kwargs,
-    )
-    redis_events: List[Dict[str, Any]] = []
-    eff_end = end_ms if end_ms else now_ms
-    if eff_end > cutoff_24h:
-        redis_events = _query_redis(
-            organization, cutoff_24h, end_ms, limit, filter_kwargs,
+    if source == "all":
+        # No upper bound for the stream: an event recorded late is judged by
+        # its own time like any other.
+        return _merge(
+            _query_redis(organization, start_ms, None, limit, filter_kwargs),
+            _query_parquet(organization, start_ms, end_ms, limit, filter_kwargs),
+            filter_kwargs,
         )
 
-    combined = redis_events + parquet_events
+    # source == "auto"
+    ends_before_24h = bool(end_ms) and end_ms <= cutoff_24h
+    if start_ms and ends_before_24h:
+        return _query_parquet(organization, start_ms, end_ms, limit, filter_kwargs)
 
-    # Deduplicate by event_id (a batch may appear in both tiers
-    # if it was written right around the 24h boundary)
+    redis_start = max(start_ms, cutoff_24h) if start_ms else None
+    redis_events = _query_redis(organization, redis_start, end_ms, limit, filter_kwargs)
+    if len(redis_events) >= limit:
+        # What only Parquet holds is older than these.
+        return AuditEvents(redis_events, [_limit_reason(limit)])
+
+    reaches = _stream_reaches(redis_events, redis_start)
+    if reaches and start_ms and start_ms >= cutoff_24h:
+        return redis_events
+    if not start_ms and not ends_before_24h:
+        redis_events.reasons.append(_stream_reason(redis_events))
+        return redis_events
+
+    if reaches:
+        parquet_events = _query_parquet(
+            organization, start_ms, cutoff_24h, limit, filter_kwargs,
+        )
+    else:
+        stream_start = getattr(redis_events, "stream_start_ms", None)
+        written_to = None
+        if stream_start is not None:
+            written_to = stream_start + _CLOCK_MARGIN_MS
+            if start_ms and start_ms < cutoff_24h:
+                written_to = max(written_to, (cutoff_24h // _DAY_MS + 1) * _DAY_MS)
+        parquet_events = _query_parquet(
+            organization, start_ms, end_ms, limit, filter_kwargs, written_to,
+        )
+    return _merge(redis_events, parquet_events, filter_kwargs)
+
+
+def _stream_reaches(events: List[Dict[str, Any]], start_ms: Optional[int]) -> bool:
+    """Whether the stream still holds everything recorded since *start_ms*."""
+    stream_start = getattr(events, "stream_start_ms", None)
+    return bool(start_ms) and stream_start is not None and (
+        stream_start + _CLOCK_MARGIN_MS <= start_ms
+    )
+
+
+def _stream_reason(events: List[Dict[str, Any]]) -> str:
+    stream_start = getattr(events, "stream_start_ms", None)
+    if stream_start is None:
+        return "the Redis stream is empty; events may be in Parquet"
+    begins = datetime.fromtimestamp(stream_start / 1000, tz=timezone.utc).isoformat()
+    return f"only the Redis stream was read, which begins at {begins}; older events are in Parquet"
+
+
+def _merge(
+    redis_events: List[Dict[str, Any]],
+    parquet_events: List[Dict[str, Any]],
+    filters: Dict[str, Any],
+) -> "AuditEvents":
+    """Both tiers' events once each (most events are in both), newest first."""
     seen_ids: set = set()
-    deduped: List[Dict[str, Any]] = []
-    for event in combined:
-        eid = event.get("event_id", "")
-        if eid and eid in seen_ids:
+    merged: List[Dict[str, Any]] = []
+    for event in list(redis_events) + list(parquet_events):
+        event_id = event.get("event_id", "")
+        if event_id and event_id in seen_ids:
             continue
-        if eid:
-            seen_ids.add(eid)
-        deduped.append(event)
-
-    return _apply_filters(deduped, **filter_kwargs)
+        if event_id:
+            seen_ids.add(event_id)
+        merged.append(event)
+    reasons = [
+        *getattr(redis_events, "reasons", []), *getattr(parquet_events, "reasons", []),
+    ]
+    if len(merged) > filters["limit"]:
+        reasons.append(_limit_reason(filters["limit"]))
+    return AuditEvents(_apply_filters(merged, **filters), reasons)
 
 
 # ---------------------------------------------------------------------------

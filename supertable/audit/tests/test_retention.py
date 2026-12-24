@@ -79,14 +79,23 @@ def _make_redis_client(get_value: object | None = None) -> MagicMock:
     return client
 
 
+def _use_redis(monkeypatch: pytest.MonkeyPatch, client: object) -> None:
+    """Give the audit package *client* as its Redis (or raise it)."""
+    def audit_redis():
+        if isinstance(client, Exception):
+            raise client
+        return client
+
+    monkeypatch.setattr("supertable.audit.writer_redis.audit_redis", audit_redis)
+
+
 class TestIsLegalHoldActive:
     @pytest.mark.parametrize("redis_value", [b"1", "1", b"true", "yes", b"YES"])
     def test_redis_truthy(
         self, monkeypatch: pytest.MonkeyPatch, redis_value: object
     ) -> None:
         fake_client = _make_redis_client(get_value=redis_value)
-        fake_module = SimpleNamespace(redis_client=fake_client)
-        monkeypatch.setitem(__import__("sys").modules, "supertable.redis_infra", fake_module)
+        _use_redis(monkeypatch, fake_client)
         assert retention.is_legal_hold_active("acme") is True
 
     @pytest.mark.parametrize("redis_value", [b"0", "false", b"no"])
@@ -94,20 +103,14 @@ class TestIsLegalHoldActive:
         self, monkeypatch: pytest.MonkeyPatch, redis_value: object
     ) -> None:
         fake_client = _make_redis_client(get_value=redis_value)
-        fake_module = SimpleNamespace(redis_client=fake_client)
-        monkeypatch.setitem(__import__("sys").modules, "supertable.redis_infra", fake_module)
+        _use_redis(monkeypatch, fake_client)
         assert retention.is_legal_hold_active("acme") is False
 
     def test_falls_back_to_settings_when_redis_returns_none(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         fake_client = _make_redis_client(get_value=None)
-        fake_server_common = SimpleNamespace(redis_client=fake_client)
-        monkeypatch.setitem(
-            __import__("sys").modules,
-            "supertable.redis_infra",
-            fake_server_common,
-        )
+        _use_redis(monkeypatch, fake_client)
 
         import supertable.config.settings as settings_module
         monkeypatch.setattr(
@@ -121,15 +124,7 @@ class TestIsLegalHoldActive:
     def test_fail_safe_when_everything_fails(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Build a fake server_common module whose .redis_client raises on access.
-        class BoomModule:
-            @property
-            def redis_client(self):
-                raise RuntimeError("redis unreachable")
-
-        monkeypatch.setitem(
-            __import__("sys").modules, "supertable.redis_infra", BoomModule()
-        )
+        _use_redis(monkeypatch, RuntimeError("redis unreachable"))
 
         # Make settings import fail by removing the attribute
         import supertable.config.settings as settings_module
@@ -157,8 +152,7 @@ class TestSetLegalHold:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         fake_client = _make_redis_client()
-        fake_module = SimpleNamespace(redis_client=fake_client)
-        monkeypatch.setitem(__import__("sys").modules, "supertable.redis_infra", fake_module)
+        _use_redis(monkeypatch, fake_client)
 
         # Stub out the audit emit chain so the test never touches the real logger.
         import supertable.audit as audit_pkg
@@ -183,8 +177,7 @@ class TestSetLegalHold:
     ) -> None:
         fake_client = MagicMock()
         fake_client.set.side_effect = RuntimeError("redis down")
-        fake_module = SimpleNamespace(redis_client=fake_client)
-        monkeypatch.setitem(__import__("sys").modules, "supertable.redis_infra", fake_module)
+        _use_redis(monkeypatch, fake_client)
 
         result = retention.set_legal_hold(False, organization="acme")
         assert result["ok"] is False

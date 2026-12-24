@@ -78,6 +78,10 @@ def test_spark_matches_golden(scenario, spark_cluster, sealed_manifest_ok):
         )
     except Exception as exc:  # noqa: BLE001 - classify fleet-unavailable vs real failure
         msg = str(exc)
+        if "This query was not sent to Spark" in msg:
+            # The contract is the same answer or none: what was not proven to
+            # answer alike is left to DuckDB (spark_proven_sql).
+            pytest.skip(msg[:200])
         if any(m.lower() in msg.lower() for m in _UNAVAILABLE_MARKERS):
             pytest.skip(f"Spark fleet unavailable ({type(exc).__name__}: {msg[:120]})")
         raise

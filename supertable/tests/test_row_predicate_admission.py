@@ -314,14 +314,16 @@ def _ids(con, view="v"):
 
 
 class TestWhatTheTextDidUnread:
-    """``create_rbac_view`` writes its ``where_clause`` into SQL as it is given.
-    These show what three kinds of text do there, and that none of the three
-    is admitted any more."""
+    """What three kinds of text do in SQL they are written into as they are,
+    and that none of the three is admitted.  The view reads its
+    ``where_clause`` too, and takes only one expression without a query in
+    it, so two of them are refused there as well."""
 
     def test_a_second_statement_ran(self, con):
         hostile = "1=1; CREATE TABLE planted AS SELECT 42 AS x"
-        create_rbac_view(con, "base", "v", RbacViewDef(["*"], hostile))
-        assert con.execute("SELECT x FROM planted").fetchall() == [(42,)]
+        with pytest.raises(ValueError):
+            create_rbac_view(con, "base", "v", RbacViewDef(["*"], hostile))
+        assert con.execute("SELECT 1 FROM duckdb_tables() WHERE table_name = 'planted'").fetchall() == []
         with pytest.raises(ValueError, match="not a single SQL expression"):
             admit_row_predicate(hostile)
 
@@ -336,8 +338,8 @@ class TestWhatTheTextDidUnread:
     def test_a_subquery_read_another_relation_on_the_connection(self, con):
         con.execute("CREATE TABLE another_tenant AS SELECT 2 AS id")
         hostile = "id IN (SELECT id FROM another_tenant)"
-        create_rbac_view(con, "base", "v", RbacViewDef(["*"], hostile))
-        assert _ids(con) == [2]
+        with pytest.raises(ValueError, match="cannot read a subquery"):
+            create_rbac_view(con, "base", "v", RbacViewDef(["*"], hostile))
         with pytest.raises(ValueError, match="subqueries are not permitted"):
             admit_row_predicate(hostile)
 

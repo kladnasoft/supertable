@@ -46,6 +46,7 @@ from supertable.audit.events import (
 )
 from supertable.audit.logger import (
     AuditDeliveryError,
+    AuditLoggerStopped,
     get_audit_logger,
     shutdown_all,
 )
@@ -138,9 +139,16 @@ def emit(
     )
 
     try:
-        audit_logger = get_audit_logger(organization)
-        audit_logger.emit(event)
-    except AuditDeliveryError:
+        try:
+            get_audit_logger(organization).emit(event)
+        except AuditLoggerStopped:
+            # Stopped between the two calls, by the eviction from the logger
+            # cache or a change of the configuration: ask for the current one.
+            get_audit_logger(organization).emit(event)
+    except AuditDeliveryError as e:
+        # The table writer and the role managers do not fail over an audit
+        # event and drop this exception, so the loss is logged here.
+        logger.error("[audit] event not recorded: %s — event: %s/%s", e, category, action)
         raise
     except Exception as e:
         logger.error("[audit] emit failed: %s — event: %s/%s", e, category, action)

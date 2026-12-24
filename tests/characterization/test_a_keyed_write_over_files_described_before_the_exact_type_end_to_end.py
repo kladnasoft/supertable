@@ -30,6 +30,10 @@ from supertable.simple_table import SimpleTable
 from supertable.super_table import SuperTable
 from tests.characterization.raw_files_oracle import ORG
 
+# The tables here hold files of several types, which a writer that compares
+# types no longer makes.
+pytestmark = pytest.mark.usefixtures("every_frame_is_taken_as_it_is")
+
 ROLE = "superadmin"
 T = "facts"
 NAIVE = [dt.datetime(2024, 1, 2), dt.datetime(2024, 1, 3), dt.datetime(2024, 1, 4)]

@@ -58,6 +58,7 @@ when an interruption arrives before ``acquire`` has returned it)::
 from __future__ import annotations
 
 import atexit
+import logging
 import time
 import threading
 import uuid
@@ -140,6 +141,22 @@ def _release_held_locks() -> None:
 atexit.register(_release_held_locks)
 
 
+# Refusals that end by themselves, a script that blocks Redis or a server that
+# is still coming up: the request is sent again, as after a lost connection.
+_PASSING_REFUSALS = ("BUSY ", "LOADING", "MASTERDOWN", "CLUSTERDOWN", "TRYAGAIN")
+
+
+def _is_refused(error: redis.RedisError) -> bool:
+    """Whether Redis itself turned the lock request down, for a reason that
+    asking again does not change: no memory left (OOM), a disk it cannot save
+    to (MISCONF), too few replicas (NOREPLICAS), a read-only server, missing
+    rights, a wrong or missing password.  A lost connection, a timeout and a
+    failover that Sentinel handles are no refusals."""
+    if isinstance(error, (redis.AuthenticationError, redis.exceptions.AuthorizationError)):
+        return True
+    return isinstance(error, redis.ResponseError) and not str(error).startswith(_PASSING_REFUSALS)
+
+
 class _RetriedToken(str):
     """The original caller can still stop renewal if interrupted before return."""
     requested: str
@@ -199,8 +216,14 @@ class RedisLocking:
         Attempt to acquire a lock on *key* using SET NX EX.
 
         Retries with ``retry_interval`` sleep until ``timeout_s`` elapses.
-        Returns a unique token (``str``) on success, or ``None`` on timeout.
+        Returns a unique token (``str``) on success, or ``None`` when somebody
+        else held the lock until the timeout.
         The token **must** be passed to :meth:`release` or :meth:`extend`.
+
+        Raises when nobody can be said to hold it: the error of Redis at once
+        when Redis refuses the request (see ``_is_refused``), and
+        ``TimeoutError``, with the last error as its cause, when the timeout
+        ends without an answer.
 
         A background heartbeat automatically extends the lock at half-TTL
         while it is held.  The ``ttl_s`` controls crash recovery time only.
@@ -210,11 +233,13 @@ class RedisLocking:
         ttl = max(1, int(ttl_s))
         ttl_ms = ttl * 1000
         deadline = time.time() + max(1, int(timeout_s))
+        unanswered: Optional[redis.RedisError] = None
         try:
             while time.time() < deadline:
                 try:
                     ok = (self.r.set(key, token, nx=True, ex=ttl) if try_acquire is None
                           else try_acquire(token, ttl))
+                    unanswered = None
                     if ok:
                         with self._held_lock:
                             self._held[key] = (token, ttl_ms)
@@ -228,13 +253,23 @@ class RedisLocking:
                                 self._start_heartbeat()
                         return token
                 except redis.RedisError as e:
-                    logger.debug(f"[redis-lock] acquire error on {key}: {e}")
+                    if _is_refused(e):
+                        logger.error(f"[redis-lock] Redis refused the lock {key}: {e}")
+                        raise
+                    logger.log(
+                        logging.WARNING if unanswered is None else logging.DEBUG,
+                        f"[redis-lock] no answer to the request for the lock {key}, trying again: {e}")
+                    unanswered = e
                     if try_acquire is not None:
                         # A delayed acquisition must not restore a later
                         # writer lease after it was given up or dropped.
                         token = _RetriedToken(uuid.uuid4().hex)
                         token.requested = requested
                 time.sleep(retry_interval)
+            if unanswered is not None:
+                raise TimeoutError(
+                    f"Could not acquire the lock {key}: Redis did not answer ({unanswered})"
+                ) from unanswered
         except BaseException:
             # Redis may have accepted the SET before the caller got its token.
             try:

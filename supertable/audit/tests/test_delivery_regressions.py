@@ -249,8 +249,7 @@ def test_redis_filtering_scans_past_nonmatching_raw_pages(monkeypatch):
         for index in range(6)
     )
     writer.write_batch(events)
-    import supertable.redis_infra as redis_infra
-    monkeypatch.setattr(redis_infra, "redis_client", client)
+    monkeypatch.setattr("supertable.audit.writer_redis.audit_redis", lambda: client)
 
     results = query_audit_log(
         "org", start_ms=1, category="wanted", limit=2, source="redis",
@@ -262,8 +261,7 @@ def test_redis_filtering_scans_past_nonmatching_raw_pages(monkeypatch):
 def test_redis_query_failure_is_not_an_empty_result(monkeypatch):
     client = MagicMock()
     client.xrevrange.side_effect = ConnectionError("Redis unavailable")
-    import supertable.redis_infra as redis_infra
-    monkeypatch.setattr(redis_infra, "redis_client", client)
+    monkeypatch.setattr("supertable.audit.writer_redis.audit_redis", lambda: client)
 
     with pytest.raises(ConnectionError, match="Redis unavailable"):
         query_audit_log("org", start_ms=1, limit=2, source="redis")

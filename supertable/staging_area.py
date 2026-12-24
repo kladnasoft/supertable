@@ -5,7 +5,7 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
@@ -40,6 +40,13 @@ def _resolve_super_name(super_table: Any) -> Optional[str]:
     return None
 
 
+#: The folder of a stage that holds one record per upload.
+_RECORDS = "_uploads"
+
+#: Records of files that are gone, which one upload clears away.
+_RECORDS_CLEARED = 100
+
+
 class Staging:
     """
     Staging implementation (supports TWO modes):
@@ -60,7 +67,15 @@ class Staging:
     -----
     - Physical layout:
         {org}/{super}/staging/{stage_name}/<files...>
+        {org}/{super}/staging/{stage_name}/_uploads/<written_at_ns>.json
         {org}/{super}/staging/{stage_name}_files.json   (flat index)
+
+      The index is one object that every upload writes again, from what it has
+      read. An upload that is held up between the two for longer than its lease
+      writes it without the uploads made meanwhile, and no store used here
+      refuses that. So each upload also writes a record of its own, which no
+      other upload touches, before it is acknowledged; a reader of the index
+      adds the uploads it finds only there, and so does the next upload.
 
     - Redis meta:
         supertable:{org}:lakes:{sup}:meta:staging:doc:{stage_name}:meta
@@ -156,6 +171,7 @@ class Staging:
             if self.storage.exists(files_index_path):
                 try:
                     data = self.storage.read_json(files_index_path) or []
+                    data = self._with_every_upload(stage_dir, data)[0]
                     files = [it.get("file") for it in data if isinstance(it, dict) and it.get("file")]
                 except Exception as e:
                     logger.warning(f"[staging] failed reading index {files_index_path}: {e}")
@@ -244,6 +260,65 @@ class Staging:
         if not self.storage.exists(self.files_index_path):
             self.storage.write_json(self.files_index_path, [])
 
+    def _with_every_upload(self, stage_dir: str, index: List[Any]) -> Tuple[List[Any], List[str]]:
+        """``(index, records)``: *index* with the uploads to the stage that it
+        lacks and whose file is there, and the records of uploads whose file is
+        gone. A file is taken out of a stage before its line in the index, and
+        nobody takes out its record."""
+        listed = {str(item.get("written_at_ns")) for item in index if isinstance(item, dict)}
+        lacking, gone, there = [], [], None
+        for path in self.storage.list_files(os.path.join(stage_dir, _RECORDS), "*.json"):
+            # "<written_at_ns>.json", or "<written_at_ns>-nested.json" when
+            # the name of the file has a folder in it.
+            written_at_ns, _, nested = os.path.basename(path)[:-len(".json")].partition("-")
+            if written_at_ns in listed:
+                continue
+            if not nested:
+                if there is None:
+                    there = {os.path.basename(name).rpartition("_")[2]
+                             for name in self.storage.list_files(stage_dir, "*.parquet")}
+                if f"{written_at_ns}.parquet" not in there:
+                    gone.append(path)
+                    continue
+            try:
+                record = self.storage.read_json(path)
+            except FileNotFoundError:
+                continue
+            if nested and not self.storage.exists(os.path.join(stage_dir, record["file"])):
+                gone.append(path)
+                continue
+            lacking.append(record)
+        if lacking:
+            index = sorted(index + lacking, key=lambda item: (
+                item.get("written_at_ns") or 0 if isinstance(item, dict) else 0))
+        return index, gone
+
+    def _take_back(self, file_name: str, record_path: str) -> None:
+        """After an upload that ended in an error, and may have written the
+        index: write it again with every other upload and without this one.
+
+        What the index was written over is only known from the records, and the
+        caller was told that the file is not staged."""
+        def _op():
+            if self.storage.exists(record_path):
+                self.storage.delete(record_path)
+            stored = self.storage.read_json(self.files_index_path) or []
+            index = [item for item in self._with_every_upload(self.stage_dir, stored)[0]
+                     if not (isinstance(item, dict) and item.get("file") == file_name)]
+            if index != stored:
+                self.storage.write_json(self.files_index_path, index)
+
+        for wait in (0.1, 0.4, 1.0, None):
+            try:
+                return self._with_lock(_op)
+            except Exception as error:
+                if wait is None or not isinstance(error, RuntimeError):
+                    logger.warning(
+                        f"[staging] {self.files_index_path} was not written again after the upload of "
+                        f"{file_name} failed; the next upload to the stage does it: {error}")
+                    return
+                time.sleep(wait)
+
     def save_as_parquet(self, *, role_name: str, arrow_table: pa.Table, base_file_name: str,
                         source: str = "upload", duration_ms: float = 0, pipe_name: str = "", pipe_id: str = "") -> str:
         self._require_stage_mode()
@@ -262,6 +337,8 @@ class Staging:
             table_name="*",
         )
 
+        written: List[str] = []
+
         def _op():
             ts_ns = time.time_ns()
             clean_name = base_file_name.rsplit(".parquet", 1)[0]
@@ -272,19 +349,38 @@ class Staging:
             self.storage.write_parquet(arrow_table, file_path)
             self._assert_stage_lock()
 
-            current_index = self.storage.read_json(self.files_index_path) or []
-            current_index.append(
-                {"file": file_name, "written_at_ns": ts_ns, "rows": arrow_table.num_rows,
-                 "source": source, "duration_ms": round(duration_ms) if duration_ms else None,
-                 "pipe_name": pipe_name or None, "pipe_id": pipe_id or None, "status": "ok"}
-            )
+            current_index, gone = self._with_every_upload(
+                self.stage_dir, self.storage.read_json(self.files_index_path) or [])
+            entry = {
+                "file": file_name, "written_at_ns": ts_ns, "rows": arrow_table.num_rows,
+                "source": source, "duration_ms": round(duration_ms) if duration_ms else None,
+                "pipe_name": pipe_name or None, "pipe_id": pipe_id or None, "status": "ok",
+            }
+            current_index.append(entry)
+            nested = "-nested" if os.path.dirname(file_name) else ""
+            record_path = os.path.join(self.stage_dir, _RECORDS, f"{ts_ns}{nested}.json")
             self._assert_stage_lock()
+            written.extend((file_name, record_path))
             self.storage.write_json(self.files_index_path, current_index)
+            # Last: with it the upload is acknowledged.
+            self.storage.write_json(record_path, entry)
+
+            for path in gone[:_RECORDS_CLEARED]:
+                try:
+                    self.storage.delete(path)
+                except Exception as error:
+                    logger.debug(f"[staging] {path} was not cleared away: {error}")
+                    break
 
             logger.info(f"[staging] saved {file_name} and updated index at {self.files_index_path}")
             return file_name
 
-        return self._with_lock(_op)
+        try:
+            return self._with_lock(_op)
+        except Exception:
+            if written:
+                self._take_back(*written)
+            raise
 
     def list_files(self, role_name: str) -> List[str]:
         self._require_stage_mode()
@@ -304,7 +400,7 @@ class Staging:
         )
         if not self.storage.exists(self.files_index_path):
             return []
-        data = self.storage.read_json(self.files_index_path) or []
+        data = self._with_every_upload(self.stage_dir, self.storage.read_json(self.files_index_path) or [])[0]
         return [item.get("file") for item in data if isinstance(item, dict) and item.get("file")]
 
     def delete(self, role_name: str) -> None:

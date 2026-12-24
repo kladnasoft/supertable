@@ -11,7 +11,8 @@ import threading
 import time
 import uuid as _uuid
 import weakref
-from typing import Dict, Optional, List, Tuple
+from dataclasses import replace
+from typing import Any, Dict, Optional, List, Tuple
 
 import duckdb
 
@@ -20,20 +21,19 @@ from supertable.config.settings import settings
 from supertable.query_plan_manager import QueryPlanManager
 from supertable.utils.sql_parser import SQLParser
 from supertable.utils.engine_reading import (
-    condition_may_hold_a_zone, name_as_compared, temporal_types_of_condition, unsafe_optimizers,
+    SORTED_ALIKE, condition_may_hold_a_zone, name_as_compared, temporal_types_of_condition, unsafe_optimizers,
 )
 from supertable.utils.engine_reading import condition_holds_distinct_beside_or
 from supertable.data_classes import Reflection
+from supertable.utils.diagnostic_redaction import hide_url_queries, redact_text
 from supertable.processing import ROWID_COL as ROWID_SYSTEM_COL, TIMESTAMP_COL as TIMESTAMP_SYSTEM_COL
 from supertable.processing import session_timezone_is_utc
-from supertable.engine.float_scan import tables_needing_float_materialization
 from supertable.legacy_columns import SYSTEM_COLUMNS, is_suffixed_system_column
 from supertable.rbac.access_control import _check_column_policy
 
 from supertable.engine.engine_common import (
     hashed_table_name,
     configure_httpfs_and_s3,
-    create_reflection_table_with_presign_retry,
     create_reflection_view_with_presign_retry,
     reflections_are_materialised,
     rewrite_query_with_hashed_tables,
@@ -263,9 +263,9 @@ class _Database:
     ``last_used`` are the pool's, read and written under the pool's lock.
     """
 
-    __slots__ = ("state", "lock", "holders", "last_used", "leftovers", "guard_dates")
+    __slots__ = ("state", "lock", "holders", "last_used", "leftovers", "guard_dates", "guard_windows")
 
-    def __init__(self, now: float = 0.0, *, guard_dates: bool = False):
+    def __init__(self, now: float = 0.0, *, guard_dates: bool = False, guard_windows: bool = False):
         # "file_access" is what lock_file_access did to "con": None until the
         # connection's first query has locked it.
         # "kept_views" are the views "con" keeps from one query to the next
@@ -278,6 +278,7 @@ class _Database:
         self.last_used = now
         self.leftovers: "collections.deque[_Leftovers]" = collections.deque()
         self.guard_dates = guard_dates
+        self.guard_windows = guard_windows
 
     def registries(self):
         """The database's deletion-vector cache and kept views, made on first
@@ -410,12 +411,13 @@ def _thread_token() -> object:
 class _DatabasePool:
     """The databases of a process's reads; the module comment has the rules."""
 
-    def __init__(self, time_fn=time.monotonic, ident_fn=_thread_token, *, guard_dates=False):
+    def __init__(self, time_fn=time.monotonic, ident_fn=_thread_token, *, guard_dates=False, guard_windows=False):
         self._lock = threading.Lock()
         self._databases: List[_Database] = []
         self._time = time_fn
         self._ident = ident_fn
         self._guard_dates = guard_dates
+        self._guard_windows = guard_windows
         #: Holds to give back.  Appended without the lock (``give_back``, and
         #: the finalizer of a lost lease), counted off under it.
         self.returned: "collections.deque[_Hold]" = collections.deque()
@@ -462,7 +464,7 @@ class _DatabasePool:
             return free
         cap = _setting_int("SUPERTABLE_DUCKDB_POOL_MAX", 0)
         if cap <= 0 or len(self._databases) < cap:
-            db = _Database(self._time(), guard_dates=self._guard_dates)
+            db = _Database(self._time(), guard_dates=self._guard_dates, guard_windows=self._guard_windows)
             self._databases.append(db)
             return db
         # Every database has a read open on it and no more may be made: the
@@ -595,10 +597,11 @@ _ACTIVE = threading.local()
 
 _POOL = _DatabasePool()
 _DATE_POOL = _DatabasePool(guard_dates=True)
+_WINDOW_POOL = _DatabasePool(guard_windows=True)
 
 # The pools of the processes this one was forked from, kept so that nothing
 # of them is closed or collected here (``_start_a_pool_of_its_own``).
-_INHERITED: List[_DatabasePool] = []
+_INHERITED: List[Any] = []
 
 
 def _start_a_pool_of_its_own() -> None:
@@ -608,16 +611,19 @@ def _start_a_pool_of_its_own() -> None:
     threads did not come along, a lock that another thread held at the moment
     of the fork stays held for ever, and the reads counted on them are the
     parent's.  The parent's pool is kept as it is and made inert, so that
-    nothing in it is counted off, closed or collected in the child.  (With
-    the pool off, the forking thread goes on with its own database in the
-    child, as it always did.)
+    nothing in it is counted off, closed or collected in the child.  With the
+    pool off the same goes for the forking thread's own database: parent and
+    child would write over each other's spill files.
     """
-    global _POOL, _DATE_POOL
-    for pool in (_POOL, _DATE_POOL):
+    global _POOL, _DATE_POOL, _WINDOW_POOL, _THREAD
+    for pool in (_POOL, _DATE_POOL, _WINDOW_POOL):
         pool.inert = True
         _INHERITED.append(pool)
     _POOL = _DatabasePool()
     _DATE_POOL = _DatabasePool(guard_dates=True)
+    _WINDOW_POOL = _DatabasePool(guard_windows=True)
+    _INHERITED.append(_THREAD)
+    _THREAD = threading.local()
     _ACTIVE.database = None
 
 
@@ -629,21 +635,22 @@ def _pool_enabled() -> bool:
     return bool(getattr(settings, "SUPERTABLE_DUCKDB_POOL_ENABLED", True))
 
 
-def _thread_database(*, guard_dates=False) -> _Database:
-    slot = "date_database" if guard_dates else "database"
+def _thread_database(*, guard_dates=False, guard_windows=False) -> _Database:
+    slot = "date_database" if guard_dates else "window_database" if guard_windows else "database"
     db = getattr(_THREAD, slot, None)
     if db is None:
-        db = _Database(guard_dates=guard_dates)
+        db = _Database(guard_dates=guard_dates, guard_windows=guard_windows)
         setattr(_THREAD, slot, db)
     db.registries()
     return db
 
 
-def _checkout(*, guard_dates=False) -> _Lease:
-    """Hand this thread's next read its database."""
+def _checkout(*, guard_dates=False, guard_windows=False) -> _Lease:
+    """Hand this thread's next read its database.  A read that needs both
+    guards is on one of those for dates, which have both."""
     if not _pool_enabled():
-        return _Lease(_thread_database(guard_dates=guard_dates))
-    return (_DATE_POOL if guard_dates else _POOL).checkout()
+        return _Lease(_thread_database(guard_dates=guard_dates, guard_windows=guard_windows))
+    return (_DATE_POOL if guard_dates else _WINDOW_POOL if guard_windows else _POOL).checkout()
 
 
 def _current_database() -> _Database:
@@ -848,6 +855,26 @@ def _explain_prefix(options: str) -> str:
     return "EXPLAIN " + ((options.strip() + " ") if options and options.strip() else "")
 
 
+def _plan_without_signed_urls(cursor, reader, statement: str):
+    """The answer to an EXPLAIN, which *reader* reads, without the signatures
+    of the URLs its files were read through (``hide_url_queries``).
+
+    The files are named in the views the statement reads.  They are asked for
+    by their SQL: a read refused by the store was given them signed after the
+    reflection had named them.
+    """
+    import pyarrow as pa
+
+    plan = reader.read_all()
+    views = cursor.execute("SELECT sql FROM duckdb_views() WHERE NOT internal").fetchall()
+    statements = [statement, *(sql for (sql,) in views)]
+    for position, field in enumerate(plan.schema):
+        if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+            shown = [text and hide_url_queries(text, statements) for text in plan.column(position).to_pylist()]
+            plan = plan.set_column(position, field, pa.array(shown, field.type))
+    return plan.to_reader()
+
+
 def _must_guard_date_expressions(reflection: Reflection, parser: SQLParser) -> bool:
     if session_timezone_is_utc():
         return False
@@ -872,6 +899,34 @@ def _must_guard_date_expressions(reflection: Reflection, parser: SQLParser) -> b
         if _shows_zoned_columns(snapshot, names, snapshot.columns_with_a_zone):
             return True
     return False
+
+
+def _must_guard_first_rows(reflection: Reflection, parser: SQLParser) -> bool:
+    """Whether the query keeps the first rows of something in a way DuckDB
+    can answer wrongly (``engine_reading``: "The first rows, or the first
+    rows of each group").  A row filter is no part of it: it is applied in a
+    statement of its own, and DuckDB has no window in a WHERE."""
+    asks = getattr(parser, "first_rows_sorted_by", None)
+    names = asks() if callable(asks) else frozenset()
+    if names is None:
+        return True
+    if not names or not isinstance(names, frozenset):
+        return False
+    known = set()
+    for snapshot in reflection.supers:
+        if snapshot.columns_of_several_types is None:
+            return True
+        several = {name_as_compared(name) for name in snapshot.columns_of_several_types}
+        for column, kind in (snapshot.column_types or {}).items():
+            name, kind = name_as_compared(column), str(kind)
+            if name in names:
+                if name in several or not kind.startswith(SORTED_ALIKE):
+                    return True
+                known.add(name)
+            elif "Struct(" in kind and any(f"'{wanted}'" in kind.lower() for wanted in names):
+                # A field of a struct can be named, and spread, as a column.
+                return True
+    return known != names
 
 
 def _unsafe_optimizers(reflection, parser):
@@ -943,7 +998,7 @@ def _shared_state():
 
 def pool_snapshot() -> List[Dict]:
     """Diagnostics: the pool's databases and what each holds."""
-    return _POOL.snapshot() + _DATE_POOL.snapshot()
+    return _POOL.snapshot() + _DATE_POOL.snapshot() + _WINDOW_POOL.snapshot()
 
 
 def reset_shared_duckdb_state() -> None:
@@ -954,9 +1009,9 @@ def reset_shared_duckdb_state() -> None:
     DuckDB closes it when the last of their streams has closed.  The
     thread's own database (pool off) is closed whatever is open on it, as it
     always was: only that thread reads on it."""
-    for pool in (_POOL, _DATE_POOL):
+    for pool in (_POOL, _DATE_POOL, _WINDOW_POOL):
         pool.reset()
-    for slot in ("database", "date_database"):
+    for slot in ("database", "date_database", "window_database"):
         db = getattr(_THREAD, slot, None)
         if db is not None:
             setattr(_THREAD, slot, None)
@@ -1025,6 +1080,9 @@ def _told_of_files(error: BaseException, alias: Optional[str], reflection) -> Ba
                     return ConnectionError("Lost the storage connection while reading data files. Retry the request.")
                 kind = OSError if isinstance(error, OSError) else type(error)
                 return kind("Could not read the data files. Check that the table is still available.")
+            if "://" in message and redact_text(message) != message:
+                # A stream hands its errors on as they are.
+                return type(error)(redact_text(message))
         return error
     if isinstance(error, OSError) and (error.filename or not isinstance(error, (PermissionError, TimeoutError))):
         return OSError(f"Could not read the data files for table alias {alias!r}.")
@@ -1183,9 +1241,16 @@ class DuckDBEngine:
 
             con = duckdb.connect()
             init_connection(con, temp_dir=temp_dir)
-            if database.guard_dates:
+            switched_off = ["statistics_propagation"] if database.guard_dates else []
+            if database.guard_dates or database.guard_windows:
+                # (On those for dates too: a read may need both guards, and
+                # one database is then right for it.)
+                # A DuckDB from before this step refuses its name.
+                switched_off += [name for name, in con.execute(
+                    "SELECT name FROM duckdb_optimizers() WHERE name = 'top_n_window_elimination'").fetchall()]
+            if switched_off:
                 # This setting applies to every cursor of this database.
-                con.execute("SET GLOBAL disabled_optimizers = 'statistics_propagation'")
+                con.execute(f"SET GLOBAL disabled_optimizers = '{','.join(switched_off)}'")
             # httpfs (and both cache settings) are configured lazily on the first
             # query via _ready_connection → configure_httpfs_and_s3.  They cannot be
             # applied here because the httpfs extension is not loaded yet.
@@ -1301,8 +1366,7 @@ class DuckDBEngine:
             alias_to_version: Optional[dict] = None,
             alias_to_possible: Optional[dict] = None,
             alias_to_several: Optional[dict] = None,
-            dated: Optional[set] = None,
-            guarded_floats=(),
+            dated: Optional[dict] = None,
             row_policies: Optional[List[Tuple[str, str, str, str]]] = None,
             original_relations: Optional[dict] = None,
             local_quantifiers: tuple = (),
@@ -1375,7 +1439,8 @@ class DuckDBEngine:
 
         ``making`` holds, under ``"alias"``, the table whose files are being
         made ready, while one's are: an error that ends the set-up there is
-        that table's (``_told_of_files``).
+        that table's (``_told_of_files``).  Under ``"row_filter"`` it holds
+        the last table whose filter is part of the scan of its files.
 
         Returns ``(executing_query, tried_presign)``.
         """
@@ -1428,11 +1493,9 @@ class DuckDBEngine:
             table.alias: source_snapshots.get((table.super_name, table.simple_name))
             for table in parser.get_table_tuples()
         } if source_snapshots else {}
-        float_aliases = {
-            table.alias for table in parser.get_table_tuples()
-            if (table.super_name, table.simple_name) in guarded_floats
-        } if guarded_floats else set()
         scan_options = {}
+        # The aliases whose row filter the scan of their files applies.
+        filtered_in_files: set = set()
         hidden_legacy_aliases = {}
 
         def shown_where_held(alias) -> dict:
@@ -1521,9 +1584,24 @@ class DuckDBEngine:
                 )
                 if projections:
                     scan_options.setdefault(alias, {})["decimal_projections"] = projections
+                if getattr(policy, "where_clause", None):
+                    from supertable.engine.decimal_scan import layouts_of
+                    from supertable.engine.row_filter_scan import row_filters_of_files
 
-            materialise_alias = materialised or alias in float_aliases
-            if not materialise_alias and not self._reads_vector_from_a_store(tomb_def):
+                    filters = row_filters_of_files(
+                        policy.where_clause,
+                        layouts_of(con, self.storage, files, source.decimal_scan_metadata,
+                                   presigned=tried_presign, log_prefix=log_prefix),
+                        alias, columns={**dict.fromkeys((*cols, *possible)), **(source.column_types or {})},
+                        renamed=scan_options.get(alias, {}).get("file_projections", ()),
+                    )
+                    if filters:
+                        scan_options.setdefault(alias, {})["row_filters"] = filters
+                        filtered_in_files.add(alias)
+                        if making is not None:
+                            making["row_filter"] = alias
+
+            if not materialised and not self._reads_vector_from_a_store(tomb_def):
                 # One view for the files and the vector, named for this query
                 # like the tombstone view it stands in for.
                 view = f"{table_name}_{query_suffix}"
@@ -1624,7 +1702,7 @@ class DuckDBEngine:
             # replaced it (CREATE OR REPLACE) with a view of its own files,
             # and the earlier read answered from those.
             wanted = f"{table_name}_{query_suffix}"
-            made_of = (files, cols, possible, several, scan_options.get(alias), materialise_alias)
+            made_of = (files, cols, possible, several, scan_options.get(alias))
             same = next((name for parts, name in layered_from.get(wanted, [])
                          if parts == made_of), None)
             if same is not None:
@@ -1636,20 +1714,14 @@ class DuckDBEngine:
             name = free_name(wanted, lambda suffix, _t=table_name: f"{_t}_{suffix}")
             layered_from.setdefault(wanted, []).append((made_of, name))
             query_alias_to_name[alias] = name
-            if materialise_alias and created_tables is not None:
+            if materialised and created_tables is not None:
                 # Recorded before the CREATE, so a statement that fails
                 # half-way still has its name on the teardown list.
                 created_tables.append(name)
-            options = shown_where_held(alias)
-            create = create_reflection_view_with_presign_retry
-            if alias in float_aliases and not materialised:
-                # Submit the scan separately so query or policy predicates
-                # cannot be pushed into the legacy Parquet footer.
-                create = create_reflection_table_with_presign_retry
-                options.pop("several", None)
-            used_presign = create(con, self.storage, name, files, cols, log_prefix,
-                                  column_types=alias_to_column_types.get(alias), **options)
-            if not materialise_alias:
+            used_presign = create_reflection_view_with_presign_retry(
+                con, self.storage, name, files, cols, log_prefix,
+                column_types=alias_to_column_types.get(alias), **shown_where_held(alias))
+            if not materialised:
                 created_views.append(name)
             if used_presign:
                 tried_presign = True
@@ -1700,7 +1772,7 @@ class DuckDBEngine:
             # comparison of a DATE with a zoned value: this view does that.
             # Handed on only where it applies, like the names above.
             as_read = ({"every_column_as_read": True}
-                       if (materialised or alias in float_aliases) and dated and alias in dated else {})
+                       if materialised and dated and alias in dated else {})
             if create_tombstone_view(con, source, view, tomb_def, dv_table=dv_table,
                                      expose_rowid=expose_rowid,
                                      storage=self.storage, presigned=tried_presign,
@@ -1734,6 +1806,7 @@ class DuckDBEngine:
             # holds a comparison DuckDB can decide wrongly from them reads
             # the table through a view that shows every column through an
             # expression of its own value, as the reflection is shown to it.
+            # So does a query whose DATE columns the reflection shows that way.
             as_read = _query_decides_distinct_as_read(parser)
             shown_policies: dict[str, str] = {}
             for alias in list(query_alias_to_name.keys()):
@@ -1745,7 +1818,7 @@ class DuckDBEngine:
                         if created_tables is None:
                             raise RuntimeError("Cannot establish a query-owned row filter table.")
                         body = rbac_view_select(
-                            source, view_def,
+                            source, replace(view_def, where_clause="") if alias in filtered_in_files else view_def,
                             projected_columns=alias_to_columns.get(alias),
                             filter_only_columns=filter_only.get(alias),
                             **seen_where_held(alias),
@@ -1768,7 +1841,7 @@ class DuckDBEngine:
                                 row_policies.append((held, body, alias, source))
                             policy_tables[body] = held
                         query_alias_to_name[alias] = held
-                        if as_read:
+                        if as_read or (dated and dated.get(alias)):
                             shown = shown_policies.get(held)
                             if shown is None:
                                 # Named as the table is named, so that what
@@ -1896,24 +1969,25 @@ class DuckDBEngine:
         previous = getattr(_ACTIVE, "database", None)
         try:
             guard_dates = _must_guard_date_expressions(reflection, parser)
-            guarded_floats = tables_needing_float_materialization(reflection, parser)
+            guard_windows = _must_guard_first_rows(reflection, parser)
             preserve_names = parser.uses_original_relations() is True
             # The caller's own names for the tables are temporary views of
             # the read's cursor, so such a read is on a database of the pool
-            # like any other. A qualified relation, materialized floats or
-            # a change to database-wide optimizers needs a private database.
+            # like any other. A qualified relation or a change to
+            # database-wide optimizers needs a private database.
             disabled = _unsafe_optimizers(reflection, parser)
-            own_database = bool(disabled or guarded_floats) or (
+            own_database = bool(disabled) or (
                 preserve_names and _names_a_table_with_its_lake(parser))
             if own_database:
-                lease = _Lease(_Database(guard_dates=guard_dates), discard_on_release=True)
+                lease = _Lease(_Database(guard_dates=guard_dates, guard_windows=guard_windows),
+                               discard_on_release=True)
             else:
-                lease = _checkout(guard_dates=guard_dates)
+                lease = _checkout(guard_dates=guard_dates, guard_windows=guard_windows)
             _ACTIVE.database = lease.database
             return self._stream(
                 lease, reflection, parser, query_manager, timer_capture,
                 log_prefix, engine_config, batch_rows, explain,
-                explain_options, expose_rowid, guarded_floats, preserve_names,
+                explain_options, expose_rowid, preserve_names,
                 own_database, disabled,
             )
         except BaseException:
@@ -1938,7 +2012,6 @@ class DuckDBEngine:
             explain: bool,
             explain_options: str,
             expose_rowid: bool,
-            guarded_floats=(),
             preserve_names: bool = False,
             own_database: bool = True,
             disabled=(),
@@ -1997,7 +2070,6 @@ class DuckDBEngine:
                     alias_to_possible=alias_to_possible,
                     alias_to_several=alias_to_several,
                     dated=dated,
-                    guarded_floats=guarded_floats,
                     row_policies=row_policies,
                     original_relations=original_relations,
                     local_quantifiers=local_quantifiers,
@@ -2032,6 +2104,8 @@ class DuckDBEngine:
                 reader = (result.to_arrow_reader(rows)
                           if hasattr(result, "to_arrow_reader")
                           else result.fetch_record_batch(rows))
+                if explain:
+                    reader = _plan_without_signed_urls(cursor, reader, executing_query)
             return StreamHandle(
                 reader=reader, cursor=cursor, connection=con,
                 views=created_views, dv_keys=acquired_dv_keys,
@@ -2064,6 +2138,10 @@ class DuckDBEngine:
             ).close()
             _let_go_if_invalidated(database, con, e)
             told = _told_of_files(e, making.get("alias"), reflection)
+            if making.get("row_filter") and making["row_filter"] == making.get("alias") and isinstance(e, (
+                    duckdb.BinderException, duckdb.CatalogException, duckdb.ParserException, duckdb.SyntaxException)):
+                # DuckDB quotes the filter and the files: not for the role.
+                told = PermissionError(f"Could not apply the row filter for table alias {making['alias']!r}.")
             if told is not e:
                 logger.warning(f"{log_prefix}[duckdb.files] failed preparing table alias {making.get('alias')!r}: {e}")
                 raise told from None
@@ -2091,8 +2169,8 @@ class DuckDBEngine:
         own value (those the files do not all hold as one type, the DATE
         columns of a read that needs it, and every column of an alias of
         ``_aliases_decided_as_read``); every path the query hands DuckDB;
-        and the aliases whose DATE columns are among those columns, or whose
-        every column is.  Nothing here touches a connection."""
+        and the aliases whose DATE columns are among those columns (``True``)
+        or whose every column is (``False``).  Nothing here touches a connection."""
         snapshots_by_key = {
             (sup.super_name, sup.simple_name): sup for sup in reflection.supers
         }
@@ -2119,6 +2197,7 @@ class DuckDBEngine:
                         td.columns, td.optional_columns, getattr(td, "possible_columns", None))):
                     for name in names or ():
                         held.setdefault(name_as_compared(str(name)), name)
+        refuse_a_hidden_name(parser, reflection)
         for td in parser.get_table_tuples():
             sup = snapshots_by_key.get((td.super_name, td.simple_name))
             if not sup:
@@ -2261,8 +2340,11 @@ class DuckDBEngine:
             # The columns the files do not all hold as one type, which the
             # estimator worked out from the statistics; every column where
             # it could not (None).  Nothing for a snapshot that says nothing.
+            # Every float column is among them: a file's bounds can leave a
+            # NaN out.  So is every column where a file may hold a float that
+            # the statistics do not describe.
             several = getattr(sup, "columns_of_several_types", ())
-            if several is None:
+            if several is None or getattr(sup, "unsafe_float_columns", ()) is None:
                 alias_to_several[td.alias] = (EVERY_COLUMN,)
             elif several:
                 alias_to_several[td.alias] = tuple(several)
@@ -2295,7 +2377,7 @@ class DuckDBEngine:
         return (alias_to_table_name, alias_to_files, alias_to_columns,
                 alias_to_column_types, alias_to_filter_only,
                 alias_to_version, paths, alias_to_possible, alias_to_several,
-                set(dates) | as_read)
+                {**dict.fromkeys(as_read, False), **dict.fromkeys(dates, True)})
 
     @staticmethod
     def _dates_compared_as_read(parser, alias_to_snapshot: dict, alias_to_columns: dict,
@@ -2360,6 +2442,38 @@ class DuckDBEngine:
                     else tuple(sup.columns_of_dates))
             for alias, sup in with_dates.items()
         }
+
+
+def refuse_a_hidden_name(parser: SQLParser, reflection: Reflection) -> None:
+    """Refuse a query that names a hidden column, which another table might
+    answer (``utils.hidden_names``), on DuckDB as on Spark."""
+    rbac_views = getattr(reflection, "rbac_views", None)
+    if not rbac_views or not settings.SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES:
+        return
+    snapshots_by_key = {(sup.super_name, sup.simple_name): sup for sup in reflection.supers}
+    columns = {}
+    for td in parser.get_table_tuples():
+        sup = snapshots_by_key.get((td.super_name, td.simple_name))
+        if not sup:
+            continue
+        held = {name_as_compared(str(c)) for c in (getattr(sup, "columns", None) or ())} | set(
+            getattr(sup, "columns_held", None) or ())
+        view = rbac_views.get(td.alias)
+        hidden = {name_as_compared(c) for c in (getattr(view, "excluded_columns", None) or ())}
+        allowed = [str(c) for c in view.allowed_columns] if view is not None else ["*"]   # []: none
+        if allowed != ["*"]:
+            hidden |= held - {name_as_compared(c) for c in allowed}
+        hidden = hidden & held - {name_as_compared(c) for c in (ROWID_SYSTEM_COL, TIMESTAMP_SYSTEM_COL)}
+        columns[td.alias] = frozenset(held - hidden), dict.fromkeys(hidden, td.simple_name)
+    if not any(hidden for _, hidden in columns.values()):
+        return
+    asked = parser.hidden_name_asked(columns)
+    if asked is not None:
+        raise PermissionError(
+            f"You don't have permission to columns: {{'{asked[0]}'}} in table '{asked[1]}'. "
+            f"If the column of another table is meant, write that table's name before it, "
+            f"one that no other table of the query has."
+        )
 
 
 def _columns_typed_uhugeint(result, description=None) -> tuple:
@@ -2450,7 +2564,8 @@ class StreamHandle:
 
     ``cancel`` is safe from another thread — that is the whole point. It
     interrupts the cursor, which raises inside whichever ``read_next_batch``
-    is in flight.
+    is in flight. So is ``close``: it interrupts such a fetch as well, and
+    waits until it has ended before it frees what the fetch reads through.
     """
 
     def __init__(self, reader, cursor, connection, views, dv_keys, cache,
@@ -2507,6 +2622,14 @@ class StreamHandle:
         # which is a use-after-free in DuckDB's C++ layer and aborts the
         # process with "terminate called without an active exception".
         self._teardown_lock = threading.Lock()
+        # Held for each fetch, and by close() while it frees the result. The
+        # reader and the cursor freed under a fetch left the fetching thread
+        # waiting for ever, or ended the process. Not a plain lock: a close
+        # that runs on the fetching thread itself does not wait for it.
+        self._fetch_lock = threading.RLock()
+        #: The connection a fetch failed on while another thread was closing
+        #: the stream: ``_con`` is gone by the time the failure is looked at.
+        self._failed_on = None
         #: Rows handed to the consumer so far. A streamed query has no row
         #: count until it ends, so monitoring is written on close, not on
         #: execute — see DataReader.stream.
@@ -2564,6 +2687,22 @@ class StreamHandle:
         if self._whole_numbers_inside:
             refuse_wide_numbers_inside(batch, self.unsigned_inside, self._whole_numbers_inside)
 
+    def _next_batch(self):
+        """The next batch of the result as the engine gives it, or None."""
+        with self._fetch_lock:
+            if self._closed:
+                raise RuntimeError(
+                    "The stream was interrupted: it was closed before its last batch was read.")
+            try:
+                return next(iter(self.reader), None)
+            except Exception:
+                # The kept views it went through are given up, also when it is
+                # another thread that closes the stream (see ``_read``).
+                self._kept_broken = True
+                if self._closed:
+                    self._failed_on = self._con
+                raise
+
     def _prepare(self):
         """Settle the declared schema, from the first batch. ``(schema, cast)``.
 
@@ -2595,15 +2734,9 @@ class StreamHandle:
             return self._schema_cache
 
         try:
-            self._pending = self._pending_as_read = next(iter(self.reader))
-        except StopIteration:
-            # No rows: nothing can contradict the normalized schema, and an
-            # empty result still needs its columns to have the right types.
-            self._schema_cache = (normalized, True)
-            return self._schema_cache
+            self._pending = self._pending_as_read = self._next_batch()
         except (OSError, duckdb.Error) as error:
-            self._kept_broken = True
-            con = self._con
+            con, self._failed_on = self._failed_on or self._con, None
             self.close()
             if self._lease is not None:
                 _let_go_if_invalidated(self._lease.database, con, error)
@@ -2611,6 +2744,11 @@ class StreamHandle:
             if told is not error:
                 raise told from None
             raise
+        if self._pending is None:
+            # No rows: nothing can contradict the normalized schema, and an
+            # empty result still needs its columns to have the right types.
+            self._schema_cache = (normalized, True)
+            return self._schema_cache
 
         # Before anything is cast: 2**128 - 1 reaches here as -1, and that
         # fits every type.
@@ -2679,7 +2817,7 @@ class StreamHandle:
             if first is not None:
                 self.rows_streamed += first.num_rows
                 yield first
-            for batch in self.reader:
+            while (batch := self._next_batch()) is not None:
                 self.rows_streamed += batch.num_rows
                 if as_read:
                     yield batch
@@ -2714,7 +2852,7 @@ class StreamHandle:
                 raise told from None
             raise
         finally:
-            con = self._con
+            con, self._failed_on = self._failed_on or self._con, None
             self.close()
             if failed is not None and self._lease is not None:
                 _let_go_if_invalidated(self._lease.database, con, failed)
@@ -2761,12 +2899,25 @@ class StreamHandle:
             self._closed = True
         database = self._lease.database if self._lease is not None else None
         try:
-            for obj in (self.reader, self._cursor):
+            # A fetch under way in another thread is interrupted until it has
+            # ended: an interrupt sent just before the engine starts on the
+            # batch is lost. No fetch starts any more, ``_closed`` is set.
+            wait = 0.0
+            while not self._fetch_lock.acquire(timeout=wait):
                 try:
-                    if obj is not None and hasattr(obj, "close"):
-                        obj.close()
+                    self._cursor.interrupt()
                 except Exception:
                     pass
+                wait = 0.05
+            try:
+                for obj in (self.reader, self._cursor):
+                    try:
+                        if obj is not None and hasattr(obj, "close"):
+                            obj.close()
+                    except Exception:
+                        pass
+            finally:
+                self._fetch_lock.release()
             self._leftovers.broken = self._kept_broken
             if database is None:
                 self._leftovers.clear()

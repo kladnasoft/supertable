@@ -12,6 +12,8 @@ from supertable.utils.helper import fold_column_name
 SYSTEM_COLUMNS = frozenset(("__rowid__", "__timestamp__"))
 NAMES_CHECKED_KEY = "column_names_checked_at"
 UNCHECKED_FILES_KEY = "files_with_unchecked_column_names"
+#: In the entry a snapshot has for a data file: how many of its rows have no id.
+WITHOUT_ID_KEY = "without_row_id"
 _SYSTEM_COLUMN_SUFFIX = re.compile(r"__(?:rowid|timestamp)___[1-9][0-9]*")
 
 

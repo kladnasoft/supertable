@@ -80,7 +80,7 @@ class TestConfigAdopted:
         con = duckdb.connect()
         init_connection(con, temp_dir=str(tmp_path))
         td = con.execute("SELECT current_setting('temp_directory')").fetchone()[0]
-        assert td == str(tmp_path)
+        assert os.path.dirname(td) == str(tmp_path)
         assert os.path.isabs(td)
         assert td != ".tmp"
 

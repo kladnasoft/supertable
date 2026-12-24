@@ -57,7 +57,7 @@ publishing a new version.
 | Layer | Technology |
 |---|---|
 | Language | Python 3.10+ |
-| Metadata store | Redis 6+ (standalone or Sentinel HA) |
+| Metadata store | Redis 6+ (standalone or Sentinel HA), with persistence on: see [what Redis has to keep](docs/05_redis_catalog.md#what-redis-has-to-keep) |
 | Query engine (primary) | DuckDB |
 | Query engine (large) | Spark SQL via Thrift |
 | Data format | Apache Parquet |

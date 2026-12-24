@@ -8,9 +8,11 @@ from collections.abc import Iterable
 from itertools import chain
 import json
 import os
+import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timezone
 import re
 
@@ -23,7 +25,9 @@ from polars import DataFrame
 
 from supertable.config.defaults import logger
 from supertable.config.settings import settings
+from supertable.column_types import fit_to_the_table
 from supertable.errors import (
+    CommitNotReplicatedError,
     CommitOutcome,
     CommitOutcomeUnknownError,
     DeletionInProgressError,
@@ -60,6 +64,7 @@ from supertable.utils.schema import (
     polars_arrow_chunks,
 )
 from supertable.utils.arrow_maps import _holds_a_map, _list_of, _maps_as_lists, _without_maps  # noqa: F401
+from supertable.utils.polars_after_fork import refuse_a_pool_without_threads
 from supertable.utils.timer import Timer
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.processing import (
@@ -117,11 +122,19 @@ from supertable.processing import (
     _max_tombstone_rows,
     _read_parquet_safe,
     SnapshotFileMissing,
+    _columns_bound_by_name,
+    _KEY_VALUES_FAILURES as _MAINTENANCE_FAILURES,
+    FILES_MADE,
+    remove_files_made,
+    small_files,
+    measure_small_files,
 )
+from supertable.storage.local_storage import LocalStorage
 from supertable.rbac.access_control import check_write_access  # noqa: F401
 from supertable.odata import row_identity
 from supertable.redis_catalog import LeafPayloadNotStorable, RedisCatalog
 from supertable.mirroring.mirror_formats import FormatMirror, MirrorFormats
+from supertable.mirroring.mirror_schema import ONLY_NULL
 from supertable.audit import emit as _audit_emit, EventCategory, Actions, Severity, make_detail
 
 
@@ -130,10 +143,15 @@ class _CommitProgress:
 
     def __init__(self, operation_id=None, role_name=None):
         self.outcome: CommitOutcome | None = None
+        # The commit was answered, by as many replicas as are waited for: true,
+        # or the error that says how many there were.  False: not known.
+        self.replicated: bool | CommitNotReplicatedError = False
+        self.snapshot_path: str | None = None       # what the commit is to publish
         self.operation_id = operation_id
         self.role_name = role_name.lower() if operation_id is not None else None
 
     def __enter__(self):
+        self._files_made = FILES_MADE.set([])
         return self
 
     def annotate(self, error):
@@ -147,8 +165,95 @@ class _CommitProgress:
             error.supertable_commit = self.outcome
 
     def __exit__(self, _kind, error, _traceback):
+        made = FILES_MADE.get()
+        FILES_MADE.reset(self._files_made)
         if error is not None:
             self.annotate(error)
+            if self.outcome is None and made:
+                # The commit was never sent, so no snapshot names a file this
+                # invocation stored, or began to store.
+                remove_files_made(made)
+
+
+#: In the snapshot: what the table had when a write last gave up maintenance.
+MAINTENANCE_WAIT_KEY = "maintenance_wait"
+
+
+def _maintenance_waits(snapshot, name, now) -> bool:
+    """Whether a trigger that has *now* small files, or rows in the deletion
+    vector (*name*), is left for a later write: one before this gave the work
+    up, and the count has not grown by a tenth (and by ten) since.  A count
+    below the one recorded says that the work has been done."""
+    wait = snapshot.get(MAINTENANCE_WAIT_KEY)
+    then = wait.get(name) if isinstance(wait, dict) else None
+    return type(then) is int and then <= now < then + max(10, then // 10)
+
+
+class _NoRoom(OSError):
+    """The local disk has no room for the copies a maintenance step makes."""
+
+
+class _Upkeep:
+    """The maintenance a write does on its way: it takes fully deleted files
+    out of the table, drains the deletion vector and merges small files.
+
+    None of it is what the caller asked for.  A step that fails (a full disk,
+    a file that is not there, a storage that refuses) is given up whole: the
+    files it made are removed, what it noted of them is forgotten, and the
+    write goes on with the table as it was before the step.  The steps after
+    it are not tried.  It used to end the write, and its half-written files
+    stayed: on a full local disk a three-row upsert was refused, and then
+    every write to every table.
+    """
+
+    def __init__(self, storage, directory, still_to_write, noted, profiler, lp):
+        self.failed = None
+        self._storage, self._directory = storage, directory
+        self._still_to_write = [path for path in still_to_write if path]
+        self._noted, self._profiler, self._lp = noted, profiler, lp
+
+    def _ask_for_room(self, rewrites: int) -> None:
+        """Raise ``_NoRoom`` when a local disk has no room for *rewrites*
+        bytes beside the statistics and the snapshot the write has yet to
+        store.  An object store cannot be asked."""
+        if not isinstance(self._storage, LocalStorage):
+            return
+        try:
+            free = shutil.disk_usage(self._storage.absolute_path(self._directory)).free
+            spare = sum(os.path.getsize(self._storage.absolute_path(path)) for path in self._still_to_write)
+        except (OSError, ValueError):
+            return
+        needed = int(rewrites) + 2 * spare + (1 << 20)
+        if free < needed:
+            raise _NoRoom(f"{needed:,} bytes are needed on the disk and {free:,} are free")
+
+    def run(self, step, call, *args, rewrites=0, **kwargs):
+        """What *call* returns; ``None`` when it failed, or a step before it
+        did.  *rewrites*: the stored size of the files it copies."""
+        if self.failed is not None:
+            return None
+        made = FILES_MADE.get()
+        before = len(made) if made is not None else 0
+        try:
+            self._ask_for_room(rewrites)
+            result = call(*args, **kwargs)
+            self._ask_for_room(0)
+            return result
+        except _MAINTENANCE_FAILURES as e:
+            self.failed = step
+            taken_back = made[before:] if made is not None else []
+            if taken_back:
+                del made[before:]
+                remove_files_made(taken_back)
+            for known in self._noted:
+                for path in taken_back:
+                    known.pop(path, None)
+            self._profiler.add("maintenance_failed", 1)
+            logger.warning(self._lp(
+                f"maintenance given up ({step}): {type(e).__name__}: {redact_text(str(e))[:300]}. The write goes on without it, "
+                f"and the next try waits until the table has grown. compact() does the same work and reports the error."
+            ))
+            return None
 
 
 def _safe_json(obj):
@@ -459,8 +564,37 @@ def _saved_text_order(dtype):
     return None
 
 
+def _is_part_of_the_order(some, others) -> bool:
+    """Whether every category of *some* is in *others*, in the same order."""
+    held = set(some)
+    return [category for category in others if category in held] == some
+
+
+def _no_file_holds(snapshot, column) -> bool:
+    """Whether it is known that no data file of the table has *column*.
+
+    The statistics are only asked for a column the schema does not rule out,
+    and then have to describe every file."""
+    files = {r["file"] for r in (snapshot.get("resources") or ()) if isinstance(r, dict) and r.get("file")}
+    if not files:
+        return True
+    name = fold_column_name(column)
+    listed = name in {fold_column_name(str(n)) for n in _columns_recorded(snapshot.get("schema"))}
+    if schema_covers_the_files(snapshot) and (not listed or schema_is_of_the_files(snapshot)):
+        return not listed
+    statistics = load_stats(snapshot.get("stats_file"), allow_cache=True) if snapshot.get("stats_file") else None
+    shown = columns_shown_by_statistics(statistics)
+    return shown is not None and files <= files_described(statistics) and not shown.holds(column)
+
+
 def _version_order(snapshot, frame, column, delete_only=False):
-    """Keep the order first established for each textual column in the snapshot."""
+    """Keep the order first established for each textual column in the snapshot.
+
+    It is the order of the versions the table holds.  Where no file has the
+    column any more there is none to keep to, and a write that declares
+    another one (an Enum) sets it.  Plain text declares none: it is compared
+    in the order that is recorded.
+    """
     orders = snapshot.get(_VERSION_ORDERS) or {}
     changes = {}
     order = saved = None
@@ -491,6 +625,11 @@ def _version_order(snapshot, frame, column, delete_only=False):
         key = fold_column_name(name)
         categories = incoming.categories.to_list() if isinstance(incoming, polars.Enum) else None
         declaration = orders.get(key, changes.get(key, categories if categories is not None else "lexical"))
+        if categories is not None and declaration != categories and not delete_only and not (
+            isinstance(declaration, list)
+            and (_is_part_of_the_order(declaration, categories) or _is_part_of_the_order(categories, declaration))
+        ) and _no_file_holds(snapshot, name):
+            declaration = categories
         if isinstance(declaration, list) and categories is not None and declaration != categories:
             old = set(declaration)
             new = set(categories)
@@ -780,6 +919,159 @@ def _refuse_beside_raw_128_bit_numbers(snapshot: dict, columns) -> None:
             )
 
 
+def _columns_no_file_has(snapshot: dict, columns, statistics) -> list:
+    """The ones of *columns* the table does not have: the snapshot's schema
+    does not list them and no file of the table holds them.  None of a table
+    without files.
+
+    The schema of a snapshot written before the writer recorded every column
+    (3.5.8: the columns of the last write) does not say what the other files
+    hold.  Such a table is asked further: its statistics, and the footers of
+    the files they do not describe.  A column is only said to be missing when
+    every file was asked.  An ordinary write asks the schema and nothing else.
+    """
+    resources = [r for r in (snapshot.get("resources") or ()) if isinstance(r, dict) and r.get("file")]
+    recorded = _columns_recorded(snapshot.get("schema"))
+    missing = [name for name in columns if name not in recorded and name not in (ROWID_COL, TIMESTAMP_COL)]
+    if not resources or not missing:
+        return []
+    listed = {fold_column_name(str(name)) for name in recorded}
+    missing = [name for name in missing if fold_column_name(name) not in listed]
+    if not missing or schema_covers_the_files(snapshot):
+        return missing
+    shown = columns_shown_by_statistics(statistics)
+    # A name with a dot in older statistics (``s.a``) is a column or a field
+    # inside one: which of the two is for the footers to say.
+    unclear = False
+    if shown is not None:
+        missing = [name for name in missing if fold_column_name(name) not in shown.columns]
+        unclear = any(shown.holds(name) for name in missing)
+    described = files_described(statistics)
+    for resource in resources:
+        if not missing:
+            break
+        if resource["file"] in described and not unclear:
+            continue
+        held = columns_of_a_file(resource["file"])
+        if held is None:
+            return []                    # not known: the matching reads the file, and says what is wrong
+        held = {fold_column_name(str(name)) for name in held}
+        missing = [name for name in missing if fold_column_name(name) not in held]
+    return missing
+
+
+def _refuse_keys_the_table_lacks(frame, keys, newer_than, delete_only, snapshot, statistics, table) -> tuple:
+    """Raise ``ValueError`` for a keyed write that would take rows by a column
+    the table does not have.
+
+    A key column a file lacks is NULL in every row of the file, as it is to
+    a read.  Of a column that no file has that is no answer but a mistake (a
+    misspelt name, a column renamed at the source): one NULL in it named
+    every row of the table, and a delete or a one-row upsert emptied it.  A
+    SELECT of the column is refused, and so is
+
+    * a delete whose key or ``newer_than`` column the table does not have
+      (without that version column every delete is newer than every row);
+    * an upsert with a NULL key when the table has none of its key columns.
+
+    An upsert that adds one key column to others the table has is the first
+    write after a change of the key, and goes on: its rows that are NULL in
+    the new column replace the rows the other columns name, one each (see
+    ``_one_key_takes_several_rows``).
+
+    Returns ``(match_nothing, added)``: whether the write has to go on as if
+    no row matched (``SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS`` is off), and
+    the key columns such an upsert adds, when a row is NULL in all of them.
+    A delete that only lacks its version column then goes on as it always
+    did: the rows its keys name have no version, and are deleted.
+    """
+    asked = list(keys) + ([newer_than] if delete_only and newer_than and newer_than not in keys else [])
+    absent = _columns_no_file_has(snapshot, asked, statistics) if frame.height else []
+    if not absent:
+        return False, []
+    names = ", ".join(repr(name) for name in absent)
+    if delete_only:
+        problem = f"A delete from table '{table}' names column(s) {names}, which the table does not have."
+    else:
+        if not frame.select(polars.all_horizontal(
+                [polars.selectors.by_name(name).is_null() for name in absent]).any()).item():
+            return False, []             # no stored row can match, and none is taken
+        if len(absent) < len(keys):
+            return False, absent
+        problem = (f"An upsert into table '{table}' is keyed on column(s) {names}, which the table does not have, "
+                   "and holds a row that is NULL in all of them: it would replace every row of the table.")
+    if settings.SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS:
+        raise ValueError(
+            problem + " Check the spelling, or leave the column out. (SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS=false "
+            "lets the write through: a key column the table does not have then matches no row, and a newer_than "
+            "column it does not have keeps no row from a delete.)")
+    if delete_only and not set(absent) & set(keys):
+        logger.warning(problem + " The rows its keys name are deleted (SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS is off).")
+        return False, []
+    logger.warning(problem + " No row is matched (SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS is off).")
+    return True, []
+
+
+def _one_key_takes_several_rows(pairs, frame, keys, added, table) -> bool:
+    """For an upsert that is NULL in the key columns *added*, which the table
+    does not have: whether two of the rows it would replace (*pairs*) have
+    the same values in the other key columns.
+
+    One incoming row would then stand for all of them.  That is what a
+    misspelt column beside a coarse one does (every row of a region for one
+    row of it), and not what the first write under a longer key does to a
+    table that was kept by the shorter one.  Raises ``ValueError``, or
+    returns ``True`` where that is switched off: nothing is matched then.
+    """
+    known = [name for name in keys if name not in added]
+    rows = []
+    for (file,), named in pairs.group_by(TOMBSTONE_FILE_COL):
+        stored = _columns_bound_by_name(
+            _read_parquet_safe(file, columns=[*known, ROWID_COL], must_exist=True), [*known, ROWID_COL], file)
+        stored = stored.join(named.select(ROWID_COL), on=ROWID_COL, how="semi")
+        rows.append(stored.select([
+            (polars.selectors.by_name(name) if name in stored.columns else polars.lit(None)).cast(
+                frame.schema[name], strict=False).alias(f"k{at}")
+            for at, name in enumerate(known)]))
+    if not rows or not polars.concat(rows).is_duplicated().any():
+        return False
+    names = ", ".join(repr(name) for name in added)
+    problem = (f"An upsert into table '{table}' is keyed on column(s) {names}, which the table does not have. A row "
+               f"that is NULL there would replace several rows that agree in {known}.")
+    if settings.SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS:
+        raise ValueError(
+            problem + " Check the spelling, or give the column a value. (SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS=false "
+            "lets the write through as one that matches no row.)")
+    logger.warning(problem + " No row is matched (SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS is off).")
+    return True
+
+
+def _footer_alone(storage, file: str):
+    """The footer of the data file *file*, read without the rest of it;
+    ``None`` when it cannot be."""
+    try:
+        return storage.read_parquet_metadata(file)
+    except Exception as error:  # noqa: BLE001 - the caller takes it as not known
+        logger.warning(f"[write] the footer of {file} could not be read: {error}")
+        return None
+
+
+def _refuse_types_left_beside(conflicts, snapshot: dict, new_pairs, dead) -> None:
+    """Raise ``ValueError`` for the first of *conflicts* (``column_types``)
+    whose files keep a row after this write: neither one of *new_pairs*, the
+    rows it takes out, nor one of *dead*, the deletion vector before it."""
+    gone: dict = {}
+    for pairs in (new_pairs, dead):
+        if pairs is not None and pairs.height and TOMBSTONE_FILE_COL in pairs.columns:
+            for file, rows in pairs.group_by(TOMBSTONE_FILE_COL).len().rows():
+                gone[file] = gone.get(file, 0) + rows
+    rows_of = {resource.get("file"): int(resource.get("rows") or 0)
+               for resource in snapshot.get("resources") or () if isinstance(resource, dict)}
+    for conflict in conflicts:
+        if not conflict.files or any(gone.get(file, 0) < rows_of.get(file, 1) for file in conflict.files):
+            raise ValueError(conflict.message)
+
+
 def _nulls_under(series) -> int:
     """How many NULLs *series* has among the values under its lists, arrays
     and structs (a list that is NULL or empty counts as one)."""
@@ -864,14 +1156,24 @@ def _refuse_times_finer_than_a_microsecond(dataframe) -> None:
             ) from None
 
 
+#: ``(organization, lake, table)`` whose outputs failed in this process while
+#: Redis could not be told.  The storage may have the record of it, and the
+#: next write that brings the outputs in looks there.
+_FAILURES_REDIS_WAS_NOT_TOLD_OF: set = set()
+
+
 class DataWriter:
     def __init__(self, super_name: str, organization: str):
         self.super_table = SuperTable(super_name, organization)
         self.catalog = RedisCatalog()
         self._table_config_cache: dict = {}
+        #: What became of the last write's or compaction's outputs (the
+        #: schema record, the mirrors).  They follow the commit: a failure of
+        #: theirs is said here and not raised, unless
+        #: SUPERTABLE_RAISE_ON_OUTPUT_FAILURE asks for it.
         self.last_output_status = {
             "native": "unattempted", "secondary": "not_run",
-            "errors": [], "repair_path": None, "repair_recorded": False,
+            "errors": [], "repair_path": None, "repair_recorded": False, "left_out": {},
         }
 
     timer = Timer()
@@ -1042,6 +1344,7 @@ class DataWriter:
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         p = profiler if profiler is not None else get_null_profiler()
         progress = progress if progress is not None else _CommitProgress()
+        progress.snapshot_path = snapshot_path
 
         if not token:
             if receipt is not None:
@@ -1134,7 +1437,11 @@ class DataWriter:
             attempt += 1
             try:
                 progress.outcome = CommitOutcome.UNKNOWN
-                versions = commit(org, sup, simple_name, snapshot, snapshot_path, **options)
+                try:
+                    versions = commit(org, sup, simple_name, snapshot, snapshot_path, **options)
+                except CommitNotReplicatedError as short:
+                    # Published; the write goes on and says so at its end.
+                    progress.replicated, versions = short, (0, 0)
             except LockLostError as refused:
                 # Redis answered (or the heartbeat had): this call published
                 # nothing.  One before it may have, its answer lost.
@@ -1218,6 +1525,10 @@ class DataWriter:
                 raise
             else:
                 if type(versions) is tuple and len(versions) == 2:
+                    if unanswered is None or receipt is None:
+                        # This sending wrote the commit, whatever became of
+                        # one before it.  Only a receipt answers for another.
+                        progress.replicated = progress.replicated or True
                     if unanswered is not None and receipt is not None:
                         return self._settle_unanswered_commit(
                             simple_name, token, snapshot_path, base_path, unanswered, lp, progress, receipt)
@@ -1368,6 +1679,36 @@ class DataWriter:
             path, held = previous, None
         return None
 
+    def _require_replicas(self, simple_name, progress: _CommitProgress) -> None:
+        """Raise when replicas are waited for and did not confirm the commit.
+
+        At the very end of the write: its other outputs, the audit log's entry
+        among them, belong to a snapshot that is the table's current one,
+        whatever the replicas have."""
+        if progress.outcome is not CommitOutcome.PUBLISHED or progress.replicated is True:
+            return
+        wanted = settings.SUPERTABLE_REDIS_WAIT_REPLICAS
+        if wanted > 0:
+            raise CommitNotReplicatedError(
+                self.super_table.organization, self.super_table.super_name, simple_name, progress.snapshot_path,
+                progress.operation_id, wanted, getattr(progress.replicated, "acknowledged", None))
+
+    def _require_replicas_of_the_first_call(self, simple_name, token, progress: _CommitProgress) -> None:
+        """The same for an operation that is repeated: the call that published
+        it may have raised because too few replicas had it."""
+        wanted = settings.SUPERTABLE_REDIS_WAIT_REPLICAS
+        if wanted <= 0:
+            return
+        org, sup = self.super_table.organization, self.super_table.super_name
+        held_by = self.catalog.replicas_in_step(org, sup, simple_name, token, wanted)
+        if held_by >= wanted:
+            return
+        record = self.catalog.get_operation_receipt(org, sup, simple_name, progress.role_name, progress.operation_id)
+        if record["state"] == "published":          # and not an operation that had nothing to write
+            progress.outcome = CommitOutcome.PUBLISHED
+            raise CommitNotReplicatedError(org, sup, simple_name, record["snapshot_path"],
+                                           progress.operation_id, wanted, held_by)
+
     def _output_failure(self, simple_name, snapshot_path, operation_id, failures):
         org, sup = self.super_table.organization, self.super_table.super_name
         safe = {str(name): redact_text(error) for name, error in failures.items()}
@@ -1379,11 +1720,28 @@ class DataWriter:
                 "failed_outputs": safe,
                 "recorded_at_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
             }, ensure_ascii=False, allow_nan=False))
+            _FAILURES_REDIS_WAS_NOT_TOLD_OF.discard((org, sup, simple_name))
         except Exception as error:
             safe["repair_marker"] = redact_text(error)
+            _FAILURES_REDIS_WAS_NOT_TOLD_OF.add((org, sup, simple_name))
         return SecondaryOutputError(
             org, sup, simple_name, snapshot_path, operation_id, safe,
         )
+
+    def _recovery_failure(self, simple_name, snapshot_path, operation_id, error, lp):
+        """What ``_output_failure`` returns, for an error that reached the
+        write from outside the outputs themselves; recorded as theirs are."""
+        self._record_output_failure(simple_name, snapshot_path, error, lp)
+        failure = self._output_failure(simple_name, snapshot_path, operation_id, {"recovery": error})
+        failure.__cause__ = error
+        return failure
+
+    @staticmethod
+    def _raise_if_asked(output_error) -> None:
+        """Raise the failure of a committed write's outputs where the
+        operator wants it raised; the last thing a write does."""
+        if output_error is not None and settings.SUPERTABLE_RAISE_ON_OUTPUT_FAILURE:
+            raise output_error
 
     def _clear_output_repairs(self, simple_name):
         org, sup = self.super_table.organization, self.super_table.super_name
@@ -1391,6 +1749,7 @@ class DataWriter:
         client = getattr(catalog, "r", None)
         if client is not None:
             client.delete(RK.meta_output_repair_current(org, sup, simple_name))
+
     def _output_repair_path(self, simple_name: str) -> str:
         return os.path.join(
             self.super_table.organization, self.super_table.super_name,
@@ -1420,7 +1779,7 @@ class DataWriter:
             detail["repair_error"] = redact_diagnostic(str(repair_error))
         self.last_output_status = {
             "native": "published", "secondary": "failed", "errors": [detail],
-            "repair_path": path, "repair_recorded": recorded,
+            "repair_path": path, "repair_recorded": recorded, "left_out": {},
         }
         logger.error(lp(
             f"mirroring failed after publication; secondary outputs require repair; "
@@ -1428,14 +1787,40 @@ class DataWriter:
             f"{detail['message']}"
         ))
 
-    def _clear_output_failure(self, simple_name: str) -> None:
+    def _outputs_are_in(self, simple_name: str, lp, *, recorded: bool = True, left_out=None) -> None:
+        """The outputs hold the published snapshot: say so, and clear the
+        records of a failure before, where there may be any (*recorded*).
+
+        The rows are committed and the outputs are written: a record that
+        cannot be cleared is logged and fails nothing.  The one in the
+        storage goes first, so that the one in Redis, which the next write
+        is told of, stays while either may be there.
+
+        *left_out*: ``format -> {column: why}`` of the columns the table has
+        and a mirror's schema has not.  A mirror without the values of a
+        column is not all of the table, and its status is ``partial``.
+        """
         path = self._output_repair_path(simple_name)
-        storage = self.super_table.storage
-        if storage.exists(path):
-            storage.delete(path)
+        left_out = left_out or {}
+        table = (self.super_table.organization, self.super_table.super_name, simple_name)
+        recorded = recorded or table in _FAILURES_REDIS_WAS_NOT_TOLD_OF
+        if recorded:
+            try:
+                storage = self.super_table.storage
+                if storage.exists(path):
+                    storage.delete(path)
+                self._clear_output_repairs(simple_name)
+                _FAILURES_REDIS_WAS_NOT_TOLD_OF.discard(table)
+                recorded = False
+            except Exception as error:   # noqa: BLE001 - whatever it is, the write is in
+                logger.warning(lp(
+                    f"the outputs are up to date, but the record of an earlier failure could not be "
+                    f"cleared: {redact_diagnostic(str(error))}"))
         self.last_output_status = {
-            "native": "published", "secondary": "ok", "errors": [],
-            "repair_path": path, "repair_recorded": False,
+            "native": "published",
+            "secondary": "partial" if any(why != ONLY_NULL for columns in left_out.values()
+                                          for why in columns.values()) else "ok",
+            "errors": [], "repair_path": path, "repair_recorded": recorded, "left_out": left_out,
         }
 
     def _sync_snapshot_outputs(self, simple_name, snapshot, footers, lp, *, tidy=False,
@@ -1444,6 +1829,8 @@ class DataWriter:
         """Refresh every secondary output, or report the authoritative snapshot."""
         enabled = None
         failures = {}
+        # Asked by the schema's round trip; not asked, it may be there.
+        recorded = True
         if store_schema:
             org, sup = self.super_table.organization, self.super_table.super_name
             schema = snapshot.get("schema", {})
@@ -1461,6 +1848,9 @@ class DataWriter:
                         formats = store(org, sup, simple_name, schema_json, **fence)
                     if isinstance(formats, list):
                         enabled = formats
+                    on_record = getattr(self.catalog, "output_failure_on_record", None)
+                    if token and callable(on_record):
+                        recorded = bool(on_record(org, sup, simple_name))
                 else:
                     self.catalog.r.set(RK.schema(org, sup, simple_name), schema_json)
                     self.catalog.r.sadd(RK.meta_table_names(org, sup), simple_name)
@@ -1472,12 +1862,14 @@ class DataWriter:
             options["publication"] = (self.catalog, token, snapshot_path)
         if tidy:
             options["tidy"] = True
+        report = None
         try:
-            MirrorFormats.mirror_if_enabled(
+            report = MirrorFormats.mirror_if_enabled(
                 super_table=self.super_table, table_name=simple_name,
                 simple_snapshot=snapshot, footers=footers, **options,
             )
-        except Exception as error:
+        except (Exception, polars.exceptions.PanicException) as error:
+            # A panic of the frame library is no ``Exception``, and the rows are in.
             # The dispatcher can report the configured format set; this marker
             # names the output family even when the failure is format-specific.
             format_names = set(FormatMirror.normalize(enabled or []))
@@ -1490,8 +1882,8 @@ class DataWriter:
                 simple_name, snapshot_path, next(reversed(failures.values())), lp,
             )
             raise self._output_failure(simple_name, snapshot_path, operation_id, failures)
-        self._clear_output_repairs(simple_name)
-        self._clear_output_failure(simple_name)
+        self._outputs_are_in(simple_name, lp, recorded=recorded,
+                             left_out=report.get("left_out") if isinstance(report, dict) else None)
 
     def _recover_snapshot_outputs(self, simple_name, footers, lp, *, tidy=False, operation_id=None):
         """Recover a published write's outputs from the latest fenced snapshot."""
@@ -1507,7 +1899,7 @@ class DataWriter:
             leaf = self.catalog.get_own_leaf(org, sup, simple_name)
             if leaf is None:
                 # The table was dropped after publication. It owns no outputs now.
-                self._clear_output_repairs(simple_name)
+                self._outputs_are_in(simple_name, lp)
                 return
             snapshot = leaf.get("payload")
             if isinstance(snapshot, dict) and isinstance(snapshot.get("snapshot"), dict):
@@ -1648,6 +2040,8 @@ class DataWriter:
         row given that id would be hidden by it.  Each file is asked for its
         ``__rowid__`` column alone. Every named file and deletion-vector
         part must be readable before new IDs can safely be allocated.
+        How many rows of a file have no id is noted in its entry, which the
+        write records: the column that says it is in hand.
         """
         greatest = None
         for resource in snapshot.get("resources") or []:
@@ -1664,7 +2058,9 @@ class DataWriter:
                     raise SnapshotFileMissing(message) from error
                 raise RuntimeError(message) from error
             if frame is None or ROWID_COL not in frame.columns:
+                resource[row_identity.WITHOUT_ID_KEY] = int(resource.get("rows") or 0) if frame is None else frame.height
                 continue
+            resource[row_identity.WITHOUT_ID_KEY] = frame.get_column(ROWID_COL).null_count()
             held = frame.get_column(ROWID_COL).max()
             if held is not None and (greatest is None or int(held) > greatest):
                 greatest = int(held)
@@ -2247,10 +2643,11 @@ class DataWriter:
         fingerprint = None
         result_tuple = None
         stats_payload = None
+        output_error = None
         self.last_output_status = {
             "native": "pending", "secondary": "pending", "errors": [],
             "repair_path": self._output_repair_path(simple_name),
-            "repair_recorded": False,
+            "repair_recorded": False, "left_out": {},
         }
 
         try:
@@ -2264,6 +2661,7 @@ class DataWriter:
                  table_name=simple_name,
             )
             mark("access")
+            refuse_a_pool_without_threads(f"A write to table '{simple_name}'")
 
             # --- Convert input -------------------------------------------------
             if delete_only:
@@ -2309,6 +2707,7 @@ class DataWriter:
                     org, sup, simple_name, progress.role_name, "write", token, progress.operation_id, fingerprint,
                 )
                 if prior is not None:
+                    self._require_replicas_of_the_first_call(simple_name, token, progress)
                     return tuple(prior)
 
             # System columns are populated by the writer. With no user
@@ -2423,6 +2822,35 @@ class DataWriter:
             # no entry.  The commit then publishes over nothing only.
             built_from_no_table = getattr(simple_table, "to_be_created", False) is True
             last_simple_table, last_simple_table_path = simple_table.get_simple_table_snapshot()
+            simple_table.refuse_if_shared("write to it")
+
+            # --- A column the table's files hold as raw 128-bit numbers --------
+            if made_decimals:
+                _refuse_beside_raw_128_bit_numbers(last_simple_table, made_decimals)
+
+            # --- Column types that cannot stand beside the table's -------------
+            # Before anything compares or stores a value: a column whose
+            # values fit the table's type exactly is of that type from here
+            # on.  The statistics are loaded here instead of a little later,
+            # when this write's own are added to them.  A delete stores
+            # nothing: only its keys are looked at, and none is refused.
+            type_conflicts: list = []
+            if settings.SUPERTABLE_WRITE_TYPE_CHECK_ENABLED and (not delete_only or overwrite_columns):
+                dataframe, type_conflicts = fit_to_the_table(
+                    dataframe, last_simple_table,
+                    lambda: load_stats(last_simple_table.get("stats_file"), allow_cache=True, profiler=profiler),
+                    table_name=simple_name, only=set(overwrite_columns) if delete_only else None,
+                    footer=lambda file: _footer_alone(self.super_table.storage, file),
+                )
+                if delete_only:
+                    type_conflicts = []
+                for conflict in type_conflicts:
+                    # A keyed write can take the other type out of the table
+                    # (asked once its rows are known), by keys that compare.
+                    if not overwrite_columns or conflict.column in overwrite_columns:
+                        raise ValueError(conflict.message)
+                mark("column_types")
+
             # A delete with ``newer_than`` compares its versions in the
             # table's order, as an upsert does (see ``_version_order``).
             version_order, new_version_orders, saved_version_order = (
@@ -2438,10 +2866,6 @@ class DataWriter:
             # commit names it, and Redis publishes only over that very entry.
             base_entry_version = getattr(simple_table, "snapshot_entry_version", None)
             mark("snapshot")
-
-            # --- A column the table's files hold as raw 128-bit numbers --------
-            if made_decimals:
-                _refuse_beside_raw_128_bit_numbers(last_simple_table, made_decimals)
 
             # --- Row ids above every id the table has handed out ---------------
             # The ids were reserved from the Redis counter before the lock.
@@ -2608,6 +3032,16 @@ class DataWriter:
                         "step[stats-prune]: snapshot has no stats_file → no pruning, all candidates retained"
                     ))
                 mark("stats_prune")
+
+            # --- A key column the table does not have ---------------------------
+            _added_keys: list = []
+            _all_incoming = dataframe
+            if overwrite_columns:
+                _match_nothing, _added_keys = _refuse_keys_the_table_lacks(
+                    dataframe, overwrite_columns, newer_than, delete_only,
+                    last_simple_table, stored_stats_df, simple_name)
+                if _match_nothing:
+                    overlapping_files = set()
 
             # File cache: kept for callers that look at it; a delete of every row
             # opens no file any more (see "delete-all" below).
@@ -2816,6 +3250,9 @@ class DataWriter:
                     new_delete_pairs = new_delete_pairs.join(
                         prev_dv_df.select(ROWID_COL), on=ROWID_COL, how="anti",
                     )
+                if _added_keys and new_delete_pairs.height and _one_key_takes_several_rows(
+                        new_delete_pairs, dataframe, overwrite_columns, _added_keys, simple_name):
+                    new_delete_pairs, dataframe = empty_delete_pairs(), _all_incoming
                 deleted = new_delete_pairs.height
                 if delete_all:
                     # Every row the table has: the rows of its files, less the
@@ -2836,6 +3273,12 @@ class DataWriter:
                         for r in (last_simple_table.get("resources") or [])
                         if isinstance(r, dict)
                     ) - _hidden)
+                if type_conflicts:
+                    # A keyed write may bring a column in another type when
+                    # it takes out every row of the files that hold the old
+                    # one: known now, and before anything is written.
+                    _refuse_types_left_beside(
+                        type_conflicts, last_simple_table, new_delete_pairs, prev_dv_df)
                 mark("identify_deletes")
                 logger.debug(lp(
                     f"step[deletes]: tombstoning {deleted} live row(s) this write "
@@ -2900,8 +3343,10 @@ class DataWriter:
 
                 if do_insert:
                     with ThreadPoolExecutor(max_workers=2) as _ex:
-                        _f_data = _ex.submit(_write_data_branch)
-                        _f_tomb = _ex.submit(_write_tombstone_branch)
+                        # In copies of this context: what each branch
+                        # stores is listed as this write's (FILES_MADE).
+                        _f_data = _ex.submit(copy_context().run, _write_data_branch)
+                        _f_tomb = _ex.submit(copy_context().run, _write_tombstone_branch)
                         # .result() re-raises in the parent: a failure in either
                         # PUT aborts the write before any snapshot commit, exactly
                         # as the former sequential path did (an orphaned immutable
@@ -2982,6 +3427,15 @@ class DataWriter:
                 # under another name stays with its vector pairs, as a drain
                 # keeps it (files_kept_for_their_names).
                 _kept_for_names: set = set()
+                # What each file the maintenance below writes was written
+                # from: it takes that file's place in the table's list
+                # (``SimpleTable.update``).
+                _placed: dict = {}
+                # None of the maintenance from here on ends the write.
+                upkeep = _Upkeep(
+                    simple_table.storage, simple_table.simple_dir,
+                    (last_simple_table.get("stats_file"), last_simple_table_path),
+                    (footer_md_cache, _placed), profiler, lp)
                 if _reclaim_possible:
                     def _keep(dead, _found=_kept_for_names, _dv=combined_tombstone_df):
                         kept = files_kept_for_their_names(last_simple_table, stored_stats_df, dead,
@@ -2989,7 +3443,8 @@ class DataWriter:
                         _found.update(kept)
                         return kept
                     reclaimed_files, reclaimed_tomb_path, reclaimed_dv = (
-                        reclaim_fully_dead_files(
+                        upkeep.run(
+                            "taking fully deleted files out of the table", reclaim_fully_dead_files,
                             resources=last_simple_table.get("resources") or [],
                             combined_dv=combined_tombstone_df,
                             tombstone_dir=tombstone_dir,
@@ -2998,7 +3453,7 @@ class DataWriter:
                             named_by_this_write=new_delete_pairs,
                             names_are_true=vector_vouched_for,
                             keep=_keep,
-                        )
+                        ) or (set(), None, None)
                     )
                     if reclaimed_files:
                         sunset_files |= reclaimed_files
@@ -3013,6 +3468,11 @@ class DataWriter:
                             f"reclaimed {len(reclaimed_files)} fully-deleted "
                             f"file(s); deletion-vector now {tombstone_rows} rows"
                         ))
+                for conflict in type_conflicts:
+                    # The files all of whose rows went stayed in the table
+                    # (for their names): their type did too.
+                    if not conflict.files <= sunset_files:
+                        raise ValueError(conflict.message)
                 mark("reclaim_dead_files")
 
                 # 4. Threshold compaction (two triggers, same physical step):
@@ -3078,15 +3538,22 @@ class DataWriter:
                     combined_tombstone_df is not None
                     and combined_tombstone_df.height - _pairs_kept >= _max_tombstone_rows(table_config)
                 )
+                # Maintenance that failed in an earlier write is not tried
+                # again by each one after it.
+                if last_simple_table.get(MAINTENANCE_WAIT_KEY) and (compaction_gate or tombstone_threshold_hit):
+                    if compaction_gate and _maintenance_waits(
+                            last_simple_table, "small_files", count_small_files(post_write_resources, table_config)):
+                        compaction_gate = False
+                        profiler.add("maintenance_waits", 1)
+                    if tombstone_threshold_hit and _maintenance_waits(
+                            last_simple_table, "tombstone_rows", tombstone_rows):
+                        tombstone_threshold_hit = False
+                        profiler.add("maintenance_waits", 1)
 
                 # Snapshot the shared I/O counters BEFORE the compaction phases so
                 # the reads/writes they perform can be attributed precisely (the
                 # incoming-data write already ran above, so any delta below is
                 # purely compaction).  Trackers default to "phase did not run".
-                # What each file the two phases write was written from: it
-                # takes that file's place in the table's list
-                # (``SimpleTable.update``).
-                _placed: dict = {}
                 _cio_files0 = profiler.counts.get("files_written", 0)
                 _cio_bw0 = profiler.counts.get("bytes_written", 0)
                 _cio_fr0 = profiler.counts.get("files_read", 0)
@@ -3105,6 +3572,7 @@ class DataWriter:
                 # Phase A — drain the deletion-vector when either trigger fires
                 # and a vector is actually live (freshly built this write OR
                 # carried forward from a prior one).
+                _unread: set = set()
                 if tombstone_threshold_hit or compaction_gate:
                     dv_to_drain = combined_tombstone_df
                     if dv_to_drain is None and tombstone_path:
@@ -3117,10 +3585,32 @@ class DataWriter:
                         # last.  required: every part, or no drain — and no
                         # merge after it of files the vector still names.
                         if prev_dv_df is None:
-                            prev_dv_df = load_tombstone(
+                            prev_dv_df = upkeep.run(
+                                "loading the deletion vector", load_tombstone,
                                 tombstone_path, allow_cache=True, required=True,
                                 profiler=profiler)
                         dv_to_drain = prev_dv_df
+                    # Small files that are to be merged need their own dead
+                    # rows taken out, and no other file's.  The whole vector
+                    # used to be drained for them: a hundred small upserts,
+                    # and the next one copied every large file that had one
+                    # dead row.  The other files' pairs stay in the vector
+                    # until it has grown to max_tombstone_rows.
+                    _whole_dv, _not_asked = dv_to_drain, None
+                    if (dv_to_drain is not None and not tombstone_threshold_hit
+                            and TOMBSTONE_FILE_COL in dv_to_drain.columns):
+                        # Small as stored and a gigabyte decoded, as the
+                        # merges of an older release left them: found out
+                        # first, for the drain reads a file whole.
+                        _in_dv = set(dv_to_drain.get_column(TOMBSTONE_FILE_COL).unique().to_list())
+                        _to_drain = [r for r in small_files(post_write_resources, table_config) if r["file"] in _in_dv]
+                        measure_small_files(_to_drain, table_config, kinds_for_merging(
+                            _merge_stats, [r["file"] for r in _to_drain], footers=footer_md_cache), profiler)
+                        _in_small = polars.col(TOMBSTONE_FILE_COL).is_in(
+                            [r["file"] for r in small_files(post_write_resources, table_config)]
+                        ).fill_null(False)
+                        _not_asked = dv_to_drain.filter(~_in_small)
+                        dv_to_drain = dv_to_drain.filter(_in_small)
                     if dv_to_drain is not None and dv_to_drain.height > 0:
                         # footer_md_out: the footers of the files both phases
                         # write join the incoming file's in footer_md_cache, so
@@ -3128,45 +3618,57 @@ class DataWriter:
                         # Each was fetched whole for step 6, and once more for
                         # the schema when files were merged, under this lock.
                         _not_drained: list = []
-                        removed, tomb_new, tomb_sunset = compact_tombstones(
-                            snapshot=last_simple_table,
-                            tombstone_df=dv_to_drain,
-                            data_dir=simple_table.data_dir,
-                            compression_level=compression_level,
-                            table_config=table_config,
-                            profiler=profiler,
-                            footer_md_out=footer_md_cache,
-                            left_out=_not_drained,
-                            placed=_placed,
-                        )
-                        new_resources.extend(tomb_new)
-                        sunset_files |= tomb_sunset
-                        # The vector is consumed, apart from the pairs whose
-                        # rows were not where it said: those stay the table's
-                        # vector, or the rows come back (undrained_vector).
-                        tombstone_path, combined_tombstone_df = undrained_vector(
-                            _not_drained, tombstone_dir, compression_level,
-                            profiler=profiler, drained=dv_to_drain,
-                            pointer=tombstone_path,
-                            earlier=prev_dv_df, earlier_pointer=prev_tombstone_path)
-                        tombstone_rows = (
-                            combined_tombstone_df.height
-                            if combined_tombstone_df is not None else 0
-                        )
-                        _drained_this_write = True
-                        _tomb_phase_ran = True
-                        _tomb_removed = removed
-                        _tomb_files_touched = len(tomb_sunset)
-                        _tomb_files_written = len(tomb_new)
-                        # Distinct files named in the deletion-vector — set by
-                        # compact_tombstones this call (one call per write).
-                        _tomb_files_total = int(
-                            profiler.counts.get("tombstone_files_total", 0)
-                        )
-                        logger.info(lp(
-                            f"tombstone compaction removed {removed} rows "
-                            f"from {len(tomb_sunset)} files"
-                        ))
+
+                        def _drain():
+                            drained = compact_tombstones(
+                                snapshot=last_simple_table,
+                                tombstone_df=dv_to_drain,
+                                data_dir=simple_table.data_dir,
+                                compression_level=compression_level,
+                                table_config=table_config,
+                                profiler=profiler,
+                                footer_md_out=footer_md_cache,
+                                left_out=_not_drained,
+                                placed=_placed,
+                                unread=_unread,
+                            )
+                            # The vector is consumed, apart from the pairs whose
+                            # rows were not where it said: those stay the table's
+                            # vector, or the rows come back (undrained_vector).
+                            return (*drained, *undrained_vector(
+                                _not_drained, tombstone_dir, compression_level,
+                                profiler=profiler, drained=_whole_dv,
+                                pointer=tombstone_path,
+                                earlier=prev_dv_df, earlier_pointer=prev_tombstone_path,
+                                not_asked=_not_asked))
+
+                        _named = (set(dv_to_drain.get_column(TOMBSTONE_FILE_COL).unique().to_list())
+                                  if TOMBSTONE_FILE_COL in dv_to_drain.columns else set())
+                        drained = upkeep.run("draining the deletion vector", _drain, rewrites=sum(
+                            int(r.get("file_size") or 0) for r in (last_simple_table.get("resources") or [])
+                            if r.get("file") in _named))
+                        if drained is not None:
+                            removed, tomb_new, tomb_sunset, tombstone_path, combined_tombstone_df = drained
+                            new_resources.extend(tomb_new)
+                            sunset_files |= tomb_sunset
+                            tombstone_rows = (
+                                combined_tombstone_df.height
+                                if combined_tombstone_df is not None else 0
+                            )
+                            _drained_this_write = True
+                            _tomb_phase_ran = True
+                            _tomb_removed = removed
+                            _tomb_files_touched = len(tomb_sunset)
+                            _tomb_files_written = len(tomb_new)
+                            # Distinct files named in the deletion-vector — set by
+                            # compact_tombstones this call (one call per write).
+                            _tomb_files_total = int(
+                                profiler.counts.get("tombstone_files_total", 0)
+                            )
+                            logger.info(lp(
+                                f"tombstone compaction removed {removed} rows "
+                                f"from {len(tomb_sunset)} files"
+                            ))
 
                 # 5. Pin the (carried-forward / new / cleared) tombstone pointer
                 #    and its row count.
@@ -3196,7 +3698,7 @@ class DataWriter:
                 # / sunset_files feed build_stats and simple_table.update).
                 compaction_ran = False
                 _comp_left = 0
-                if compaction_gate:
+                if compaction_gate and upkeep.failed is None:
                     live_resources = [
                         r for r in (last_simple_table.get("resources") or [])
                         if r.get("file") not in sunset_files
@@ -3204,6 +3706,16 @@ class DataWriter:
                     live_resources += [
                         r for r in new_resources if r.get("file") not in sunset_files
                     ]
+                    # A file the vector still names is not merged: its dead
+                    # rows would go on into a file no pair names.
+                    _live_dv = combined_tombstone_df if (
+                        combined_tombstone_df is not None or _drained_this_write) else prev_dv_df
+                    _still_named = (set(_live_dv.get_column(TOMBSTONE_FILE_COL).unique().to_list())
+                                    if _live_dv is not None else set())
+                    _set_aside = [r.get("file") for r in small_files(live_resources, table_config)
+                                  if r.get("file") in _still_named] if _still_named else []
+                    if _set_aside:
+                        live_resources = [r for r in live_resources if r.get("file") not in _still_named]
                     # Not every small file, every time.  A merge the file
                     # count triggered writes a file that is small again, so
                     # taking it into each later merge read and rewrote it,
@@ -3235,7 +3747,9 @@ class DataWriter:
                     # footers of the files this write wrote) say it of all:
                     # the merge then reads no file it has nothing to merge
                     # with, and takes files of one kind together.
-                    considered, comp_rows, comp_new, comp_sunset = compact_resources(
+                    merged = upkeep.run(
+                        "merging small files", compact_resources,
+                        rewrites=sum(int(r.get("file_size") or 0) for r in to_merge),
                         snapshot={"resources": to_merge},
                         data_dir=simple_table.data_dir,
                         compression_level=compression_level,
@@ -3247,8 +3761,10 @@ class DataWriter:
                             _merge_stats, [r.get("file") for r in to_merge], footers=footer_md_cache),
                         placed=_placed,
                     )
-                    remember_files_left_alone(simple_table.data_dir, [
-                        r.get("file") for r in to_merge if r.get("file") not in comp_sunset])
+                    considered, comp_rows, comp_new, comp_sunset = merged or (0, 0, [], set())
+                    if merged is not None:
+                        remember_files_left_alone(simple_table.data_dir, _set_aside + [
+                            r.get("file") for r in to_merge if r.get("file") not in comp_sunset])
                     if comp_new or comp_sunset:
                         _comp_considered = considered
                         _comp_files_written = len(comp_new)
@@ -3268,6 +3784,24 @@ class DataWriter:
                             f"into {len(comp_new)} file(s) ({comp_rows} rows)"
                         ))
                 mark("compact_small")
+                if compaction_gate or tombstone_threshold_hit:
+                    # What was tried here and not done waits; what was done
+                    # does not any more.
+                    _wait = dict(last_simple_table.pop(MAINTENANCE_WAIT_KEY, None) or {})
+                    if compaction_gate:
+                        _wait.pop("small_files", None)
+                        if upkeep.failed is not None:
+                            _wait["small_files"] = count_small_files(
+                                [r for r in (last_simple_table.get("resources") or [])
+                                 if r.get("file") not in sunset_files] + new_resources, table_config)
+                    if tombstone_threshold_hit:
+                        _wait.pop("tombstone_rows", None)
+                        # The rows of a file that cannot be read can keep the
+                        # vector full: not every write drains the others for it.
+                        if _unread or not _drained_this_write:
+                            _wait["tombstone_rows"] = int(tombstone_rows)
+                    if _wait:
+                        last_simple_table[MAINTENANCE_WAIT_KEY] = _wait
 
                 # Precise, single-line attribution of the compaction work done
                 # INSIDE this write: which gate fired, what each phase touched,
@@ -3494,6 +4028,9 @@ class DataWriter:
                     simple_table.to_be_created = False
                 mark("bump_root")
 
+                # The rows are in.  A caller told of an error writes them
+                # again, so what fails from here on is reported (the status,
+                # the log, the metric) and the write goes on to its end.
                 try:
                     if without_the_lock:
                         self._recover_snapshot_outputs(
@@ -3503,13 +4040,11 @@ class DataWriter:
                         self._sync_snapshot_outputs(simple_name, new_snapshot_dict, footer_md_cache, lp,
                                                     token=token, snapshot_path=new_snapshot_path,
                                                     operation_id=progress.operation_id)
-                except SecondaryOutputError:
-                    raise
+                except SecondaryOutputError as error:
+                    output_error = error
                 except Exception as error:
-                    raise self._output_failure(
-                        simple_name, new_snapshot_path, progress.operation_id,
-                        {"recovery": error},
-                    ) from error
+                    output_error = self._recovery_failure(
+                        simple_name, new_snapshot_path, progress.operation_id, error, lp)
                 mark("mirror")
 
                 # Prepare monitoring payload (NOT writing, only enqueue later)
@@ -3666,6 +4201,8 @@ class DataWriter:
         except Exception:
             pass  # Never fail a write due to audit
 
+        self._require_replicas(simple_name, progress)
+        self._raise_if_asked(output_error)
         return result_tuple
 
     def compact(
@@ -3765,10 +4302,11 @@ class DataWriter:
         released = False
         fingerprint = None
         stats_payload: dict | None = None
+        output_error = None
         self.last_output_status = {
             "native": "pending", "secondary": "pending", "errors": [],
             "repair_path": self._output_repair_path(simple_name),
-            "repair_recorded": False,
+            "repair_recorded": False, "left_out": {},
         }
         result: dict = {
             "query_id": qid,
@@ -3823,6 +4361,7 @@ class DataWriter:
                 table_name=simple_name,
             )
             mark("access")
+            refuse_a_pool_without_threads(f"A compaction of table '{simple_name}'")
 
             # --- Per-simple Redis lock ----------------------------------------
             token = uuid.uuid4().hex
@@ -3848,6 +4387,7 @@ class DataWriter:
                     org, sup, simple_name, progress.role_name, "compact", token, progress.operation_id, fingerprint,
                 )
                 if prior is not None:
+                    self._require_replicas_of_the_first_call(simple_name, token, progress)
                     return prior
 
             # --- Read last snapshot — refuse to bootstrap ---------------------
@@ -3861,6 +4401,7 @@ class DataWriter:
             last_simple_table, last_simple_table_path = (
                 simple_table.get_simple_table_snapshot()
             )
+            simple_table.refuse_if_shared("compact it")
             # As in ``write``: the commit publishes only over this entry.
             base_entry_version = getattr(simple_table, "snapshot_entry_version", None)
             # As in ``write``: asked of the snapshot as it was read.
@@ -4187,6 +4728,8 @@ class DataWriter:
                     _, compacted_orders, _ = _version_order(last_simple_table, None, None)
                     if compacted_orders is not None:
                         last_simple_table[_VERSION_ORDERS] = compacted_orders
+                # The work a write gave up is done.
+                last_simple_table.pop(MAINTENANCE_WAIT_KEY, None)
                 new_snapshot_dict, new_snapshot_path = simple_table.update(
                     update_new_resources,
                     all_sunset,
@@ -4232,13 +4775,11 @@ class DataWriter:
                                                     lp, tidy=True, store_schema=False,
                                                     token=token, snapshot_path=new_snapshot_path,
                                                     operation_id=progress.operation_id)
-                except SecondaryOutputError:
-                    raise
+                except SecondaryOutputError as error:
+                    output_error = error
                 except Exception as error:
-                    raise self._output_failure(
-                        simple_name, new_snapshot_path, progress.operation_id,
-                        {"recovery": error},
-                    ) from error
+                    output_error = self._recovery_failure(
+                        simple_name, new_snapshot_path, progress.operation_id, error, lp)
                 mark("mirror")
 
                 # --- Final stats payload -----------------------------------------
@@ -4247,7 +4788,8 @@ class DataWriter:
                 stats_payload["duration"] = round(time.time() - t0, 6)
                 stats_payload["timings"] = {k: round(v, 6) for k, v in timings.items()}
                 if receipt is None:
-                    result.update(duration=stats_payload["duration"], timings=stats_payload["timings"])
+                    result.update(duration=stats_payload["duration"], timings=stats_payload["timings"],
+                                  output_status=self.last_output_status)
 
                 logger.info(lp(
                     f"compact: files {files_before} → {len(new_resources_list)} "
@@ -4334,6 +4876,8 @@ class DataWriter:
         except Exception:
             pass
 
+        self._require_replicas(simple_name, progress)
+        self._raise_if_asked(output_error)
         return result
 
     @staticmethod

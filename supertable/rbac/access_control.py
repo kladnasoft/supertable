@@ -1,6 +1,9 @@
 # supertable/rbac/access_control.py
 
+import functools as _functools
 import json as _json
+import re as _re
+from fnmatch import fnmatchcase as _fnmatchcase
 from typing import Any, Dict, List, Optional, Tuple
 
 import redis as _redis
@@ -18,14 +21,21 @@ from supertable.rbac.permissions import has_permission, Permission, RoleType
 from supertable.rbac.filter_builder import FilterBuilder
 from supertable.rbac.row_column_security import (
     EXACT_POLICY_IDENTIFIERS,
+    names_a_table,
     normalize_allowed_columns,
     normalize_excluded_columns,
+    restricts_its_table,
     uses_exact_policy_identifiers,
 )
 from supertable.utils.helper import fold_column_name
 from supertable.utils.sql_parser import SQLParser
 
 _CATALOG_AS_DEFINED = RedisCatalog
+
+#: The table the quality checks write their results to
+#: (``quality.history.HISTORY_TABLE``).  Its rows hold the smallest, largest
+#: and average value of the columns of every table, read as superadmin.
+_QUALITY_HISTORY = "__data_quality__"
 
 
 def _resolve_role(role_manager: RoleManager, role_name: str) -> dict:
@@ -82,7 +92,7 @@ def _normalize_tables(role_tables) -> dict:
     return {}
 
 
-def _resolve_table_entry(role_tables: dict, table_name: str) -> dict:
+def _resolve_table_entry(role_tables: dict, table_name: str, writing: bool = False) -> dict:
     """Look up a table's permission entry from the role definition.
 
     Returns the table-specific entry if it exists, otherwise the ``"*"``
@@ -101,6 +111,19 @@ def _resolve_table_entry(role_tables: dict, table_name: str) -> dict:
     The name asked for is taken as it is.  A table asked for as ``ORDERS``
     is no table, and is not looked up under the entry ``orders``: it is
     refused here as it always was.
+
+    Two tables are not covered by the ``"*"`` entry, though they have no
+    entry of their own (:func:`_why_the_wildcard_is_not_taken`):
+
+      * the history of the quality checks, for a role that is restricted on
+        any table: it holds values of the columns and rows of all of them;
+      * a table a restricting entry may have been written for under a key that
+        names no table (``"hr_*"``, ``"lake.payroll"``, ``"payroll "``).  Such
+        an entry was never found, and the table had the wildcard's access.
+
+    *writing* asks for a check that takes no notice of columns and filters: an
+    entry that only narrows a read lets a write pass under its own name, and
+    under a key that names no table as well.
     """
     entry = role_tables.get(table_name)
     if table_name in role_tables and entry != {}:
@@ -117,19 +140,117 @@ def _resolve_table_entry(role_tables: dict, table_name: str) -> dict:
             entry = role_tables[spelled_otherwise[0]]
             if entry != {}:
                 return entry
+        if "*" in role_tables and _why_the_wildcard_is_not_taken(role_tables, table_name, writing):
+            return None
     return role_tables.get("*")
 
 
-def _check_table_access(role_tables: dict, table_name: str, permission_label: str) -> None:
+def _why_the_wildcard_is_not_taken(role_tables: dict, table_name: str, writing: bool = False) -> str:
+    """Why a table without an entry of its own is not read under ``"*"``, with
+    what to do about it, for the refusal; ``""`` when it is."""
+    if table_name == _QUALITY_HISTORY and any(map(restricts_its_table, role_tables.values())):
+        return (
+            f" It holds values of the columns and rows of every table, and this role is "
+            f"restricted on some: its '*' entry does not cover it. Add an entry "
+            f"'{_QUALITY_HISTORY}' to the role to allow it."
+        )
+    for name, entry in role_tables.items():
+        if names_a_table(name) or not _may_mean(name, table_name):
+            continue
+        holds_back = not _entry_allows_access(entry) if writing else restricts_its_table(entry)
+        if holds_back:
+            return (
+                f" The role has an entry {name!r}, which names no table and may be meant for "
+                f"this one: the '*' entry is not taken for it. Ask the role owner to write "
+                f"one entry for each table under its simple name."
+            )
+    return ""
+
+
+def _may_mean(key, table_name: str) -> bool:
+    """Whether an entry's *key* that names no table may be meant for *table_name*.
+
+    Only letters, digits and wildcards are compared: quotes, spaces and the
+    SuperTable's name in front of the table's say how the key was written and
+    not which table is meant.  A key can also list several (``"payroll,
+    salaries"``), and is then meant for each.
+    """
+    text = fold_column_name(str(key)).replace("%", "*")
+    name = _re.sub(r"[^a-z0-9]", "", table_name)
+    listed = (text, *_re.split(r"[\s,;|/&+]+", text))
+    meant = (_re.sub(r"[^a-z0-9*?]", "", part)
+             for each in listed for part in (each, each.rsplit(".", 1)[-1]))
+    return any(part and _fnmatchcase(name, part) for part in meant)
+
+
+def _check_table_access(
+    role_tables: dict, table_name: str, permission_label: str, writing: bool = False,
+) -> None:
     """Raise ``PermissionError`` if the table is not covered by the role.
 
     ``permission_label`` is used in the error message (e.g. "WRITE", "META").
     """
-    entry = _resolve_table_entry(role_tables, table_name)
+    entry = _resolve_table_entry(role_tables, table_name, writing)
     if not _entry_allows_access(entry):
         raise PermissionError(
             f"You don't have permission to {permission_label} table '{table_name}'."
+            f"{_reason(role_tables, table_name, writing)}"
         )
+
+
+def _reason(role_tables: dict, table_name: str, writing: bool = False) -> str:
+    """What a refusal of *table_name* adds when a ``"*"`` entry that grants
+    access was not taken for it."""
+    if (_entry_allows_access(role_tables.get("*"))
+            and _resolve_table_entry(role_tables, table_name, writing) is None):
+        return _why_the_wildcard_is_not_taken(role_tables, table_name, writing)
+    return ""
+
+
+def _role_tables(role_info: dict) -> dict:
+    """The table entries of a role document, as the checks look them up.
+
+    Entries that restrict nothing because no table can have their name are
+    reported in the log, once for each role and set of names.
+
+    A superadmin, and an admin its entries do not hold, read every table
+    whole whatever the entries say, so the history of the quality checks is
+    theirs under ``"*"`` (:func:`_why_the_wildcard_is_not_taken`): that entry
+    is written out for it.
+    """
+    tables = _normalize_tables(role_info.get("tables", {}))
+    if "*" not in tables:
+        return tables
+    stray = tuple(name for name in tables if not names_a_table(name))
+    if stray:
+        _report_entries_without_a_table(
+            str(role_info.get("role_name") or role_info.get("role_id") or "?"), stray)
+    role_type = role_info.get("role")
+    if (
+        role_type == RoleType.SUPERADMIN.value
+        or (role_type == RoleType.ADMIN.value and _an_admin_is_unrestricted(tables))
+    ) and _resolve_table_entry(tables, _QUALITY_HISTORY) is None:
+        return {**tables, _QUALITY_HISTORY: tables["*"]}
+    return tables
+
+
+@_functools.lru_cache(maxsize=1024)
+def _report_entries_without_a_table(role_name: str, names: tuple) -> None:
+    logger.warning(
+        f"[rbac] role '{role_name}' has entries that name no table and restrict nothing: "
+        f"{', '.join(map(repr, names))}. A table such an entry may be meant for is refused to "
+        f"the role where its '*' entry would have been taken. Write one entry for each table "
+        f"under its simple name."
+    )
+
+
+def _an_admin_is_unrestricted(role_tables: dict) -> bool:
+    """The legacy bypass: an admin is held to its entries only when one of
+    them denies a table or excludes a column."""
+    return not any(
+        not _entry_allows_access(entry) or entry.get("exclude_columns") not in (None, [])
+        for entry in role_tables.values()
+    )
 
 
 def _check_operation_access(
@@ -152,8 +273,9 @@ def _check_operation_access(
     role_info = _check_scope_access(
         super_name, organization, role_name, permission, label,
     )
-    role_tables = _normalize_tables(role_info.get("tables", {}))
-    _check_table_access(role_tables, table_name, label)
+    role_tables = _role_tables(role_info)
+    _check_table_access(role_tables, table_name, label,
+                        writing=permission in (Permission.WRITE, Permission.CONTROL))
     return role_tables
 
 
@@ -255,13 +377,14 @@ def _check_readonly_guard(
 ) -> None:
     """Block mutations on read-only SuperTables (snapshot clones, replicas, locked).
 
-    Failure handling is split on purpose. A Redis outage passes: every other
-    part of the check needs Redis too — ``_resolve_role`` cannot read the role
-    — so the call is about to be denied anyway, and blocking here would only
-    replace a clear error with a confusing one.
+    A flag that cannot be read fails **closed**, whatever the cause. An outage
+    raises a Redis error of its own kind, which says to retry. It passed here
+    once, on the reasoning that the role lookup after it needs Redis too and
+    would fail as well; an outage that ended between the two let a write into
+    a locked lake.
 
-    Anything else fails **closed**. The distinction matters because the root
-    document can be unreadable while Redis is perfectly healthy: ``get_root``
+    Anything else is a ``PermissionError``. The root document can be
+    unreadable while Redis is perfectly healthy: ``get_root``
     catches only ``redis.RedisError``, so a malformed ``meta:root`` raises
     ``JSONDecodeError`` straight through. Under the old blanket
     ``except Exception: pass`` that was a silent skip — one corrupt key and
@@ -271,14 +394,32 @@ def _check_readonly_guard(
     """
     try:
         root = RedisCatalog().get_root(organization, super_name)
-    except _redis.RedisError:
-        return  # Redis is down; the role lookup below will fail too.
+    except _redis.RedisError as e:
+        raise _unread_root(super_name, organization, label, e) from e
     except PermissionError:
         raise
     except Exception as e:
         raise _unverifiable_root(super_name, organization, label, e)
 
     _refuse_if_read_only(root, label, super_name if check_replica else None)
+
+
+def _unread_root(
+    super_name: str, organization: str, label: str, error: _redis.RedisError,
+) -> Exception:
+    """The error to raise when Redis did not give the lake's root document.
+
+    An outage keeps its kind, for callers that retry one. A Redis that
+    answers and will not hand the document out (missing rights, a key of
+    another type) is not one: that is a refusal, as for a malformed document.
+    """
+    if isinstance(error, _redis.exceptions.NoPermissionError) or str(error).startswith("WRONGTYPE"):
+        return _unverifiable_root(super_name, organization, label, error)
+    kind = (_redis.TimeoutError if isinstance(error, _redis.TimeoutError) else
+            _redis.ConnectionError if isinstance(error, _redis.ConnectionError) else _redis.RedisError)
+    return kind(
+        f"Could not read from Redis whether this SuperTable is read-only. Cannot {label}. Retry the request."
+    )
 
 
 def _unverifiable_root(
@@ -526,8 +667,8 @@ def check_write_access(
     # follows is _check_operation_access on a role document already read.
     role_info = _usable_role(role_info, role_name)
     _require_permission(role_info, role_name, Permission.WRITE, label)
-    role_tables = _normalize_tables(role_info.get("tables", {}))
-    _check_table_access(role_tables, table_name, label)
+    role_tables = _role_tables(role_info)
+    _check_table_access(role_tables, table_name, label, writing=True)
 
 
 def check_meta_access(
@@ -617,11 +758,8 @@ def _read_scope(
     if role_type is RoleType.SUPERADMIN:
         return None
 
-    role_tables = _normalize_tables(role_info.get("tables", {}))
-    if role_type is RoleType.ADMIN and not any(
-        not _entry_allows_access(entry) or entry.get("exclude_columns") not in (None, [])
-        for entry in role_tables.values()
-    ):
+    role_tables = _role_tables(role_info)
+    if role_type is RoleType.ADMIN and _an_admin_is_unrestricted(role_tables):
         return None
     default_entry = role_tables.get("*")
 
@@ -732,6 +870,7 @@ def restrict_read_access(
         if not _entry_allows_access(table_entry):
             raise PermissionError(
                 f"You don't have permission to read table '{pt.simple_name}'."
+                f"{_reason(role_tables, pt.simple_name)}"
             )
 
         allowed_columns, excluded_columns = _column_policy(
@@ -799,7 +938,8 @@ def restrict_read_access(
                 )
                 raise PermissionError(
                     f"You don't have permission to read table "
-                    f"'{td.simple_name}'."
+                    f"'{td.simple_name}'. The row filter of role '{role_name}' cannot be "
+                    f"applied; an administrator has to save the role with a valid one."
                 ) from exc
 
             generated = fb.filter_query
@@ -937,7 +1077,7 @@ def resolve_role_access_context(
         raise PermissionError(f"You don't have permission to {label}.")
     if not has_permission(role_type, permission):
         raise PermissionError(f"You don't have permission to {label}.")
-    tables = _normalize_tables(role_info.get("tables"))
+    tables = _role_tables(role_info)
     identity = {
         "role_id": role_info.get("role_id", ""),
         "role": role_type.value,
@@ -974,6 +1114,7 @@ def resolve_table_policy(
     if not _entry_allows_access(entry):
         raise PermissionError(
             f"You don't have permission to {permission_label} table '{table_name}'."
+            f"{_reason(context.tables, table_name)}"
         )
     return entry
 
@@ -1035,6 +1176,13 @@ def check_read_access(
     no SQL table of their own, but exposing their row values still requires
     READ, never merely META.  ``require_unfiltered`` refuses a scoped policy
     outright, because a staging object cannot have a row filter applied to it.
+
+    With it, ``"*"`` and the SuperTable's own name ask for the lake as a whole:
+    a staged file does not say which table its rows belong to.  Every entry of
+    the role has to show its table whole then.  The ``"*"`` entry alone was
+    looked at, and a role ``{"*": <everything>, "payroll": <two columns>}``
+    was let read a staged payroll file with every column.  A caller that knows
+    the table the rows belong to names it, and is held to that table's entry.
     """
     if type(require_unfiltered) is not bool:
         raise TypeError("require_unfiltered must be a boolean")
@@ -1053,6 +1201,17 @@ def check_read_access(
             f"Scoped table policy for '{table_name}' cannot read an "
             "unfiltered staging object."
         )
+    if require_unfiltered and table_name in ("*", super_name) and not (
+        context.role_type is RoleType.SUPERADMIN
+        or (context.role_type is RoleType.ADMIN and _an_admin_is_unrestricted(context.tables))
+    ):
+        for name, table_entry in {"*": None, **context.tables}.items():
+            if restricts_its_table(table_entry):
+                raise PermissionError(
+                    f"Role '{role_name}' may not read all of table '{name}', and a staged "
+                    f"file does not say which table its rows belong to: this role cannot "
+                    f"read an unfiltered staging object."
+                )
 
 
 def check_create_access(

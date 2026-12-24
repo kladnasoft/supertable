@@ -18,6 +18,28 @@ import json
 from typing import Any, Dict, List, Optional
 
 
+def refuse_a_linked_share(simple_name: str, what: str, *documents: Any) -> None:
+    """Raise ``PermissionError`` when *documents* (a table's catalog entry, its
+    payload, its snapshot) carry the marker of a linked share.
+
+    A share is read through the provider's row filter and column list.  What
+    writes, merges, mirrors or exports a table works on whole files and knows
+    of neither: it copied the hidden rows and columns into the consumer's lake,
+    where they stayed when the share was withdrawn, and a table written once no
+    longer followed the provider's.  ``SUPERTABLE_LINKED_SHARE_WRITES`` lets
+    it be done all the same.
+    """
+    from supertable.config.settings import settings
+    from supertable.meta_reader import _carries_linked_share
+
+    if _carries_linked_share(*documents) and not settings.SUPERTABLE_LINKED_SHARE_WRITES:
+        raise PermissionError(
+            f"Table '{simple_name}' is a linked share of another SuperTable. Cannot {what}: "
+            f"the rows and columns the share hides would be copied into this SuperTable. "
+            f"Write to a table of its own (SUPERTABLE_LINKED_SHARE_WRITES=true allows it)."
+        )
+
+
 def _spark_type_from_polars_dtype(dtype: Any) -> str:
     """Best-effort mapping from Polars dtype to Spark/Delta type string."""
     try:
@@ -677,9 +699,13 @@ class SimpleTable:
         read from no entry (``snapshot_entry_version`` is ``None``).  The
         snapshot built from it is published over nothing
         (``RedisCatalog.commit_leaf_and_bump_root(over_nothing=True)``).
+
+        ``refuse_if_shared(what)`` then answers for what was read: a share can
+        be marked on the entry, in its payload or in the snapshot file only.
         """
         if self.__dict__.get("to_be_created"):
             self.snapshot_entry_version = None
+            self._read_from = ()
             return self._snapshot_of_no_files(), None
 
         # The entry this object was opened with (``keep_leaf``), used once.
@@ -699,6 +725,7 @@ class SimpleTable:
         self.snapshot_entry_version = version if type(version) is int else None
 
         payload = ptr.get("payload") if isinstance(ptr, dict) else None
+        self._read_from = (ptr, payload)
         if isinstance(payload, dict):
             # Common: payload is the snapshot dict itself.
             if isinstance(payload.get("resources"), list):
@@ -706,10 +733,16 @@ class SimpleTable:
             # Also support nested snapshot shapes.
             snap = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else None
             if isinstance(snap, dict) and isinstance(snap.get("resources"), list):
+                self._read_from = (ptr, payload, snap)
                 return snap, path
 
         data = self.storage.read_json(path)
+        self._read_from = (ptr, payload, data)
         return data, path
+
+    def refuse_if_shared(self, what: str) -> None:
+        """Refuse *what* when the snapshot last read is that of a linked share."""
+        refuse_a_linked_share(self.simple_name, what, *self.__dict__.get("_read_from", ()))
 
     def export_to(self, target_dir: str, compression_level: int = 3, small_only: bool = False):
         """Write a standalone copy of the current data into ``target_dir``.
@@ -748,6 +781,7 @@ class SimpleTable:
         )
 
         snapshot, _path = self.get_simple_table_snapshot()
+        self.refuse_if_shared("export it")
         table_config = self.catalog.get_table_config(
             self.super_table.organization,
             self.super_table.super_name,
@@ -927,6 +961,8 @@ class SimpleTable:
 
         # Write new heavy snapshot file
         new_simple_path = os.path.join(self.snapshot_dir, generate_filename(alias=self.identity))
+        from supertable.processing import note_file_made
+        note_file_made(new_simple_path)
         with p.span("simple_update.write_json"):
             self.storage.write_json(new_simple_path, last_simple_table)
 

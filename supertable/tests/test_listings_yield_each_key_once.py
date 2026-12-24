@@ -218,8 +218,9 @@ class TestTheTableListing:
         assert list(one) == [LINES]
         assert list(two) == [LINES]
 
-    def test_a_scan_that_fails_part_way_still_ends_the_listing_quietly(self):
-        """Unchanged: what was listed before the error is what the caller gets."""
+    def test_a_scan_that_fails_part_way_does_not_end_the_listing_quietly(self):
+        """What was listed before the error was all the caller got, and it
+        could not tell (D-05: a backup of half the tables reported success)."""
         client = _Redis([[ORDERS, ORDERS, LINES]])
         calls = []
 
@@ -230,7 +231,11 @@ class TestTheTableListing:
             raise redis.exceptions.TimeoutError("Timeout reading from socket")
 
         client.scan = scan
-        assert list(_catalog(client).scan_leaf_keys(ORG, LAKE)) == [ORDERS, LINES]
+        listing = _catalog(client).scan_leaf_keys(ORG, LAKE)
+        assert [next(listing), next(listing)] == [ORDERS, LINES]
+        with pytest.raises(redis.exceptions.TimeoutError):
+            next(listing)
+        assert calls == [0, 7, 0]
 
     def test_the_pattern_and_the_page_size_asked_of_redis_are_unchanged(self):
         client = _Redis([[ORDERS]])

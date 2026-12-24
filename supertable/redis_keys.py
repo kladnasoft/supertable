@@ -744,6 +744,12 @@ def query_job_cancel(org: str, job_id: str) -> str:
             f":{QUERY_SCOPE}:job:cancel:{_safe('job_id', job_id)}")
 
 
+def query_job_end(org: str, job_id: str) -> str:
+    """How one job ended (STRING, JSON). It has no TTL, unlike the record."""
+    return (f"{SUPERTABLE_PREFIX}:{_safe('org', org)}"
+            f":{QUERY_SCOPE}:job:end:{_safe('job_id', job_id)}")
+
+
 def query_job_index(org: str) -> str:
     """Set of live job ids in this organization (SET).
 

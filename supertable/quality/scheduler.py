@@ -549,8 +549,28 @@ def _table_fqn(sup: str, table_name: str) -> str:
     return f"{_quote(sup)}.{_quote(table_name)}"
 
 
+def _standing_rule_results(previous: Optional[Dict[str, Any]], table_name: str,
+                           dqc) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """What the last custom check found that still stands: ``(rule_results,
+    anomalies)`` of the rules that are still in force on the table."""
+    previous = previous or {}
+    results = previous.get("rule_results") or []
+    found = [a for a in previous.get("anomalies") or []
+             if a.get("check_id", "").startswith("R_")]
+    if not (results or found):
+        return [], []
+    rules = dqc.ids_of_rules_in_force(table_name)
+    return ([result for result in results if result.get("rule_id") in rules],
+            [a for a in found if a["check_id"][len("R_"):] in rules])
+
+
 def _run_quick_check(r, org: str, sup: str, table_name: str, dqc) -> None:
     """Execute a quick profile check for one table.
+
+    The custom rules and the deep profile have schedules of their own. What
+    they last found stays in the result, and in its status, until they run
+    again: a quick check used to write a table with a violated critical rule
+    ``ok``, and to drop the deep figures of every column.
 
     Raises when the schema read, the profile statement or the write of the
     result fails, so :func:`run_check` reports the run failed. These used to
@@ -620,7 +640,7 @@ def _run_quick_check(r, org: str, sup: str, table_name: str, dqc) -> None:
     parsed = parse_quick_result(row, columns)
 
     # Anomaly detection
-    previous = dqc.get_latest(table_name)
+    previous = dqc.stored_result(table_name)
     prev_parsed = previous.get("parsed") if previous else None
     anomalies = detect_anomalies(parsed, prev_parsed, checks)
 
@@ -632,13 +652,15 @@ def _run_quick_check(r, org: str, sup: str, table_name: str, dqc) -> None:
         anomalies.extend(schema_anomalies)
 
     # Custom rules run on their own schedule (custom_cron) — not during quick check
-    rule_results = []
+    rule_results, rule_anomalies = _standing_rule_results(previous, table_name, dqc)
+    anomalies.extend(rule_anomalies)
 
     score = compute_quality_score(parsed.get("columns", {}), anomalies)
 
     n_warnings = sum(1 for a in anomalies if a.get("severity") == "warning")
     n_critical = sum(1 for a in anomalies if a.get("severity") == "critical")
-    total_checks = len([c for c in checks.values() if c.get("enabled")])
+    # The rules count as in _run_custom_check, which takes them out again.
+    total_checks = len([c for c in checks.values() if c.get("enabled")]) + len(rule_results)
     passed = total_checks - n_warnings - n_critical
 
     latest = {
@@ -656,6 +678,8 @@ def _run_quick_check(r, org: str, sup: str, table_name: str, dqc) -> None:
         "parsed": parsed,
         "schema": [list(c) for c in columns],
     }
+    if previous and previous.get("custom_checked_at"):
+        latest["custom_checked_at"] = previous["custom_checked_at"]
 
     # DQConfig's setters log a Redis error and return False.
     if not (dqc.set_latest(table_name, latest)
@@ -664,11 +688,19 @@ def _run_quick_check(r, org: str, sup: str, table_name: str, dqc) -> None:
 
     for col_name, col_data in parsed.get("columns", {}).items():
         col_data["checked_at"] = latest["checked_at"]
-        col_issues = [a for a in anomalies if a.get("column") == col_name]
+        # The profile's own: the custom check does not write the columns, so a
+        # rule that holds again would stay an issue of its column.
+        col_issues = [a for a in anomalies
+                      if a.get("column") == col_name and a not in rule_anomalies]
         col_data["status"] = "critical" if any(a["severity"] == "critical" for a in col_issues) \
             else ("warning" if col_issues else "ok")
         col_data["issues"] = [a.get("message", "") for a in col_issues]
-        if not dqc.set_latest_column(table_name, col_name, col_data):
+        # col_data is the profile of this check and goes into its history row.
+        stored = dqc.stored_result(table_name, col_name) or {}
+        deep = {}
+        if (stored.get("deep") or {}).get("category") == col_data.get("category"):
+            deep = {key: stored.get(key) for key in ("deep", "deep_checked_at")}
+        if not dqc.set_latest_column(table_name, col_name, {**col_data, **deep}):
             raise RuntimeError(
                 f"Could not record the quick check of {table_name}.{col_name}"
             )
@@ -719,6 +751,7 @@ def _run_deep_check(r, org: str, sup: str, table_name: str, dqc) -> None:
 
     table_fqn = _table_fqn(sup, table_name)
     failed_columns = []
+    profiles = {}
 
     for col_name, col_type in schema_dict.items():
         if not is_profilable_column(col_name):
@@ -748,11 +781,12 @@ def _run_deep_check(r, org: str, sup: str, table_name: str, dqc) -> None:
             deep_result["column_type"] = col_type
             deep_result["category"] = cat
 
-            existing = dqc.get_latest_column(table_name, col_name) or {}
+            existing = dqc.stored_result(table_name, col_name) or {}
             existing["deep"] = deep_result
             existing["deep_checked_at"] = deep_result["checked_at"]
             if not dqc.set_latest_column(table_name, col_name, existing):
                 raise RuntimeError("Could not record the deep result")
+            profiles[col_name] = {"column_type": col_type, "category": cat, "deep": deep_result}
 
         except Exception as e:
             logger.warning(f"[dq-scheduler] Deep check failed for {table_name}.{col_name}: {e}")
@@ -783,7 +817,7 @@ def _run_deep_check(r, org: str, sup: str, table_name: str, dqc) -> None:
             "critical": 0,
             "anomalies": [],
             "rule_results": [],
-            "parsed": {"total": 0, "columns": {}},
+            "parsed": {"total": 0, "columns": profiles},
         }
         # Merge with existing quick check latest for context
         existing_latest = dqc.get_latest(table_name)
@@ -885,7 +919,7 @@ def _run_custom_check(r, org: str, sup: str, table_name: str, dqc) -> None:
             raise RuntimeError(f"Custom rule {rule['rule_id']} could not run") from e
 
     # ── Merge into existing latest ────────────────────────────
-    existing = dqc.get_latest(table_name) or {}
+    existing = dqc.stored_result(table_name) or {}
     existing_parsed = existing.get("parsed", {"total": 0, "columns": {}})
 
     # Combine: keep built-in anomalies, replace custom rule anomalies

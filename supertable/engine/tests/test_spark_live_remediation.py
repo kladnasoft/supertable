@@ -69,7 +69,7 @@ def test_live_spark_preserves_one_hostile_identifier(spark_session, tmp_path, na
 def test_live_spark_unions_evolved_schemas_by_name_and_applies_tombstones(
         spark_session, tmp_path, monkeypatch):
     monkeypatch.setattr(engine_mod, "settings", SimpleNamespace(
-        SUPERTABLE_SPARK_BATCH_SIZE=2, SUPERTABLE_SPARK_PRESIGNED=False,
+        SUPERTABLE_SPARK_BATCH_SIZE=2, SUPERTABLE_SPARK_PRESIGNED=False, SUPERTABLE_SPARK_PROVEN_SQL_ONLY=True,
     ))
     first = str(tmp_path / "first.parquet")
     second = str(tmp_path / "second.parquet")

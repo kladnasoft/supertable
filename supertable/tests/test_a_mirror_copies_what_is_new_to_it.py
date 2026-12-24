@@ -98,8 +98,15 @@ class _Lake:
         write_delta_table(self.super_table, T, self.snapshot(*names, **options))
 
     def commits(self) -> list:
+        return self._in_the_log(".json")
+
+    def checkpoints(self) -> list:
+        return self._in_the_log(".checkpoint.parquet")
+
+    def _in_the_log(self, kind: str) -> list:
         log = os.path.join(self.delta_dir, "_delta_log")
-        return sorted(int(name.split(".")[0]) for name in os.listdir(log)) if os.path.isdir(log) else []
+        return sorted(int(name[:20]) for name in os.listdir(log)
+                      if name[20:] == kind) if os.path.isdir(log) else []
 
     def commit(self, version: int) -> str:
         return os.path.join(self.delta_dir, "_delta_log", f"{version:020d}.json")
@@ -391,8 +398,10 @@ def test_delta_reconciles_an_older_writer_beside_the_mirror_record(lake, older_s
     assert lake.state("delta") == record
 
     lake.delta(*desired, version=4)
+    # A hole is closed by a version that is whole by itself, above it.
     versions = lake.commits()
-    assert versions == list(range(len(versions)))
+    assert versions == ([3] if older_step == "version_gap" else list(range(len(versions))))
+    assert lake.checkpoints() == ([3] if older_step == "version_gap" else [])
     assert set(lake.named()) == {lake.name(name) for name in desired}
     result = deltalake.DeltaTable(lake.delta_dir).to_pyarrow_table()["k"].to_pylist()
     assert sorted(result) == expected
@@ -614,24 +623,29 @@ def _old_log(lake, *versions) -> None:
             commit.write("".join(json.dumps(action) + "\n" for action in actions))
 
 
-def test_the_log_of_the_writer_before_this_one_is_replaced_by_one_that_begins_at_0(lake, caplog):
+def test_the_log_of_the_writer_before_this_one_is_replaced_by_one_above_it(lake, caplog):
     """Its commits were named 1, 3, 4: no commit can be added that makes it a
-    log again.  To a reader that knew it the new one is another table."""
+    log again.  A commit and a checkpoint above it hold the whole table, and
+    what is below them goes.  It used to be emptied first and begun again at
+    0, and a reader found no table meanwhile
+    (``test_a_delta_log_is_replaced_from_above.py``).  To a reader that knew
+    the old log the new one is another table."""
     _old_log(lake, 1, 3, 4)
     lake.file("a")
 
     with caplog.at_level("WARNING", logger=LOGGER):
         lake.delta("a", version=5)
 
-    assert lake.commits() == [0]
+    assert lake.commits() == lake.checkpoints() == [5]
+    assert lake.kinds(5) == ["commitInfo", "protocol", "metaData", "remove", "remove", "remove", "add"]
     assert lake.delta_files() == [lake.name("a")] == sorted(lake.named()), "and the copies it left are gone"
     assert lake.meta()["id"] != mirror_delta._stable_table_id(lake.super_table.organization, "lake", T)
     uuid.UUID(lake.meta()["id"])
-    assert any("begins again at commit 0" in record.getMessage() for record in caplog.records)
+    assert any("begins again at commit 5" in record.getMessage() for record in caplog.records)
 
     lake.file("b", first=10)
     lake.delta("a", "b")
-    assert lake.commits() == [0, 1] and lake.actions(1)[0]["commitInfo"]["operation"] == "WRITE"
+    assert lake.commits() == [5, 6] and lake.actions(6)[0]["commitInfo"]["operation"] == "WRITE"
 
 
 def test_a_log_without_its_record_is_counted_on_from(lake, monkeypatch):
@@ -691,7 +705,7 @@ def test_a_log_with_a_commit_missing_in_the_middle_begins_again_when_it_is_tidie
     with caplog.at_level("WARNING", logger=LOGGER):
         lake.delta("a", "b", "c", tidy=True)
 
-    assert lake.commits() == [0] and lake.meta()["id"] != first_id
+    assert lake.commits() == lake.checkpoints() == [3] and lake.meta()["id"] != first_id
     assert sorted(lake.named()) == lake.delta_files() == sorted(lake.name(n) for n in "abc")
     assert any("commits are missing from the log" in record.getMessage() for record in caplog.records)
 
@@ -1128,6 +1142,32 @@ def test_iceberg_takes_a_new_files_columns_from_the_footer_the_write_has(lake, m
     assert read == [b]
 
 
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_a_copy_that_was_cut_off_is_not_left_under_the_name_of_a_whole_one(lake, monkeypatch, fmt):
+    """A tidying goes by the names in the folder: the beginning of a file that
+    a full disk left there was a file that is there, for good."""
+    copy = os.path.join(lake.root, fmt, T, "files" if fmt == "delta" else "data")
+    lake.file("a"), lake.file("b", first=2)
+    getattr(lake, fmt)("a", "b")
+    os.remove(os.path.join(copy, lake.name("a")))
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    def cut_off(path, data):
+        with open(path, "wb") as beginning:
+            beginning.write(data[:50])
+        full()
+    with monkeypatch.context() as broken:
+        broken.setattr(lake.storage, "copy", full)
+        broken.setattr(lake.storage, "write_bytes", cut_off)
+        broken.setattr(lake.storage, "write_bytes_atomic", full)
+        getattr(lake, fmt)("a", "b", tidy=True)
+    getattr(lake, fmt)("a", "b", tidy=True)
+
+    assert os.path.getsize(os.path.join(copy, lake.name("a"))) == lake.resources["a"]["file_size"]
+
+
 def test_iceberg_tidying_removes_what_no_version_names(lake):
     lake.file("a"), lake.file("b", first=10)
     lake.iceberg("a")
@@ -1228,12 +1268,15 @@ def test_a_file_without_a_row_count_is_counted_for_the_manifest(lake):
 
 def test_when_the_standard_writer_fails_the_last_standard_version_stays(lake, monkeypatch, caplog):
     """The public writer then writes its own JSON form, as it did; the
-    version a reader of Iceberg is pointed to is not touched."""
+    version a reader of Iceberg is pointed to is not touched.  No reader of
+    Iceberg reads the other form, so the failure is raised for the write to
+    report it: it was logged alone, and the mirror stayed behind the table
+    under a status of ``ok``."""
     lake.file("a"), lake.file("b", first=10)
     write_iceberg_table(lake.super_table, T, lake.snapshot("a"))
     monkeypatch.setattr(mirror_iceberg, "_binary_copy_if_possible", lambda storage, src, dst: False)
 
-    with caplog.at_level("WARNING", logger=LOGGER):
+    with caplog.at_level("WARNING", logger=LOGGER), pytest.raises(RuntimeError, match="Failed to copy data file"):
         write_iceberg_table(lake.super_table, T, lake.snapshot("a", "b"))
 
     assert lake.hint() == 1 and lake.iceberg_named() == [lake.name("a")]

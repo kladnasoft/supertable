@@ -763,9 +763,14 @@ def test_b26_stream_decodes_float_and_struct_leaves_before_filtering(lake, monke
                 assert [row["k"] for batch in stream.batches() for row in batch.to_pylist()] == expected
 
 
-def test_b26_guard_is_used_for_role_predicates_and_skipped_for_ordinary_aggregates(lake, monkeypatch):
-    from supertable.engine import duckdb as duck
+def test_b26_no_read_copies_a_table_for_the_bounds_of_its_old_floats(lake, monkeypatch):
+    """M-02: each such read copied the table into a database of its own."""
+    from supertable.engine import engine_common
 
+    def materialized(*_args, **_kwargs):
+        pytest.fail("the table was copied")
+
+    monkeypatch.setattr(engine_common, "create_reflection_table", materialized)
     _write_legacy_nan_file(lake, monkeypatch)
     RoleManager(lake[0].super_name, ORG, actor_role_name=ROLE).create_role({
         "role": "reader", "role_name": "limited",
@@ -775,11 +780,10 @@ def test_b26_guard_is_used_for_role_predicates_and_skipped_for_ordinary_aggregat
     with reader.stream("limited", engine=engine.DUCKDB, batch_rows=1) as stream:
         assert [row["k"] for batch in stream.batches() for row in batch.to_pylist()] == [2]
 
-    def materialized(*_args, **_kwargs):
-        pytest.fail("A plain SUM with an integer filter needs only the ordinary scan")
-
-    monkeypatch.setattr(duck, "create_reflection_table_with_presign_retry", materialized)
     assert math.isnan(_read(lake, "SELECT SUM(value) FROM facts WHERE k >= 2").item())
+    assert _read(lake, "SELECT k FROM facts WHERE NOT value <= 5.0").rows() == [(2,)]
+    assert _read(lake, "SELECT k FROM facts ORDER BY value DESC LIMIT 1").rows() == [(2,)]
+    assert math.isnan(_read(lake, "SELECT max(value) FROM facts").item())
 
 
 def test_b36_compaction_and_export_keep_literal_column_names(lake):

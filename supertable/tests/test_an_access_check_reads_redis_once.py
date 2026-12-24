@@ -153,11 +153,16 @@ def _check_operation_access_as_it_was(super_name, organization, role_name, table
 def _check_readonly_guard_as_it_was(super_name, organization, label):
     try:
         root = RedisCatalog().get_root(organization, super_name)
-    except redis.RedisError:
-        return  # Redis is down; the role lookup below will fail too.
+    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError) as e:
+        # The one thing that is not as it was.  The guard returned here, and an
+        # outage that ended before the role was read let a write into a locked
+        # lake (S-25); test_a_lock_that_cannot_be_read_stops_the_write.py.
+        raise type(e)(
+            f"Could not read from Redis whether this SuperTable is read-only. Cannot {label}. Retry the request."
+        )
     except PermissionError:
         raise
-    except Exception as e:
+    except Exception as e:      # a root of another type of key too, for the same reason
         logger.error(
             "[readonly-guard] cannot determine read-only state of %s/%s: %s "
             "— refusing rather than assuming writable",
@@ -1315,10 +1320,12 @@ def test_a_redis_that_answers_nothing_fails_the_check_as_it_did(caplog):
         was = _as_it_was(old, caplog, "loader", "orders")
         now = _now(new, caplog, "loader", "orders")
 
-    assert was[0] == ("raised", "TimeoutError", "Timeout reading from socket")
-    assert now[0] == ("raised", "TimeoutError", "Could not read the role from Redis. Retry the request.")
-    assert new.trips == [THE_ONE_READ, ("GET", ROOT), ("EXISTS", ROLE_META)]
-    assert old.trips == [("GET", ROOT), ("EXISTS", ROLE_META)]
+    assert was[0] == now[0] == (
+        "raised", "TimeoutError",
+        "Could not read from Redis whether this SuperTable is read-only. Cannot write to this table. "
+        "Retry the request.")
+    assert new.trips == [THE_ONE_READ, ("GET", ROOT)]
+    assert old.trips == [("GET", ROOT)]
 
 
 @pytest.mark.parametrize("table,expected", [
@@ -2165,7 +2172,8 @@ def test_a_lake_with_a_key_of_another_kind_is_sent_the_read_at_every_check(caplo
         again = _now(ran.new, caplog, "loader", "orders")
 
     assert again == ran.now
-    assert [trip[0] for trip in ran.new.trips] == (["EVAL_RO"] + FIVE) * 2
+    # The guard refuses a root it cannot read, so the role is not asked for.
+    assert [trip[0] for trip in ran.new.trips] == ["EVAL_RO", "GET"] * 2
     assert redis_catalog._RUNS_READ_ONLY_SCRIPTS[ran.new.client][0] is True
 
 

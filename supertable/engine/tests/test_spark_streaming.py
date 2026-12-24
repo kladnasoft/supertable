@@ -301,6 +301,31 @@ def test_cancel_from_another_thread_ends_the_fetch_in_flight(blocked_handle):
     assert tsocket.handle is None, "the socket must still be closed"
 
 
+def test_close_from_another_thread_ends_the_fetch_in_flight(blocked_handle):
+    """close() dropped the views on the connection the reader waited on: both
+    threads then read one socket, and the reader never came back."""
+    handle, cur, con, tsocket = blocked_handle
+    reader, outcome = _drain_in_thread(handle)
+    assert cur.waiting.wait(2)
+
+    handle.close()
+    reader.join(2)
+
+    assert not reader.is_alive(), "the blocked fetch was not ended"
+    assert isinstance(outcome.get("error"), RuntimeError), outcome
+    assert "interrupted by close()" in str(outcome["error"])
+    assert cur.executed == [] and not cur.closed and not con.closed
+    assert tsocket.handle is None, "the socket must still be closed"
+
+
+def test_a_closed_handle_fetches_nothing():
+    handle, cur, _ = _handle()
+    handle.close()
+    with pytest.raises(RuntimeError, match="it is closed"):
+        list(handle.batches())
+    assert cur._rows == ROWS
+
+
 def test_a_fetch_that_overruns_the_fetch_timeout_is_stopped(blocked_handle):
     """execute()'s timeouts end when it returns the handle, and PyHive's
     socket has none, so a stalled fetch held the reader for good."""

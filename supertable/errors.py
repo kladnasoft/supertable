@@ -264,6 +264,34 @@ class SecondaryOutputError(RuntimeError):
         )
 
 
+class CommitNotReplicatedError(SecondaryOutputError):
+    """The snapshot is published, and too few replicas are known to hold it.
+
+    Raised only with ``SUPERTABLE_REDIS_WAIT_REPLICAS`` set.  The rows are in
+    the table; they are lost if the Redis master is lost before a replica has
+    the commit.  Do not append them again: look at the table when Redis is
+    healthy.  ``acknowledged`` is the number of replicas that confirmed in
+    time, ``None`` when the answer to the commit itself was lost.
+    """
+
+    def __init__(self, organization, super_name, simple_name, snapshot_path,
+                 operation_id=None, wanted=0, acknowledged=None):
+        super().__init__(organization, super_name, simple_name, snapshot_path, operation_id,
+                         {"replicas": f"{acknowledged} of {wanted} confirmed"})
+        self.wanted = wanted
+        self.acknowledged = acknowledged
+        told = ("the answer to the commit was lost" if acknowledged is None
+                else f"{acknowledged} of {wanted} replica(s) confirmed it in time")
+        self.args = (
+            f"Snapshot {snapshot_path} is published, but not known to be on enough Redis replicas: "
+            f"{told}. A failover now could lose it. Do not append again.",
+        )
+
+    def __reduce__(self):
+        return (type(self), (self.organization, self.super_name, self.simple_name, self.snapshot_path,
+                             getattr(self, "supertable_operation_id", None), self.wanted, self.acknowledged))
+
+
 def commit_outcome(error: BaseException) -> CommitOutcome | None:
     """Return the outcome attached to a failure that reached publication."""
     if isinstance(error, CommitOutcomeUnknownError):
@@ -282,6 +310,7 @@ __all__ = [
     "CommitOutcomeUnknownError",
     "OperationReceiptError",
     "SecondaryOutputError",
+    "CommitNotReplicatedError",
     "CommitOutcome",
     "commit_outcome",
     "RowIdCounterUnstableError",

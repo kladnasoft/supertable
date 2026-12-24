@@ -288,6 +288,32 @@ def test_a_column_of_no_type_takes_the_type_it_has_in_another_file(tmp_path, dty
         assert table.read() == before
 
 
+@pytest.mark.parametrize("empty, dtype, value", [
+    (pl.Int64, pl.Int32, 4), (pl.UInt32, pl.Int32, 4), (pl.Decimal(10, 2), pl.Int32, 4),
+    (pl.Decimal(18, 4), pl.Decimal(10, 2), decimal.Decimal("1.50")), (pl.Float64, pl.Float32, 0.1),
+    (pl.Datetime("us"), pl.Date, dt.date(2024, 1, 1)),
+    (pl.Struct({"a": pl.Int64, "b": pl.Utf8}), pl.Struct({"a": pl.Int64}), {"a": 1}),
+], ids=str)
+def test_a_column_without_a_value_does_not_lose_the_type_a_read_gives_it(tmp_path, empty, dtype, value):
+    """A read makes one type of the two, though one file has no value: BIGINT,
+    or a STRUCT with the field ``b``.  Merged under the type of the file with a
+    value, ``v * 2000000000`` overflowed and ``v.b`` was no column any more."""
+    table = _Table(tmp_path, [_file(1, empty, None), _file(2, dtype, value), _file(3, dtype, value)])
+    before = table.read()
+
+    considered, rows, new, sunset = table.merge()
+
+    assert (considered, len(new)) == (2, 1) and table.read() == before
+
+
+def test_a_column_without_a_value_is_merged_where_a_read_does_not_count_it(tmp_path):
+    table = _Table(tmp_path, [_file(1, pl.Utf8, None), _file(2, pl.Int64, 4)])
+
+    considered, rows, new, sunset = table.merge()
+
+    assert (considered, len(new)) == (2, 1) and _column_of(new[0]["file"]) == pl.Int64
+
+
 def test_two_columns_of_no_type_stay_one(tmp_path):
     untyped = pl.DataFrame({"k": [1], "v": pl.Series([None], dtype=pl.Null)})
     table = _Table(tmp_path, [untyped, untyped.with_columns(k=pl.lit(2, dtype=pl.Int64))])

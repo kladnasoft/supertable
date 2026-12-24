@@ -34,7 +34,7 @@ def dqc(hermetic_fakeredis):
     DataWriter(super_name=SUPER, organization=ORG).write(
         role_name=ROLE, simple_name="orders", overwrite_columns=[],
         data=pl.DataFrame({"id": [1, 2, 3], "name": ["a", None, "c"]}))
-    return DQConfig(hermetic_fakeredis, ORG, SUPER)
+    return DQConfig(hermetic_fakeredis, ORG, SUPER, actor_role_name=ROLE)
 
 
 def _run(dqc, mode, table="orders"):
@@ -87,7 +87,7 @@ def test_every_check_runs_on_a_supertable_named_with_a_hyphen(hermetic_fakeredis
     DataWriter(super_name=sup, organization=ORG).write(
         role_name=ROLE, simple_name="orders", overwrite_columns=[],
         data=pl.DataFrame({"id": [1, 2, 3], "name": ["a", None, "c"]}))
-    dqc = DQConfig(hermetic_fakeredis, ORG, sup)
+    dqc = DQConfig(hermetic_fakeredis, ORG, sup, actor_role_name=ROLE)
     _enable_deep(dqc)
     DQConfig(hermetic_fakeredis, ORG, sup, actor_role_name=ROLE).create_rule(
         {"table_name": "orders", "rule_type": "row_count_min", "threshold": 1})

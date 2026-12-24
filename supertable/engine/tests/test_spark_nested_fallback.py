@@ -118,3 +118,21 @@ def test_thrift_array_entry_metadata_is_not_left_as_string():
     assert description[0][1] == "ARRAY_TYPE"
     with pytest.raises(RuntimeError, match="cannot preserve"):
         spark._spark_arrow_schema(description)
+
+
+@pytest.mark.parametrize("described, exact", [
+    ("array<int>", True), ("struct<a:int,b:decimal(10,2)>", True), ("map<int,double>", True),
+    ("array<string>", False), ("map<int,string>", False), ("struct<a:array<string>>", False),
+    ("struct<a:int,b:string>", False), ("array<binary>", False),
+])
+def test_text_inside_a_nested_result_is_left_to_duckdb(described, exact):
+    """D-36: Spark's server writes it as ``["a","b"]`` and escapes nothing, so a
+    quote or a comma in the text came back as other text or another element."""
+    wire = {"a": "ARRAY_TYPE", "m": "MAP_TYPE", "s": "STRUCT_TYPE"}[described[0]]
+    schema = spark._spark_arrow_schema(
+        [("value", wire, None, None, None, None, None)], described_rows=[("value", described, None)])
+    if exact:
+        spark._refuse_text_inside(schema)
+    else:
+        with pytest.raises(spark.UnsupportedSparkResultType, match="'value' exactly: it holds text"):
+            spark._refuse_text_inside(schema)

@@ -25,6 +25,7 @@ from supertable.odata.row_identity import (
     IdentityVerdict,
     ROWID_COLUMN,
     WATERMARK_KEY,
+    count_rows_without_id,
     identity_column_present,
     next_watermark,
     snapshot_live_rows,
@@ -42,7 +43,7 @@ from supertable.odata.stream import (
 __all__ = [
     "fingerprint_views", "query_sql_policy_fingerprint",
     "IdentityVerdict", "ROWID_COLUMN", "WATERMARK_KEY",
-    "identity_column_present", "next_watermark", "snapshot_live_rows",
+    "count_rows_without_id", "identity_column_present", "next_watermark", "snapshot_live_rows",
     "snapshot_watermark", "verify_stable_identity",
     "ODataPolicyChanged", "ODataStream", "SERVICE_ROWID_ALIAS",
     "keyset_predicate", "query_odata_sql_stream",

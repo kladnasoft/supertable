@@ -12,10 +12,12 @@ from urllib.parse import urlparse
 import polars
 
 from supertable.config.defaults import logger
-from supertable.config.settings import settings
+from supertable.config.settings import endpoint_uses_tls, settings
 from supertable.data_classes import Reflection, SuperSnapshot
+from supertable.simple_table import schema_covers_the_files
 from supertable.super_table import SuperTable
 from supertable.utils.helper import fold_column_name
+from supertable.utils.polars_after_fork import refuse_a_pool_without_threads
 from supertable.engine.plan_stats import PlanStats
 from supertable.legacy_columns import SYSTEM_COLUMNS, is_suffixed_system_column
 from supertable.utils.timer import Timer
@@ -385,9 +387,12 @@ class DataEstimator:
         return settings.STORAGE_BUCKET or None
 
     def _detect_ssl(self) -> bool:
+        use_ssl = settings.STORAGE_USE_SSL
+        if use_ssl is None:
+            use_ssl = endpoint_uses_tls(settings.STORAGE_ENDPOINT_URL)
         val = (
                 (str(getattr(self.storage, "secure", "")).lower() if hasattr(self.storage, "secure") else "")
-                or str(settings.STORAGE_USE_SSL)
+                or str(use_ssl)
         ).lower()
         return val in ("1", "true", "yes", "on")
 
@@ -1017,6 +1022,7 @@ class DataEstimator:
         selected_cols: Set[str],
     ) -> Tuple[Set[str], Dict[str, int]]:
         """``_projected_bytes_index``, worked out of the frame."""
+        refuse_a_pool_without_threads("A read that looks up the statistics of its files")
         sel = (
             stats_df.select(["file_path", "column_name", "compressed_bytes"])
             .with_columns(polars.col("column_name").str.to_lowercase().alias("__cn"))
@@ -1299,6 +1305,12 @@ class DataEstimator:
                         if self.has_quantified_comparison:
                             (super_snapshot.columns_held, super_snapshot.plain_columns) = columns_held(
                                 read_in_turn, stats_df)
+                    if (super_snapshot.columns_held is None
+                            and (share_columns or self.reader_views.get((super_name, simple_name)))
+                            and not schema_covers_the_files(current_snapshot_data)):
+                        # A column the reader may not see is one the files
+                        # hold; this schema may not list it (utils.hidden_names).
+                        super_snapshot.columns_held = columns_held(read_in_turn, stats_df)[0]
                     supers.append(super_snapshot)
 
                     # Keep the snapshot these files were listed from, for the

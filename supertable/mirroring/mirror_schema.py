@@ -24,7 +24,8 @@ for files that differ:
     precision;
   * a column that holds nothing but NULL in a file is what the other files
     say it is;
-  * a column the files hold as anything else that differs is left out.
+  * a column the files hold as anything else that differs is left out, when
+    the copies could not be given one type before (``mirror_cast``).
 
 A column is also left out when the format has no type that holds its values
 as the file stores them: a timestamp in nanoseconds (both formats hold
@@ -35,7 +36,8 @@ reader of a mirror is not this library, and each converts a value that does
 not fit in its own way; one fails, another cuts the value short.  A column
 that is not in the schema is read by none of them, and the rows are still the
 table's rows.  Whatever is left out is logged with its reason when a mirror's
-schema is made (``left_out``).
+schema is made (``left_out``), and the write that made it says so in its
+output status.
 """
 from __future__ import annotations
 
@@ -55,6 +57,9 @@ from supertable.utils.helper import fold_column_name
 #: ``["map", key, value]``.  A text that begins with ``?`` is a type no
 #: mirror format is given (the rest of it is the type's own name).
 Columns = List[List[Any]]
+
+#: Why a column without one value is left out: no value of the table is missing for it.
+ONLY_NULL = "it holds only NULL in every file, and has no type"
 
 _NULL = ("null",)                 # a column that holds only NULL in a file: any type
 _DECIMAL = re.compile(r"^decimal\((\d+),(-?\d+)\)$")
@@ -351,7 +356,7 @@ def _why_not(kind: Any) -> Optional[str]:
     if _is_not_given(kind):
         return kind[1]
     if kind == _NULL:
-        return "it holds only NULL in every file, and has no type"
+        return ONLY_NULL
     if isinstance(kind, tuple):
         if kind[0] == "list":
             inside = _why_not(kind[1])

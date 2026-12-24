@@ -277,12 +277,14 @@ class TestIlikeEscape(unittest.TestCase):
         self.assertIn('"name" ILIKE \'%test%\'', fb.filter_query)
         self.assertNotIn("ESCAPE", fb.filter_query)
 
-    def test_non_ilike_ignores_escape_key(self):
-        role_info = {"filters": {
-            "name": {"operation": "=", "value": "test", "type": "value", "escape": "\\"},
-        }}
-        fb = FilterBuilder("t1", ["*"], role_info)
-        self.assertNotIn("ESCAPE", fb.filter_query)
+    def test_an_escape_belongs_to_a_pattern(self):
+        for operation in ("LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE"):
+            fb = FilterBuilder("t1", ["*"], {"filters": {
+                "name": {"operation": operation, "value": "a\\_%", "type": "value", "escape": "\\"}}})
+            self.assertIn(f"\"name\" {operation} 'a\\_%' ESCAPE '\\'", fb.filter_query)
+        with self.assertRaisesRegex(ValueError, "'name'.*escape"):
+            FilterBuilder("t1", ["*"], {"filters": {
+                "name": {"operation": "=", "value": "test", "type": "value", "escape": "\\"}}})
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import threading
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 import time
@@ -58,11 +59,12 @@ from supertable.streaming.jobs import (
 # which is what makes this possible.
 
 _INFLIGHT: Dict[str, Dict[str, Any]] = {}
-_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_LOCK = threading.Condition(threading.Lock())
 _SHUTTING_DOWN = threading.Event()
 _JOB_ADMISSION = threading.BoundedSemaphore(16)
 _JOB_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _JOB_EXECUTOR_LOCK = threading.Lock()
+_KEEPER: Optional[threading.Thread] = None
 
 
 def _job_executor() -> ThreadPoolExecutor:
@@ -78,13 +80,70 @@ def _job_executor() -> ThreadPoolExecutor:
 
 
 def _register(job_id: str, **entry) -> None:
+    global _KEEPER
     with _INFLIGHT_LOCK:
         _INFLIGHT.setdefault(job_id, {}).update(entry)
+        if "rec" in entry and (_KEEPER is None or not _KEEPER.is_alive()):
+            _KEEPER = threading.Thread(target=_keep_records, daemon=True,
+                                       name="stream-keeper")
+            _KEEPER.start()
 
 
 def _unregister(job_id: str) -> None:
     with _INFLIGHT_LOCK:
         _INFLIGHT.pop(job_id, None)
+        if not _INFLIGHT:
+            _INFLIGHT_LOCK.notify_all()
+
+
+def _keep_records() -> None:
+    """Renew the records of this process's jobs until it has none.
+
+    A job writes to its record when it has a chunk. One that waits for a
+    worker, or whose query sorts for longer than the TTL, had its record expire
+    while it was healthy: its reader then took the empty manifest for the whole
+    result, and ``reap`` removed it.
+    """
+    global _KEEPER
+    while True:
+        pause = max(1.0, min(60.0, settings.SUPERTABLE_STREAM_JOB_TTL_SEC / 3))
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT:
+                _INFLIGHT_LOCK.wait(pause)
+            if not _INFLIGHT:
+                _KEEPER = None
+                return
+            jobs = [(entry["store"], entry["rec"])
+                    for entry in _INFLIGHT.values() if "rec" in entry]
+        for store, rec in jobs:
+            try:
+                store.keep(rec)
+            except Exception as e:
+                logger.warning(f"[stream.job] could not renew the record of {rec.job_id}: {e}")
+
+
+# The jobs and the workers of the processes this one was forked from, kept so
+# that nothing of them is closed or collected here.
+_INHERITED: List[Any] = []
+
+
+def _forget_the_jobs_of_the_parent() -> None:
+    """After a fork, in the child: no job is its own yet.
+
+    The jobs it finds are the parent's. Renewed here as well, the record of one
+    outlived the parent, and its reader waited for as long as the child lived.
+    The parent's worker threads did not come along either.
+    """
+    global _INFLIGHT, _INFLIGHT_LOCK, _KEEPER
+    global _JOB_ADMISSION, _JOB_EXECUTOR, _JOB_EXECUTOR_LOCK
+    _INHERITED.append((_INFLIGHT, _JOB_EXECUTOR))
+    _INFLIGHT, _INFLIGHT_LOCK, _KEEPER = {}, threading.Condition(threading.Lock()), None
+    _JOB_ADMISSION = threading.BoundedSemaphore(16)
+    _JOB_EXECUTOR, _JOB_EXECUTOR_LOCK = None, threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # pragma: no branch - always true on POSIX
+    os.register_at_fork(after_in_child=_forget_the_jobs_of_the_parent)
 
 
 def inflight_job_ids() -> List[str]:
@@ -156,6 +215,22 @@ class Cancelled(Exception):
     """Raised inside the producer when cancel or deadline wins."""
 
 
+class JobIncomplete(RuntimeError):
+    """What ``iter_job_batches`` read is not the whole result of the job.
+
+    ``state`` is how the job ended, or None when nothing says so.
+    """
+
+    def __init__(self, message: str, state: Optional[str] = None):
+        super().__init__(message)
+        self.state = state
+
+
+#: The error of a job its own process stopped. Nobody asked for that, so the
+#: job is a failed one, not a cancelled one.
+_SHUTDOWN = "process is shutting down"
+
+
 def _transient(e: BaseException) -> bool:
     """A Redis blip, not an answer about the job.
 
@@ -212,7 +287,12 @@ def run_job(
 
     from supertable.data_reader import DataReader
 
-    store.update(rec, state=JobState.RUNNING, owner=instance_id())
+    _register(rec.job_id, rec=rec, store=store)
+    try:
+        store.update(rec, state=JobState.RUNNING, owner=instance_id())
+    except BaseException:
+        _unregister(rec.job_id)
+        raise
     handle = None
     pending: List[pa.RecordBatch] = []
     pending_bytes = 0
@@ -293,7 +373,7 @@ def run_job(
             seen = 0
             for batch in handle.batches():
                 if _SHUTTING_DOWN.is_set():
-                    raise Cancelled("process is shutting down")
+                    raise Cancelled(_SHUTDOWN)
                 seen += 1
                 _check_stop(seen)
                 pending.append(batch)
@@ -325,6 +405,7 @@ def run_job(
         _safe_flush(store, rec, storage, pending, handle)
         state = (JobState.EXPIRED
                  if ("deadline" in str(e) or "spill cap" in str(e))
+                 else JobState.FAILED if str(e) == _SHUTDOWN
                  else JobState.CANCELLED)
         store.set_state(rec, state, str(e))
         logger.info(f"[stream.job] {rec.job_id} {state}: {e}")
@@ -335,6 +416,8 @@ def run_job(
         elif _looks_interrupted(e) and rec.deadline_ts and \
                 time.time() > rec.deadline_ts:
             store.set_state(rec, JobState.EXPIRED, "deadline exceeded")
+        elif _looks_interrupted(e) and _SHUTTING_DOWN.is_set():
+            store.set_state(rec, JobState.FAILED, _SHUTDOWN)
         else:
             store.set_state(rec, JobState.FAILED, f"{type(e).__name__}: {e}")
             logger.error(f"[stream.job] {rec.job_id} failed: {e}")
@@ -399,6 +482,7 @@ def iter_job_batches(
     poll_interval: float = 0.1,
     timeout: Optional[float] = None,
     acknowledge: bool = True,
+    allow_partial: Optional[bool] = None,
 ) -> Iterator[pa.RecordBatch]:
     """Read a job's output as Arrow batches, from any instance.
 
@@ -407,11 +491,22 @@ def iter_job_batches(
     for the job to finish. That is the difference between streaming and polling
     for completion.
 
-    Stops when the job reaches a terminal state AND the manifest is drained, so
-    a cancelled job still yields everything it managed to produce.
+    Stops when the job reaches a terminal state AND the manifest is drained. An
+    iteration that ends without an error has read the whole result: the job is
+    done and every chunk it counted was there. Anything else raises
+    :class:`JobIncomplete`, after everything the job managed to produce: it
+    failed, was cancelled, ran out of time, or its record is gone because the
+    process that ran it is.
+
+    ``allow_partial`` accepts the part a cancelled, expired or lost job left and
+    ends without an error (None takes ``SUPERTABLE_STREAM_ALLOW_PARTIAL``). A
+    failed job raises even so. With ``follow=False`` the chunks of a job that
+    still runs are read as far as they go, and the iteration ends.
     """
     store = store or JobStore()
     storage = storage or get_storage()
+    if allow_partial is None:
+        allow_partial = settings.SUPERTABLE_STREAM_ALLOW_PARTIAL
     next_index = 0
     started = time.time()
 
@@ -420,6 +515,10 @@ def iter_job_batches(
             lambda: store.chunks(organization, job_id, start=next_index))
         if refs:
             for ref in refs:
+                if ref.index != next_index and not allow_partial:
+                    raise JobIncomplete(
+                        f"job {job_id}: chunk {next_index} is not listed and chunk {ref.index} is: "
+                        "the job was deleted while it ran")
                 for batch in read_chunk(storage, ref.path):
                     yield batch
                 next_index = ref.index + 1
@@ -436,15 +535,33 @@ def iter_job_batches(
             continue
 
         rec = _with_retry(lambda: store.get(organization, job_id))
-        if rec is None:
-            return                      # expired or deleted out from under us
-        if rec.state in JobState.TERMINAL:
+        if rec is not None:
+            state, error, chunks = rec.state, rec.error, rec.chunks
+        else:
+            end = _with_retry(lambda: store.ended(organization, job_id))
+            if end is None:
+                if allow_partial:
+                    return
+                raise JobIncomplete(
+                    f"job {job_id} has no record and no recorded end: the process "
+                    f"that ran it stopped, or the job was deleted. The {next_index} "
+                    "chunks read are not known to be the whole result; run the query again")
+            state, error, chunks = end["state"], end["error"], int(end["chunks"])
+        if state in JobState.TERMINAL:
             # Re-check once: a chunk may have landed between the two reads.
             if _with_retry(lambda: store.chunk_count(
                     organization, job_id)) > next_index:
                 continue
-            if rec.state == JobState.FAILED:
-                raise RuntimeError(f"job {job_id} failed: {rec.error}")
+            if state == JobState.FAILED:
+                raise JobIncomplete(f"job {job_id} failed: {error}", state)
+            if state == JobState.DONE and next_index != chunks:
+                raise JobIncomplete(
+                    f"job {job_id} wrote {chunks} chunks and {next_index} are listed: "
+                    "the others were deleted while they were read", state)
+            if state != JobState.DONE and not allow_partial:
+                raise JobIncomplete(
+                    f"job {job_id} is {state} ({error}): the {next_index} chunks read "
+                    "are a part of the result. Pass allow_partial=True to accept a part", state)
             return
         if not follow:
             return
@@ -457,7 +574,7 @@ def _run_admitted_job(rec: JobRecord, store: JobStore, start: threading.Event) -
     try:
         start.wait()
         if _SHUTTING_DOWN.is_set():
-            store.set_state(rec, JobState.CANCELLED, "process is shutting down")
+            store.set_state(rec, JobState.FAILED, _SHUTDOWN)
             return rec
         return run_job(rec, store)
     finally:
@@ -504,13 +621,13 @@ def submit_and_run(
             store.set_state(rec, JobState.FAILED, "streaming worker submission failed")
             raise
 
-        _register(rec.job_id, future=future)
+        _register(rec.job_id, future=future, rec=rec, store=store)
 
         def _cancelled_before_start(done: Future) -> None:
             if not done.cancelled():
                 return
             try:
-                store.set_state(rec, JobState.CANCELLED, "process is shutting down")
+                store.set_state(rec, JobState.FAILED, _SHUTDOWN)
             finally:
                 _unregister(rec.job_id)
                 _JOB_ADMISSION.release()

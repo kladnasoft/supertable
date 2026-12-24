@@ -541,6 +541,11 @@ class TestReadWriteDuckDBParity:
         try:
             read_snap = _duckdb_settings_snapshot(con_read)
             write_snap = _duckdb_settings_snapshot(con_write)
+            # Under one directory, each in its own: shared spill files would
+            # be written over.
+            spills = [s.pop("temp_directory") for s in (read_snap, write_snap)]
+            assert spills[0] != spills[1]
+            assert {os.path.dirname(s) for s in spills} == {str(tmp_path)}
             assert read_snap == write_snap
             # Never the OS home (which may be missing under a restricted user).
             assert os.path.isdir(read_snap["home_directory"])
@@ -1694,23 +1699,27 @@ class TestSparkCreateParquetView:
         path = self._write(tmp_path / "f.parquet", {"id": [1]})
         cursor = MagicMock()
         _spark_create_parquet_view(cursor, "tbl", [path])
-        cursor.execute.assert_called_once()
-        sql = cursor.execute.call_args[0][0]
-        assert "CREATE OR REPLACE TEMPORARY VIEW tbl" in sql
-        assert "SELECT `id` FROM parquet." in sql
+        assert [c[0][0] for c in cursor.execute.call_args_list] == [
+            f"CREATE OR REPLACE TEMPORARY VIEW tbl_f0 (`id` BIGINT) USING parquet OPTIONS (path '{path}')",
+            "CREATE OR REPLACE TEMPORARY VIEW tbl AS SELECT `id` FROM tbl_f0",
+        ]
 
     def test_multiple_files_creates_name_aligned_union(self, tmp_path):
         first = self._write(tmp_path / "a.parquet", {"id": [1], "value": ["a"]})
         second = self._write(tmp_path / "b.parquet", {"value": ["b"], "id": [2]})
         third = self._write(tmp_path / "c.parquet", {"id": [3]})
         cursor = MagicMock()
+        cursor.fetchall.return_value = [("Location: InMemoryFileIndex(2 paths)[...]",)]
         intermediates = _spark_create_parquet_view(cursor, "tbl", [first, second, third])
         all_sql = [c[0][0] for c in cursor.execute.call_args_list]
-        assert len(all_sql) == 1
-        assert " UNION ALL " in all_sql[0]
-        assert all_sql[0].count("SELECT `id`, `value` FROM parquet.") == 2
-        assert "SELECT `id`, CAST(NULL AS STRING) AS `value` FROM parquet." in all_sql[0]
-        assert intermediates == []
+        # The first two hold the same columns: one relation. Their order is
+        # not looked at, a column is read by its name.
+        assert f"OPTIONS (path '{tmp_path}/{{a.parquet,b.parquet}}')" in all_sql[0]
+        assert all_sql[-1] == (
+            "CREATE OR REPLACE TEMPORARY VIEW tbl AS SELECT `id`, `value` FROM tbl_f0"
+            " UNION ALL SELECT `id`, CAST(NULL AS STRING) AS `value` FROM tbl_f1"
+        )
+        assert intermediates == ["tbl_f0", "tbl_f1"]
 
 
 class TestSparkCreateRbacView:
@@ -1744,31 +1753,22 @@ class TestSparkRewriteQuery:
 
 class TestConfigureSparkS3:
 
-    def test_sets_all_configs(self, monkeypatch, clean_env):
-        cursor = MagicMock()
+    def test_what_is_registered_opens_the_session(self, monkeypatch, clean_env):
+        import dataclasses
+        from supertable.engine import spark_thrift
+        monkeypatch.setattr(spark_thrift, "settings", dataclasses.replace(
+            spark_thrift.settings, SUPERTABLE_SPARK_SEND_S3_OPTIONS=True))
         cluster = {
             "s3_endpoint": "http://minio:9000",
             "s3_access_key": "ak",
             "s3_secret_key": "sk",
             "s3_region": "eu-west-1",
         }
-        _configure_spark_s3(cursor, cluster)
-        all_sql = [c[0][0] for c in cursor.execute.call_args_list]
-        assert any("fs.s3a.endpoint" in s for s in all_sql)
-        assert any("fs.s3a.access.key" in s for s in all_sql)
-
-    def test_no_cluster_sets_impl_only(self, monkeypatch, clean_env):
-        cursor = MagicMock()
-        _configure_spark_s3(cursor)
-        all_sql = [c[0][0] for c in cursor.execute.call_args_list]
-        assert any("s3a.impl" in s for s in all_sql)
+        options = _configure_spark_s3(cluster)
+        assert options["set:hiveconf:fs.s3a.endpoint"] == "http://minio:9000"
+        assert options["set:hiveconf:fs.s3a.access.key"] == "ak"
         # Without cluster dict, env vars are NOT used (by design)
-        assert not any("fs.s3a.endpoint" in s for s in all_sql)
-
-    def test_set_failure_does_not_raise(self):
-        cursor = MagicMock()
-        cursor.execute.side_effect = Exception("not supported")
-        _configure_spark_s3(cursor)  # must not raise
+        assert _configure_spark_s3() == {}
 
 
 class TestSparkThriftExecutor:

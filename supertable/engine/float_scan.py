@@ -23,6 +23,8 @@ def _only_decodes_floats(query, columns):
     source = query.args.get("from_") or query.args.get("from")
     if source is None or not isinstance(source.this, exp.Table) or not isinstance(source.this.this, exp.Identifier):
         return False
+    if source.this.args.get("pivots"):
+        return False  # It groups by every column, and its own names can stand for a float.
 
     projected = set()
     for expression in query.expressions:

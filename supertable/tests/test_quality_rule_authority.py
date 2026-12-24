@@ -106,6 +106,65 @@ def test_a_rule_with_no_table_defaults_to_the_wildcard(r, allow_write):
     assert allow_write.call_args.kwargs["table_name"] == "*"
 
 
+# --------------------------------------------------------------------------
+# The id of a rule that is there already
+# --------------------------------------------------------------------------
+
+@pytest.fixture()
+def write_on():
+    """The tables the acting role may write, for a test to fill."""
+    allowed = {"salaries", "public", "*"}
+
+    def check(table_name, **_):
+        if table_name not in allowed:
+            raise PermissionError(f"no WRITE on {table_name}")
+    with patch("supertable.rbac.access_control.check_write_access", side_effect=check):
+        yield allowed
+
+
+@pytest.mark.parametrize("guarded", ["salaries", "*", None])
+def test_a_rule_of_another_table_is_not_replaced_by_its_id(r, write_on, guarded):
+    """``update_rule`` and ``delete_rule`` were refused, and creating a rule
+    for ``public`` under the same id took the one on ``salaries`` away."""
+    stored = DQConfig(r, ORG, SUP, actor_role_name="admin").create_rule(_rule(table_name=guarded, rule_id="r1"))
+    write_on -= {"salaries", "*"}
+    public_only = DQConfig(r, ORG, SUP, actor_role_name="pubwriter")
+
+    with pytest.raises(PermissionError, match=f"no WRITE on {(guarded or '*').replace('*', '.')}"):
+        public_only.create_rule(_rule(table_name="public", rule_id="r1"))
+
+    assert DQConfig(r, ORG, SUP).list_rules() == [stored]
+
+
+def test_a_role_that_may_write_both_tables_replaces_a_rule_as_before(r, write_on):
+    dqc = DQConfig(r, ORG, SUP, actor_role_name="admin")
+    dqc.create_rule(_rule(table_name="salaries", rule_id="r1"))
+    replacement = dqc.create_rule(_rule(table_name="public", rule_id="r1"))
+    assert dqc.list_rules() == [replacement]
+
+
+def test_a_rule_retargeted_between_the_check_and_the_write_is_checked_again(r, write_on):
+    admin = DQConfig(r, ORG, SUP, actor_role_name="admin")
+    admin.create_rule(_rule(table_name="public", rule_id="r1"))
+    public_only = DQConfig(r, ORG, SUP, actor_role_name="pubwriter")
+    require, asked = public_only._require_table_authority, []
+
+    def retargeted_after_the_check(table_name, action):
+        asked.append(table_name)
+        actor = require(table_name, action)
+        if action == "replace a quality rule":
+            admin.update_rule("r1", {"table_name": "salaries"})
+            write_on.discard("salaries")
+        return actor
+
+    with patch.object(public_only, "_require_table_authority", retargeted_after_the_check):
+        with pytest.raises(PermissionError, match="no WRITE on salaries"):
+            public_only.create_rule(_rule(table_name="public", rule_id="r1"))
+
+    assert asked == ["public", "public", "salaries"]
+    assert admin.get_rule("r1")["table_name"] == "salaries"
+
+
 @pytest.mark.parametrize("op", ["update", "delete"])
 def test_updating_and_deleting_also_need_authority(r, allow_write, op):
     dqc = DQConfig(r, ORG, SUP, actor_role_name="etl")

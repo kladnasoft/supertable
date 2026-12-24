@@ -12,12 +12,19 @@ class PredInterval(NamedTuple):
     ``None`` meaning unbounded (-inf / +inf); ``lo_incl``/``hi_incl`` mark
     whether each bound is inclusive.  Examples: ``col = 5`` →
     ``(lane, 5, True, 5, True)``; ``col > 5`` → ``(lane, 5, False, None, True)``.
+
+    ``texts`` are the texts of an ``IN`` list that may be dates or times, when
+    there are several: ``lo`` and ``hi`` are the least and the greatest of
+    them as text, and a column of dates or times compares them as moments,
+    where others may be (``'2024-1-9'`` is before ``'2024-1-10'``).  Only the
+    pruner knows the column's type, so the list is left to it.
     """
     lane: str
     lo: object
     lo_incl: bool
     hi: object
     hi_incl: bool
+    texts: Optional[Tuple[str, ...]] = None
 
 
 @dataclass
@@ -102,7 +109,8 @@ class SuperSnapshot:
     #: known.  What a view of the files shows, for the engine to say of a
     #: name that it is this table's column without binding the query
     #: (``engine.duckdb._quantified_casts_to_check``).  Set with the two
-    #: above, and in no other session.
+    #: above; and for a reader with a policy on a table whose schema does not
+    #: say that it lists what the files hold (``utils.hidden_names``).
     columns_held: Optional[frozenset] = None
     plain_columns: frozenset = frozenset()  # every leaf is a known non-temporal scalar
     #: Resolved scan path -> storage key for files with uncertain physical names.

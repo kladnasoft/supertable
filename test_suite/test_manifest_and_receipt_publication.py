@@ -20,7 +20,7 @@ import redis
 from supertable import (
     DataReader, DataWriter, DeletionInProgressError, OperationReceiptError, RoleManager, SimpleTable, SuperTable,
 )
-from supertable.errors import LockLostError, SecondaryOutputError
+from supertable.errors import LockLostError
 from supertable import redis_keys as RK
 from supertable.data_reader import Status, engine
 from supertable.mirroring import mirror_common, mirror_manifest
@@ -402,11 +402,13 @@ def test_lost_native_reply_and_mirror_failure_recover_independently(lake, monkey
         faults.setattr(lake.catalog, "commit_leaf_and_bump_root", commit)
         faults.setattr(mirror_manifest, "_binary_copy_if_possible", copy)
         faults.setattr(DataWriter, "_COMMIT_PAUSES_S", (0, 0, 0))
-        with pytest.raises(SecondaryOutputError, match="do not append again"):
-            upsert()
+        returned = upsert()
+    status = lake.writer.last_output_status
+    assert (status["native"], status["secondary"]) == ("published", "failed")
     # The primary receipt is authoritative; repair outputs after the fault is
     # gone, without running either data append again.
     result = lake.receipt(operation_id)["result"]
+    assert returned == result
     lake.writer._recover_snapshot_outputs(TABLE, {}, lambda text: text, operation_id=operation_id)
     assert result[2:] == (1, 1)
     assert lake.root_version() == before + 2
@@ -506,8 +508,8 @@ def test_persistent_parquet_folder_removal_failure_keeps_the_manifest_exact(lake
     preliminary = lake.manifest()
     with monkeypatch.context() as inaccessible, caplog.at_level(logging.ERROR, logger=logger.name):
         inaccessible.setattr(lake.storage, "delete", blocked)
-        with pytest.raises(SecondaryOutputError, match="do not append again"):
-            lake.write([2], keys=["k"], delete_only=True)
+        lake.write([2], keys=["k"], delete_only=True)
+    assert lake.writer.last_output_status["secondary"] == "failed"
     current = lake.manifest()
     assert current["generation"] != preliminary["generation"]
     assert lake.read() == [1, 3]
@@ -669,8 +671,8 @@ def test_delayed_bookkeeping_cannot_replace_the_new_tables_schema(lake, monkeypa
             assert set(json.loads(schema)) == {"k", "__rowid__", "__timestamp__"}
         finally:
             finish.set()
-        with pytest.raises(SecondaryOutputError, match="do not append again"):
-            old.result(timeout=30)
+        assert old.result(timeout=30)[2] == 1, "its row was in, and went with the table it was in"
+    assert writer.last_output_status["secondary"] == "failed"
     assert lake.catalog.r.get(key) == schema
     assert lake.read() == [70]
 

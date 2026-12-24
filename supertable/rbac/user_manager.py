@@ -5,6 +5,8 @@ import uuid
 import time
 from typing import Dict, List, Optional
 
+import redis
+
 from supertable.config.defaults import logger
 from supertable.redis_catalog import RedisCatalog, validate_username
 from supertable import redis_keys as RK
@@ -111,10 +113,24 @@ class UserManager:
         # Fast path: meta key exists + superuser exists → skip
         if self._catalog.r.exists(RK.rbac_user_meta(org, sup)):
             if self._catalog.rbac_get_user_id_by_username(org, sup, "superuser"):
+                self._repair_role_lists()
                 return
 
         self._catalog.rbac_init_user_meta(org, sup)
         self._ensure_default_superuser()
+
+    def _repair_role_lists(self) -> None:
+        """Mend role lists an older release stored as ``{}``, which hosts that
+        read the user documents themselves refuse.  No reason to fail for a
+        caller that only reads, on a Redis it may not write to."""
+        try:
+            repaired = self._catalog.rbac_repair_role_lists(self.organization, self.super_name)
+        except redis.RedisError as e:
+            logger.warning(f"Empty role lists of {self.organization}/{self.super_name} not checked: {e}")
+            return
+        if repaired:
+            logger.info(f"Stored the empty role list of {repaired} user(s) of "
+                        f"{self.organization}/{self.super_name} as a list")
 
     def _ensure_default_superuser(self) -> None:
         """Create or repair the default superuser with the superadmin role."""

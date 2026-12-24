@@ -122,6 +122,13 @@ def _raise(*_args, **_kwargs):
     raise RuntimeError("connection refused")
 
 
+@pytest.fixture(autouse=True)
+def no_probe_is_remembered():
+    spark_module._FAILED_PROBES.clear()
+    yield
+    spark_module._FAILED_PROBES.clear()
+
+
 @pytest.mark.parametrize("fail", [
     None, "select", "connect", "cursor", "execute", "fetch", "close", "connection_close",
 ])
@@ -139,7 +146,7 @@ def test_thrift_probe_handles_every_failure_and_closes_acquired_resources(monkey
     if fail == "connect":
         monkeypatch.setattr(executor, "_get_connection", _raise)
     else:
-        monkeypatch.setattr(executor, "_get_connection", lambda _cluster: connection)
+        monkeypatch.setattr(executor, "_get_connection", lambda _cluster, timeout: connection)
 
     # Cleanup errors are swallowed after a successful round trip; operational
     # selection/connection/cursor/execute/fetch failures mean unavailable.
@@ -150,3 +157,74 @@ def test_thrift_probe_handles_every_failure_and_closes_acquired_resources(monkey
         assert connection.socket.closed
     if fail in (None, "execute", "fetch", "close", "connection_close"):
         assert connection.cur.closed
+
+
+def test_a_server_that_failed_is_not_waited_for_by_every_read(monkeypatch):
+    executor = spark_module.SparkThriftExecutor.__new__(spark_module.SparkThriftExecutor)
+    executor.organization = "org"
+    cluster = {"cluster_id": "test", "thrift_host": "spark.invalid", "thrift_port": 10000}
+    executor.catalog = SimpleNamespace(select_spark_cluster=lambda *_args, **_kwargs: dict(cluster))
+    asked = []
+
+    def connect(_cluster, timeout):
+        asked.append(timeout)
+        if len(asked) == 1:
+            raise RuntimeError("read timeout")
+        return _Connection()
+
+    monkeypatch.setattr(executor, "_get_connection", connect)
+    assert not executor.thrift_available()
+    assert not executor.thrift_available()
+    assert asked == [5]         # with a limit of its own, and once
+
+    cluster["thrift_port"] = 10001          # another server is asked
+    assert executor.thrift_available()
+    cluster["thrift_port"] = 10000
+    spark_module._FAILED_PROBES[("spark.invalid", 10000)] -= 31
+    assert executor.thrift_available()
+    assert spark_module._FAILED_PROBES == {}
+
+
+class _FailingSpark(_Spark):
+    def __init__(self, error):
+        super().__init__()
+        self.error_of_execute = error
+
+    def execute(self, **_kwargs):
+        raise self.error_of_execute
+
+
+@pytest.mark.parametrize("engine, error, answered_by", [
+    (Engine.AUTO, RuntimeError("Spark found 3 of the 4 files"), "duckdb"),
+    (Engine.AUTO, spark_module.UnsupportedSparkResultType("text inside a list"), "duckdb"),
+    (Engine.AUTO, spark_module.SparkQueryStopped("Spark query timed out after 300s"), None),
+    (Engine.SPARK_SQL, RuntimeError("Spark found 3 of the 4 files"), None),
+    (Engine.SPARK_SQL, spark_module.UnsupportedSparkResultType("text inside a list"), "duckdb"),
+])
+@pytest.mark.parametrize("how", ["execute", "stream"])
+def test_what_spark_fails_to_answer_under_auto_duckdb_answers(monkeypatch, engine, error, answered_by, how):
+    executor = _executor(monkeypatch, _FailingSpark(error))
+    executor.duck_exec = SimpleNamespace(stream=lambda **_kwargs: "duckdb's stream")
+    monkeypatch.setattr(executor, "_get_catalog", lambda: None)
+    monkeypatch.setattr(executor_module, "resolve_engine_configs", lambda *_args: {"lite": None})
+    monkeypatch.setattr(executor_module, "materialize", lambda handle: handle)
+    used = []
+    ask = dict(engine=engine, reflection=_reflection(), parser=_parser(), query_manager=None, timer=None,
+               plan_stats=SimpleNamespace(add_stat=used.append), log_prefix="")
+    if answered_by is None:
+        with pytest.raises(type(error)):
+            getattr(executor, how)(**ask)
+        assert used == []
+    else:
+        getattr(executor, how)(**ask)
+        assert used == [{"ENGINE": answered_by}]
+
+
+def test_the_log_says_why_and_not_the_statement(monkeypatch):
+    """Every AUTO read that Spark could not answer wrote 16,000 characters."""
+    logged = []
+    monkeypatch.setattr(executor_module, "logger", SimpleNamespace(warning=logged.append))
+    error = RuntimeError("TExecuteStatementResp(infoMessages=['*Error: [DIVIDE_BY_ZERO] Division by zero.\\n"
+                         "== SQL ==\\nSELECT 1 / id FROM t WHERE card = 4111", "\\tat org.apache.spark')")
+    assert executor_module.Executor._duckdb_answers_instead(error, Engine.AUTO)
+    assert "DIVIDE_BY_ZERO" in logged[0] and "SELECT" not in logged[0] and "4111" not in logged[0]

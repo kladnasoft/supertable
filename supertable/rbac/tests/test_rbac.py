@@ -128,8 +128,15 @@ class FakeScript:
 
             old_type = self._store.hget(role_doc_key, "role") or ""
 
+            # args[6] and args[7]: the hash and the time of the document the
+            # update was built from ("" for one that was built from none).
+            stored_hash = self._store.hget(role_doc_key, "content_hash") or ""
+            stored_ms = self._store.hget(role_doc_key, "modified_ms") or ""
+            if args[6] and (args[6] != f"={stored_hash}" or args[7] != stored_ms):
+                return -8
+
             fields = {}
-            for i in range(4, len(args) - 1, 2):
+            for i in range(8, len(args) - 1, 2):
                 fields[args[i]] = args[i + 1]
             fields["modified_ms"] = now_ms
             self._store.hset(role_doc_key, mapping=fields)

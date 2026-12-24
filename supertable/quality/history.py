@@ -57,6 +57,17 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+#: The figures of a deep profile that go into its history row: counts, rates
+#: and lengths. Its percentiles, most frequent values and histogram are values
+#: of the column, and the history is read by more roles than the column may be;
+#: they are in the column's latest result only.
+DEEP_FIGURES = (
+    "total_rows", "non_nulls", "distinct_vals", "uniqueness", "shannon_entropy",
+    "topx_coverage_pct", "placeholder_rate", "zero_or_null_rate", "negative_rate",
+    "avg_length", "var_length", "min_length", "max_length", "median_length",
+)
+
+
 def build_history_row(
     table_name: str,
     check_type: str,
@@ -89,6 +100,10 @@ def build_history_row(
             col_stats[col_name]["stddev"] = col_data.get("stddev")
             col_stats[col_name]["min"] = col_data.get("min")
             col_stats[col_name]["max"] = col_data.get("max")
+        if col_data.get("deep"):
+            col_stats[col_name]["deep"] = {
+                figure: col_data["deep"][figure]
+                for figure in DEEP_FIGURES if figure in col_data["deep"]}
 
     return {
         "dq_id": str(latest.get("dq_id") or uuid.uuid4()),

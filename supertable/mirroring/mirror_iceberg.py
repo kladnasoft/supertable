@@ -163,7 +163,7 @@ import struct as _struct
 import uuid as _uuid
 from typing import Optional, Tuple
 
-from supertable.mirroring import mirror_common, mirror_schema
+from supertable.mirroring import mirror_cast, mirror_common, mirror_schema
 
 
 _AVRO_MAGIC = b"Obj\x01"
@@ -419,7 +419,7 @@ def _binary_copy_if_possible(storage: Any, src_path: str, dst_path: str) -> bool
     write_bytes = getattr(storage, "write_bytes", None)
     if callable(read_bytes) and callable(write_bytes):
         try:
-            storage.write_bytes(dst_path, read_bytes(src_path))
+            mirror_common.put_whole(storage, dst_path, read_bytes(src_path))
             return True
         except Exception as e:
             logger.warning(f"[mirror][iceberg] byte copy failed ({src_path} -> {dst_path}): {e}")
@@ -640,9 +640,10 @@ def _remove_unnamed(storage, directory: str, named, what: str) -> int:
     return removed
 
 
-def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> None:
+def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> Dict[str, str]:
     """Bring the Iceberg mirror of *table_name* to *simple_snapshot*: a new
-    version that names the table's files, or none when nothing changed."""
+    version that names the table's files, or none when nothing changed.
+    Returns the columns that are not in the mirror's schema, each with why."""
     base = os.path.join(super_table.organization, super_table.super_name, "iceberg", table_name)
     metadata_dir = os.path.join(base, "metadata")
     data_dir = os.path.join(base, "data")
@@ -662,10 +663,12 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
     state, before, look = _the_mirror_as_it_is(storage, base, metadata_dir, snapshot_version)
     if before is None and not files:
         logger.info(f"[mirror][iceberg] '{table_name}' has no files yet; nothing written")
-        return
+        return {}
 
     # --- What the mirror holds after this, and what of it is new -------------
-    taken = mirror_common.stock(storage, files, state, footers)
+    # The copies whose columns are given the type of the others' are written here.
+    taken, files, cast, not_cast = mirror_cast.settled(
+        mirror_schema.ICEBERG, storage, data_dir, files, state, footers)
 
     # --- The table's columns --------------------------------------------------
     # With the numbers they had in the version before, and in its order.
@@ -688,7 +691,7 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
         fields, last_column_id = mirror_schema.iceberg_schema(columns, before_schema, last_column_id)
         if not fields:
             raise RuntimeError(f"none of the columns of '{table_name}' has an Iceberg type")
-        left = mirror_schema.left_out(columns)
+        left = mirror_cast.with_reasons(mirror_schema.left_out(columns), not_cast)
         name_mapping, last_column_id = mirror_schema.iceberg_name_mapping(
             fields, shapes, before_mapping, last_column_id)
     if left and left != (state.get("left_out") or {}):
@@ -704,7 +707,7 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
 
     if not (look or taken.new or taken.gone or fields != before_fields):
         if mirror_common.record_snapshot(state, snapshot_version) or taken.learned:
-            state.update(shapes=taken.shapes, files=taken.holds, left_out=left)
+            state.update(shapes=taken.shapes, files=taken.holds, left_out=left, **cast)
             mirror_common.write_state(storage, base, state)
         if tidy:
             mirror_common.tidy_copies(storage, data_dir, taken.holds, files, _binary_copy_if_possible,
@@ -713,13 +716,15 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
                             "a file no version names")
         logger.info(f"[mirror][iceberg] '{table_name}': nothing changed since version {state['version']}; "
                     f"nothing written")
-        return
+        return left
 
     # --- The copies of the files that are new ---------------------------------
     # A file that cannot be copied makes no version: the last one stays.  It
     # used to be named where it lies in the table's own folder, which the
     # table deletes it from when it is done with it.
     for name, file in taken.new:
+        if file.cast:
+            continue                                   # written above
         mirror_common.ask_before_change()
         if not _binary_copy_if_possible(storage, file.source, os.path.join(data_dir, name)):
             raise RuntimeError(f"Failed to copy data file into Iceberg table dir: {file.source}")
@@ -880,6 +885,7 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
         files=taken.holds,
         left_out=left,
         artifacts=still + [[version, artifacts]],
+        **cast,
     )
     mirror_common.record_snapshot(state, snapshot_version)
     mirror_common.write_state(storage, base, state)
@@ -901,22 +907,27 @@ def _write_iceberg_standard(super_table, table_name: str, simple_snapshot: Dict[
         f"(files={len(named)}, copied={len(taken.new)}, removed={len(taken.gone)}, "
         f"manifest={manifest_name or '-'}, manifest_list={manifest_list_name})"
     )
+    return left
 
 
 # Patch the original entrypoint to *also* attempt writing standard Iceberg.
 _write_iceberg_table_iceberg_lite = write_iceberg_table
 
 
-def write_iceberg_table(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> None:  # type: ignore[override]
+def write_iceberg_table(super_table, table_name: str, simple_snapshot: Dict[str, Any]) -> Dict[str, str]:  # type: ignore[override]
     """
     Mirror as:
     1) Standard Iceberg v2 (metadata + Avro manifests) under metadata/ + data/
     2) Iceberg-lite JSON (legacy) under metadata/ + manifests/ (best-effort fallback)
+
+    Raises what the standard writer raised, after the fallback: no reader of
+    Iceberg reads that, and the table it is pointed to is the last one.
     """
     try:
-        _write_iceberg_standard(super_table, table_name, simple_snapshot)
-        return  # standard writer succeeded; its latest.json is authoritative
+        return _write_iceberg_standard(super_table, table_name, simple_snapshot)
     except Exception as e:
         logger.warning(f"[mirror][iceberg] standard writer failed, falling back to iceberg-lite: {e}")
-    # Fallback: write the legacy mirror only when the standard writer failed
-    _write_iceberg_table_iceberg_lite(super_table, table_name, simple_snapshot)
+        # Not for a worker whose claim on the folder is over: this raises.
+        mirror_common.ask_before_change()
+        _write_iceberg_table_iceberg_lite(super_table, table_name, simple_snapshot)
+        raise

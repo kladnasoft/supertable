@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Iterable, List, Dict, Any, Optional
 
 import redis
+from polars.exceptions import PanicException
 
 from supertable.config.defaults import logger
 from supertable.redis_catalog import RedisCatalog
@@ -17,7 +18,9 @@ from supertable.mirroring.mirror_parquet import write_parquet_table  # Parquet m
 from supertable.mirroring.mirror_live import forget_live_files, has_live_files, live_snapshot
 from supertable.mirroring.mirror_common import HANDED
 from supertable.mirroring import mirror_manifest
+from supertable.simple_table import refuse_a_linked_share
 from supertable.storage.storage_interface import ask_before_change, before_change
+from supertable.utils.polars_after_fork import refuse_a_pool_without_threads
 
 
 class FormatMirror(str, Enum):
@@ -154,6 +157,10 @@ class MirrorFormats:
                 raise FileNotFoundError(f"No native snapshot for {org}/{sup}/{table_name}")
             path = leaf["path"]
             snapshot = super_table.read_simple_table_snapshot(path)
+            if snapshot.get("tombstone"):
+                # Taking the deleted rows out is what needs Polars' threads.
+                refuse_a_pool_without_threads(f"A refresh of the Parquet mirror of table '{table_name}'")
+            refuse_a_linked_share(table_name, "mirror it", leaf, leaf.get("payload"), snapshot)
             MirrorFormats.mirror_if_enabled(
                 super_table, table_name, snapshot, mirrors=[mirror_manifest.FORMAT],
                 publication=(catalog, token, path),
@@ -198,11 +205,14 @@ class MirrorFormats:
         tidy: bool = False,
         footers: Optional[Dict[str, Any]] = None,
         publication=None,
-    ) -> None:
+    ) -> Dict[str, Any]:
         """
         Run immediately after a successful simple snapshot update.
         Caller SHOULD still hold the per-simple lock to avoid concurrent
         writers mirroring the same table.
+
+        Returns ``{"left_out": {format: {column: why}}}``: the columns of the
+        table that are not in the schema of its Delta or Iceberg mirror.
 
         *tidy*: when the table is not mirrored, remove what was made for its
         mirrors while it was (``mirror_live``); when it is, remove from the
@@ -232,11 +242,11 @@ class MirrorFormats:
             except redis.RedisError:
                 enabled = MirrorFormats.get_enabled(super_table)
         if not enabled and not tidy:
-            return
+            return {}
 
         if publication is None:
-            MirrorFormats._write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication)
-            return
+            return MirrorFormats._write_mirrors(
+                super_table, table_name, simple_snapshot, enabled, tidy, footers, publication)
         if not enabled:
             # Tidying a table that has no mirror removes what was made for
             # one while it had.  Where nothing was, which is every table
@@ -245,14 +255,15 @@ class MirrorFormats:
             # to meet and report.
             try:
                 if not has_live_files(super_table, table_name):
-                    return
+                    return {}
             except Exception:   # noqa: BLE001
                 pass
         catalog, token, _ = publication
         previous_guard = before_change.get()
         try:
             with catalog.mirror_storage_write(org, sup, table_name, token):
-                MirrorFormats._write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication)
+                return MirrorFormats._write_mirrors(
+                    super_table, table_name, simple_snapshot, enabled, tidy, footers, publication)
         finally:
             try:
                 before_change.set(previous_guard)
@@ -260,14 +271,15 @@ class MirrorFormats:
                 before_change.set(previous_guard)
 
     @staticmethod
-    def _write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication):
+    def _write_mirrors(super_table, table_name, simple_snapshot, enabled, tidy, footers, publication) -> Dict[str, Any]:
         ask_before_change()
         if not enabled:
             try:
                 forget_live_files(super_table, table_name)
             except Exception as e:
                 logger.warning(f"[mirror] '{table_name}': files made for its mirrors were not removed: {e}")
-            return
+            return {}
+        refuse_a_linked_share(table_name, "mirror it", simple_snapshot)
 
         base = os.path.join(super_table.organization, super_table.super_name)
 
@@ -321,14 +333,17 @@ class MirrorFormats:
         # It used to end at the first that raised.  What failed is raised
         # when all have been tried, so the caller reports it as before.
         failed: Optional[BaseException] = None
+        left_out: Dict[str, Dict[str, str]] = {}
         for fmt, write in (("DELTA", write_delta_table), ("ICEBERG", write_iceberg_table),
                            ("PARQUET", write_parquet_table)):
             if fmt not in enabled:
                 continue
             try:
                 ask_before_change()
-                write(super_table, table_name, simple_snapshot)
-            except Exception as e:
+                left = write(super_table, table_name, simple_snapshot)
+                if left and isinstance(left, dict):
+                    left_out[fmt] = left
+            except (Exception, PanicException) as e:   # a panic is no ``Exception``
                 logger.warning(f"[mirror] '{table_name}': the {fmt} mirror was not written: {e}")
                 failed = failed or e
         if versioned:
@@ -342,8 +357,9 @@ class MirrorFormats:
                     source_footers=footers)
                 mirror_manifest.write_parquet_manifest(
                     super_table, table_name, manifest_snapshot, catalog=catalog, token=token, snapshot_path=path)
-            except Exception as e:
+            except (Exception, PanicException) as e:
                 logger.warning(f"[mirror] '{table_name}': the Parquet manifest was not published: {e}")
                 failed = failed or e
         if failed is not None:
             raise failed
+        return {"left_out": left_out} if left_out else {}

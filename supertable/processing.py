@@ -15,6 +15,7 @@ from array import array
 from bisect import bisect_left
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutureTimeout
+from contextvars import ContextVar
 from datetime import datetime, date, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Callable, Collection, Dict, List, Set, Tuple, Optional
@@ -27,9 +28,10 @@ import pyarrow.parquet as pq
 from supertable.utils.helper import fold_column_name, generate_filename, hourly_partition_subpath
 from supertable.config.defaults import default
 from supertable.config.settings import settings
-from supertable.legacy_columns import SYSTEM_COLUMNS
+from supertable.legacy_columns import SYSTEM_COLUMNS, WITHOUT_ID_KEY
 from supertable.storage.storage_factory import get_storage, register_storage_reset_hook
 from supertable.storage.storage_interface import StorageInterface
+from supertable.utils.polars_after_fork import refuse_a_pool_without_threads
 from supertable.utils.profiler import Profiler, get_null_profiler
 from supertable.utils.schema import frame_as_arrow, iter_arrow_arrays, iter_polars_types, polars_arrow_chunks
 from supertable.data_classes import PredInterval
@@ -423,6 +425,46 @@ def _read_by_the_engine_that_wrote_it(
         return None
 
 
+# ---------------------------------------------------------------------------
+# The files a write or a compaction makes
+# ---------------------------------------------------------------------------
+# Nothing names them before the snapshot is published.  A write that ended
+# before that left them behind, and so would a merge that is given up: on a
+# full disk the half-written copies kept it full, for every table.  So each
+# file is listed before it is stored, by whoever stores it, and who gives up
+# removes what is listed.
+
+#: The list of the write that is running; ``None`` outside one.
+FILES_MADE: ContextVar[Optional[List[str]]] = ContextVar("supertable_files_made", default=None)
+
+
+def note_file_made(path: str) -> None:
+    made = FILES_MADE.get()
+    if made is not None:
+        made.append(path)
+
+
+def remove_files_made(paths: List[str]) -> None:
+    """Remove *paths*, files that no snapshot names.  Nothing is raised: what
+    led here is the error to report.  A storage that refuses twice is asked no
+    further, and the files that stay are logged."""
+    refused = 0
+    left = []
+    for path in reversed(paths):
+        if refused < 2:
+            try:
+                _get_storage().delete(path)
+                continue
+            except FileNotFoundError:
+                continue
+            except Exception as e:  # noqa: BLE001
+                refused += 1
+                logging.debug(f"[cleanup] {path} could not be removed: {e}")
+        left.append(path)
+    if left:
+        logging.warning(f"[cleanup] {len(left)} file(s) that no snapshot names could not be removed: {left[:20]}")
+
+
 def _read_parquet_safe(
         path: str,
         profiler: Optional[Profiler] = None,
@@ -464,10 +506,13 @@ def _read_parquet_safe(
             # Project to *columns* when given so only those column chunks are
             # read (memory-bound fallback); gated so storages/test doubles that
             # only accept ``path`` keep working on the unprojected paths.
-            tbl = (
-                _get_storage().read_parquet(path, columns=columns)
-                if columns else _get_storage().read_parquet(path)
-            )  # -> pyarrow.Table
+            storage = _get_storage()
+            options = {"columns": columns} if columns else {}
+            if columns and file_size and getattr(storage, "parquet_size_hint", False) is True:
+                # An object store that knows the size fetches a small file in
+                # one request and need not ask for the size first.
+                options["size"] = int(file_size)
+            tbl = storage.read_parquet(path, **options)  # -> pyarrow.Table
         with p.span("io.arrow_to_polars"):
             df = polars.from_arrow(tbl)
         p.add("files_read", 1)
@@ -1004,10 +1049,21 @@ def _small_file_threshold(max_mem: int) -> int:
 # a merge of well-compressed rows peaked at 0.4 GB instead of 0.6 GB and left
 # three times as many files.
 #
-# Long strings decode to more than 8 bytes a value, so this is an estimate and
-# not a hard limit.
+# Text, and what lies inside lists and structs, decodes to more than 8 bytes a
+# value, however few it takes stored: 99 appends of 2,000 rows with 10 KB of
+# repetitive JSON are 2.8 MiB in storage and 1.9 GiB decoded.  Counted at 8
+# bytes a value they were merged in one chunk, by an ordinary append, and a
+# process of 4 GB was killed for it, by that append and by every one after it.
+# So those bytes are counted as they are (``_decoded_size``), and each of them
+# for four: a merge holds text in more copies than numbers (Arrow's, polars',
+# the one the encoder is given), so at the default size a chunk is closed at
+# 512 MiB of numbers or 128 MiB of text.  A file records what it decodes to
+# (``decoded_size`` of its resource); of a file written before that was
+# recorded, a merge finds it out before it reads the file whole
+# (``_decoded_size_of_a_file``) and records it.
 _DECODED_BYTES_PER_VALUE = 8
 _COMPACTION_DECODED_RATIO = 32
+_DECODED_TEXT_WEIGHT = 4
 
 
 def _decoded_size_cap(max_mem: int) -> int:
@@ -1046,20 +1102,132 @@ def _estimated_decoded_bytes(rows: int, columns: int) -> int:
     return max(0, int(rows)) * max(0, int(columns)) * _DECODED_BYTES_PER_VALUE
 
 
+def _merge_weight(estimate: int, decoded_size) -> int:
+    """What a file or frame counts towards the bound of a merge: its rows x
+    columns x 8 (*estimate*), and what it decodes to beyond that, weighted.
+    *decoded_size* is ``None`` where it is not recorded."""
+    if type(decoded_size) is not int or decoded_size <= estimate:
+        return estimate
+    return estimate + _DECODED_TEXT_WEIGHT * (decoded_size - estimate)
+
+
 def _resource_decoded_estimate(resource: Dict) -> int:
-    """Estimated decoded size of a snapshot resource; 0 when it records no counts."""
-    return (
-        _as_count(resource.get("rows")) * _as_count(resource.get("columns"))
-        * _DECODED_BYTES_PER_VALUE
-    )
+    """What a snapshot resource counts towards the bound of a merge
+    (``_merge_weight``); 0 when it records no counts."""
+    estimate = _as_count(resource.get("rows")) * _as_count(resource.get("columns")) * _DECODED_BYTES_PER_VALUE
+    return _merge_weight(estimate, resource.get("decoded_size")) if estimate else 0
+
+
+def _bytes_beyond_the_estimate(values: polars.Series) -> int:
+    """What *values* decode to beyond eight bytes for each: the bytes of a
+    text, and what is inside a list, an array or a struct.  Counted from the
+    values: the size polars gives a series counts a buffer it shares whole.
+    A text stored as categories is held once for all rows that have it."""
+    dtype = values.dtype
+    if isinstance(dtype, polars.Categorical):
+        values, dtype = values.unique().cast(polars.String), polars.String
+    # The lengths are 32-bit numbers, and so would their sum be.
+    if dtype == polars.String:
+        return int(values.str.len_bytes().cast(polars.UInt64).sum() or 0)
+    if dtype == polars.Binary:
+        return int(values.bin.size().cast(polars.UInt64).sum() or 0)
+    if isinstance(dtype, polars.Struct):
+        fields = values.struct.unnest().get_columns()
+        return (max(0, len(fields) - 1) * len(values) * _DECODED_BYTES_PER_VALUE
+                + sum(_bytes_beyond_the_estimate(field) for field in fields))
+    if isinstance(dtype, (polars.List, polars.Array)):
+        inner = dtype.inner
+        if inner.is_nested() or inner in (polars.String, polars.Binary) or isinstance(inner, polars.Categorical):
+            inside = values.explode()
+            return len(inside) * _DECODED_BYTES_PER_VALUE + _bytes_beyond_the_estimate(inside)
+        held = len(values) * dtype.size if isinstance(dtype, polars.Array) else int(values.list.len().sum() or 0)
+        return held * _DECODED_BYTES_PER_VALUE
+    return 0
+
+
+def _decoded_size(frame: polars.DataFrame) -> int:
+    """What the rows of *frame* take up decoded, about: eight bytes a value,
+    and the bytes of its text and nested values.  No failure to count them
+    fails the write or merge that asks."""
+    size = _estimated_decoded_bytes(frame.height, frame.width)
+    for column in frame.get_columns():
+        try:
+            size += _bytes_beyond_the_estimate(column)
+        except _KEY_VALUES_FAILURES as e:
+            logging.debug(f"[compact] what column {column.name!r} decodes to was not counted: {e}")
+    return size
+
+
+def _decoded_size_of_a_file(path: str, limit: int) -> Optional[int]:
+    """What the data file *path* decodes to (``_decoded_size``), without
+    decoding it whole: its columns of text and nested values are gone through
+    a hundredth at a time (a thousand rows at most, for the file may hold a
+    thousand of a megabyte each), and no further than until the file counts for
+    *limit* in a merge.  The rows after that are taken to be like the ones
+    before: the size is recorded, and has to hold when the table's limits are
+    raised.  ``None`` when Arrow cannot say.
+
+    Asked once of a file whose resource does not record it: one fetch of the
+    file (which is small as stored) beside the one that reads it."""
+    try:
+        with pq.ParquetFile(io.BytesIO(_get_storage().read_bytes(path))) as parquet:
+            schema = parquet.schema_arrow
+            rows = parquet.metadata.num_rows
+            estimate = _estimated_decoded_bytes(rows, len(schema))
+            beyond = seen = 0
+            longer = [field.name for field in schema
+                      if pa.types.is_nested(field.type) or pa.types.is_dictionary(field.type)
+                      or pa.types.is_string(field.type)
+                      or pa.types.is_large_string(field.type) or pa.types.is_binary(field.type)
+                      or pa.types.is_large_binary(field.type) or pa.types.is_fixed_size_binary(field.type)]
+            if longer:
+                for batch in parquet.iter_batches(batch_size=min(1000, rows // 100 + 1), columns=longer):
+                    beyond += sum(_bytes_beyond_the_estimate(column)
+                                  for column in polars.from_arrow(batch).get_columns())
+                    seen += batch.num_rows
+                    if _merge_weight(estimate, estimate + beyond) >= limit:
+                        beyond = beyond * rows // seen
+                        break
+            return estimate + beyond
+    except _KEY_VALUES_FAILURES as e:                # the read of the file says what is wrong with it
+        logging.debug(f"[compact] what {path} decodes to could not be told beforehand: {e}")
+        return None
+
+
+def _measure(resource: Dict, kinds: Optional[Dict[str, Dict[str, str]]], limit: int, profiler: Profiler) -> None:
+    """Give *resource*, a file whose ``decoded_size`` an older release did
+    not record, that size; not where *kinds* (``kinds_for_merging``) says that
+    its columns are numbers, which decode to what its rows and columns say."""
+    file = resource["file"]
+    if type(resource.get("decoded_size")) is int or (
+            kinds is not None and file in kinds and all(map(_is_of_one_size, kinds[file].values()))):
+        return
+    decoded = _decoded_size_of_a_file(file, limit)
+    profiler.add("compact_files_measured", 1)
+    if decoded is not None:
+        resource["decoded_size"] = decoded
+
+
+def measure_small_files(
+        resources: List[Dict],
+        table_config: Optional[dict] = None,
+        kinds: Optional[Dict[str, Dict[str, str]]] = None,
+        profiler: Optional[Profiler] = None,
+) -> None:
+    """Find out which of *resources* are small only as stored, before a drain
+    reads them whole for a merge that would leave them alone (``_measure``)."""
+    max_mem, _max_files = _resolve_limits(table_config)
+    for resource, _size in _small_files(resources, max_mem):
+        _measure(resource, kinds, _decoded_size_threshold(max_mem), profiler or get_null_profiler())
 
 
 def _small_files(resources, max_mem: int):
     """Yield ``(resource, stored size)`` for every small file of *resources*, in order.
 
     A file is small while it is small on disk AND small decoded: its
-    ``file_size`` is under ``_small_file_threshold`` and its estimated decoded
-    size is under ``_decoded_size_threshold``.  A resource that records no row
+    ``file_size`` is under ``_small_file_threshold`` and its decoded size, as
+    a merge counts it (``_resource_decoded_estimate``), is under
+    ``_decoded_size_threshold``.  A resource that records no row
     or column count is judged on its stored size alone, as every resource was
     before.  Entries without a ``file`` are not files.
 
@@ -1085,7 +1253,9 @@ def _small_files(resources, max_mem: int):
         rows = resource.get("rows")
         columns = resource.get("columns")
         if type(rows) is int and type(columns) is int:
-            if rows > 0 and columns > 0 and rows * columns * per_value >= decoded_threshold:
+            if rows > 0 and columns > 0 and (
+                    rows * columns * per_value >= decoded_threshold
+                    or _merge_weight(rows * columns * per_value, resource.get("decoded_size")) >= decoded_threshold):
                 continue
         elif rows is not None and columns is not None and (
                 _resource_decoded_estimate(resource) >= decoded_threshold):
@@ -1124,6 +1294,15 @@ def should_compact_small_files(
     if not small_sizes:
         return False
     return len(small_sizes) >= max_files or sum(small_sizes) > max_mem
+
+
+def small_files(
+        resources: List[Dict],
+        table_config: Optional[dict] = None,
+) -> List[Dict]:
+    """The small files of *resources* (``_is_small_file``), in their order."""
+    max_mem, _max_files = _resolve_limits(table_config)
+    return [resource for resource, _size in _small_files(resources, max_mem)]
 
 
 def count_small_files(
@@ -1288,7 +1467,11 @@ def _kind_for_merging(exact: str) -> Optional[str]:
     ``None`` for a column of no type, which agrees with any.
 
     A DECIMAL is the same column whatever it is stored in, and a timestamp
-    named by an older, converted type is the one its logical type names."""
+    named by an older, converted type is the one its logical type names.
+    What has no value (``_NO_VALUE``) keeps the mark."""
+    if exact.startswith(_NO_VALUE):
+        kind = _kind_for_merging(exact[len(_NO_VALUE):])
+        return kind and _NO_VALUE + kind
     leaf, _in, where = exact.partition(_EXACT_TYPE_IN)
     physical, _space, logical = leaf.partition(" ")
     if logical == "UNKNOWN":
@@ -1298,6 +1481,34 @@ def _kind_for_merging(exact: str) -> Optional[str]:
     elif logical.endswith(",converted)"):
         leaf = f"{physical} {logical[:-len(',converted)')]})"
     return leaf + (_EXACT_TYPE_IN + where if where else "")
+
+
+def _is_of_one_size(kind: str) -> bool:
+    """Whether a column of *kind* (``_kind_for_merging``) is one number of
+    fixed width a row: no text, and nothing inside a list or a struct."""
+    return kind.startswith(_NO_VALUE) or (
+        _EXACT_TYPE_IN not in kind and not kind.startswith(("BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY")))
+
+
+#: What a merge is told of a column without a single value: this, and what
+#: the column would be.  It is merged with a column of another type, unless a
+#: read makes one type of the two (``_family_to_a_read``).
+_NO_VALUE = "NO VALUE "
+
+
+def _holds_no_value(md, at: int) -> bool:
+    """Whether the column at *at* of the file with the footer *md* is NULL in
+    every row.  (The leaf of a list has more values than its file has rows,
+    and one inside a struct says nothing of the struct.)"""
+    column = md.schema.column(at)
+    if column.max_repetition_level or column.path != column.name or not md.num_row_groups:
+        return False
+    for number in range(md.num_row_groups):
+        group = md.row_group(number)
+        told = group.column(at).statistics
+        if told is None or not told.has_null_count or told.null_count != group.num_rows:
+            return False
+    return True
 
 
 #: ``file path -> what its columns are`` (``kinds_for_merging``), as this
@@ -1345,7 +1556,8 @@ def kinds_for_merging(
     the rest; ``None`` unless every one of them is told exactly.
 
     A column is named as a read compares names (``fold_column_name``), and a
-    column of no type is left out.  A file two of whose columns are one name
+    column of no type is left out, and one without a single value is marked
+    (``_NO_VALUE``).  A file two of whose columns are one name
     that way is not told, and so is no file.
 
     What a file was found to be is kept by the process: the statistics are
@@ -1375,18 +1587,25 @@ def kinds_for_merging(
                 continue
             exact = _exact_types(md)
             rows[file] = [
-                (str(md.schema.column(at).path), exact[at]) for at in range(md.num_columns)
+                (str(md.schema.column(at).path),
+                 _NO_VALUE + exact[at] if exact[at] and _holds_no_value(md, at) else exact[at])
+                for at in range(md.num_columns)
                 if str(md.schema.column(at).path) not in _STATS_SYSTEM_COLUMNS]
         if from_statistics:
             if (stored_stats_df is None or stored_stats_df.height == 0
                     or "exact_type" not in stored_stats_df.columns):
                 return None
-            recorded = stored_stats_df.filter(
-                polars.col(STATS_FILE_PATH_COL).is_in(from_statistics) & (polars.col("row_group_id") == 0)
-            ).select(STATS_FILE_PATH_COL, "column_name", "exact_type")
+            of_files = stored_stats_df.filter(polars.col(STATS_FILE_PATH_COL).is_in(from_statistics))
+            recorded = of_files.filter(polars.col("row_group_id") == 0).select(
+                STATS_FILE_PATH_COL, "column_name", "exact_type")
+            with_a_value = set(of_files.filter(
+                (polars.col("null_count") == polars.col("row_group_rows")).fill_null(False).not_()
+            ).select(STATS_FILE_PATH_COL, "column_name").iter_rows())
             for file, name, exact in zip(recorded.get_column(STATS_FILE_PATH_COL).to_list(),
                                          recorded.get_column("column_name").to_list(),
                                          recorded.get_column("exact_type").to_list()):
+                if exact and _EXACT_TYPE_IN not in exact and (file, name) not in with_a_value:
+                    exact = _NO_VALUE + exact
                 rows.setdefault(file, []).append((name, exact))
         kinds_of_text: Dict[str, Optional[str]] = {}
         found: Dict[str, Dict[str, str]] = {}
@@ -1408,6 +1627,22 @@ def kinds_for_merging(
         return None
 
 
+def _merged_with(one: str, other: str) -> bool:
+    """Whether columns of the two kinds are stacked: ``_MergeChunk.takes``."""
+    if one == other:
+        return True
+    leaves = one.removeprefix(_NO_VALUE), other.removeprefix(_NO_VALUE)
+    if leaves[0] == leaves[1]:
+        return True
+    if leaves == (one, other):
+        return False
+    families = set()
+    for leaf in leaves:
+        physical, _space, logical = ("INT64", "", "DECIMAL") if leaf.startswith("DECIMAL(") else leaf.partition(" ")
+        families.add(_family_of_leaf(physical, logical.partition("(")[0], leaf))
+    return len(families) == 2
+
+
 def groups_that_may_be_merged(files: List[str], kinds: Dict[str, Dict[str, str]]) -> List[List[str]]:
     """*files*, in the order given, as groups whose files agree about every
     column two of them have (by *kinds*).  A file joins the first group it
@@ -1424,9 +1659,10 @@ def groups_that_may_be_merged(files: List[str], kinds: Dict[str, Dict[str, str]]
         members = group_of.get(id(mine))
         if members is None:
             for known, members in groups:
-                if all(known.get(name, kind) == kind for name, kind in mine.items()):
+                if all(_merged_with(known.get(name, kind), kind) for name, kind in mine.items()):
                     for name, kind in mine.items():
-                        known.setdefault(name, kind)
+                        if name not in known or known[name].startswith(_NO_VALUE) and not kind.startswith(_NO_VALUE):
+                            known[name] = kind
                     break
             else:
                 members = []
@@ -1630,14 +1866,16 @@ def compact_resources(
     ``SimpleTable.export_to()``.
 
     A chunk is closed, and written as one file, when the stored bytes of its
-    source files reach ``max_memory_chunk_size`` or their estimated decoded
-    size reaches ``_decoded_size_cap`` (rows x columns x 8 bytes, 32 times
-    ``max_memory_chunk_size``), whichever comes first.
+    source files reach ``max_memory_chunk_size`` or their decoded size
+    reaches ``_decoded_size_cap`` (32 times ``max_memory_chunk_size``, of rows
+    x columns x 8 bytes and four times the bytes of text and nested values),
+    whichever comes first.
 
     Args:
         snapshot: the current snapshot dict (read by the caller — must
             contain a ``resources`` list of resource dicts with at least
-            ``file`` and ``file_size``).
+            ``file`` and ``file_size``).  A resource that does not record its
+            ``decoded_size`` is given it, where this merge has to find it out.
         data_dir: where to write the new compacted parquet files.
         compression_level: zstd compression level.
         table_config: per-table config dict (or None for global defaults);
@@ -1883,6 +2121,14 @@ def compact_resources(
             candidates = [(file, sizes[file]) for group in groups for file in group]
     in_group: Optional[int] = None
 
+    # The files whose decoded size is not recorded (an older release wrote
+    # them) and may be more than their rows and columns say.  None for a copy
+    # of the table or a full rewrite: every file is read for those.
+    unmeasured: Dict[str, Dict] = {
+        resource["file"]: resource for resource in resources
+        if resource.get("file") and type(resource.get("decoded_size")) is not int
+    } if small_only and not must_read else {}
+
     for file_path, file_size in candidates:
         if group_of:
             if group_of[file_path] != in_group:
@@ -1894,6 +2140,14 @@ def compact_resources(
                 in_group = group_of[file_path]
             if file_path in alone:
                 # No other candidate may be merged with it: not read.
+                p.add("compact_files_left_alone", 1)
+                p.add("compact_files_not_read", 1)
+                continue
+        if file_path in unmeasured and file_path not in only_for_names:
+            threshold = _decoded_size_threshold(max_mem)
+            _measure(unmeasured[file_path], kinds, threshold, p)
+            if _resource_decoded_estimate(unmeasured[file_path]) >= threshold:
+                # Not a small file, now that it is known: not read.
                 p.add("compact_files_left_alone", 1)
                 p.add("compact_files_not_read", 1)
                 continue
@@ -1946,11 +2200,11 @@ def compact_resources(
                       changed=existing_df.height != rows_read or named is not existing_df)
 
         # Flush when the buffered chunk reaches the per-table cap, in stored
-        # bytes or in estimated decoded bytes, whichever comes first.  A chunk
-        # closed on the second holds at least ``decoded_cap`` of rows times
-        # columns, and the file written from it has every one of those rows and
-        # no fewer columns than any source, so ``_is_small_file`` counts it as
-        # big enough: it is not merged again.
+        # bytes or in decoded bytes (``_merge_weight``), whichever comes
+        # first.  A chunk closed on the second holds at least ``decoded_cap``,
+        # and the file written from it has every one of its rows and values
+        # and no fewer columns than any source, so ``_is_small_file`` counts
+        # it as big enough: it is not merged again.
         if chunk is not None and (chunk.stored >= max_mem or chunk.decoded >= decoded_cap):
             open_chunks.remove(chunk)
             _write(chunk)
@@ -2006,9 +2260,11 @@ class _MergeChunk:
 
     So the files of a chunk agree: every column that two of them have is of
     the same type in both.  A column only some of them have is NULL for the
-    rows of the others, and a column that is of no type in one file (every
-    value NULL, written without a type) takes the type it has in another;
-    neither changes a value.  Files that do not agree are merged each with
+    rows of the others, and a column without a value in one file (every value
+    NULL, whatever type it was written with) takes the type it has in
+    another; neither changes a value.  (Not where a read makes one type of the
+    two though one has no value, ``_family_to_a_read``: that type would be
+    another after the merge.)  Files that do not agree are merged each with
     their like, and a file that has no like is left as it is.
 
     A column is the one a read takes it for: ``v`` in one file and ``V`` in
@@ -2023,7 +2279,7 @@ class _MergeChunk:
     them.
     """
 
-    __slots__ = ("frames", "files", "schema", "stored", "decoded", "changed", "names", "alone")
+    __slots__ = ("frames", "files", "schema", "stored", "decoded", "changed", "names", "alone", "empty")
 
     def __init__(self) -> None:
         self.frames: List[polars.DataFrame] = []
@@ -2038,6 +2294,8 @@ class _MergeChunk:
         self.names: Dict[str, str] = {}
         # holds a file with two columns that are one name to a read
         self.alone = False
+        # the columns no frame here has a value in
+        self.empty: Set[str] = set()
 
     def takes(self, frame: polars.DataFrame) -> bool:
         """Whether *frame* agrees with the frames here about every column
@@ -2056,7 +2314,9 @@ class _MergeChunk:
             if spelled is None:
                 continue
             have = schema[spelled]
-            if have == dtype or _is_untyped(have) or _is_untyped(dtype):
+            if (have == dtype or _is_untyped(have) or _is_untyped(dtype)
+                    or (spelled in self.empty or _has_no_value(frame, name))
+                    and _family_to_a_read(have) != _family_to_a_read(dtype)):
                 continue
             return False
         return True
@@ -2073,20 +2333,27 @@ class _MergeChunk:
             for name, dtype in frame.schema.items():
                 folded = _column_name_for_merge(name)
                 spelled = self.names.get(folded)
+                has_no_value = _has_no_value(frame, name)
                 if spelled is None:
                     self.names[folded] = name
                     self.schema[name] = dtype           # a key that is there keeps its place
+                    if has_no_value:
+                        self.empty.add(name)
                     continue
                 if spelled != name:
                     respelled[name] = spelled
-                if _is_untyped(self.schema[spelled]) and not _is_untyped(dtype):
+                if _is_untyped(self.schema[spelled]) and not _is_untyped(dtype) or (
+                        spelled in self.empty and not has_no_value):
                     self.schema[spelled] = dtype
+                if not has_no_value:
+                    self.empty.discard(spelled)
             if respelled:
                 frame = frame.rename(respelled)
         self.frames.append(frame)
         self.files.append(file_path)
         self.stored += stored
-        self.decoded += _estimated_decoded_bytes(frame.height, frame.width)
+        self.decoded += _merge_weight(
+            _estimated_decoded_bytes(frame.height, frame.width), _decoded_size(frame))
         self.changed = self.changed or changed
 
     def merged(self) -> polars.DataFrame:
@@ -2098,13 +2365,38 @@ class _MergeChunk:
         dtypes = list(self.schema.values())
         aligned = [
             frame if frame.columns == names and frame.dtypes == dtypes
-            else _align_to_schema(frame, self.schema)
+            # A column of another type has no value here: it is given anew.
+            else _align_to_schema(frame.with_columns([
+                polars.lit(None, dtype=self.schema[name]).alias(name)
+                for name, dtype in frame.schema.items() if dtype != self.schema[name]]), self.schema)
             for frame in self.frames
         ]
         # ``vertical``, not ``vertical_relaxed``: the frames have the same
         # columns of the same types now, and a concat that would widen one
         # must fail instead.
         return polars.concat(aligned, how="vertical")
+
+
+def _has_no_value(frame: polars.DataFrame, name: str) -> bool:
+    return frame.get_column(name).null_count() == frame.height
+
+
+def _family_to_a_read(dtype):
+    """The types a read makes one type of, whether or not a file has a value in
+    the column: BIGINT of INTEGER and BIGINT, one STRUCT of the fields of two.
+    Of types of two families the one without a value does not count
+    (``_types_read_file_by_file``)."""
+    if dtype.is_integer() or dtype.is_decimal() or dtype == polars.Duration:
+        return "number"
+    if dtype.is_float():
+        return "float"
+    if dtype == polars.Date:
+        return "instant"
+    if dtype == polars.Datetime:
+        return "zoned" if dtype.time_zone else "nanoseconds" if dtype.time_unit == "ns" else "instant"
+    if dtype in (polars.String, polars.Binary, polars.Categorical, polars.Enum):
+        return "text"
+    return dtype.base_type()
 
 
 def _is_untyped(dtype) -> bool:
@@ -2264,8 +2556,48 @@ def _parquet_leaf_statistics(path, array):
         yield path, True, dtype
 
 
+class NotAParquetFile(RuntimeError):
+    """What an encoder made is not one whole Parquet file of the frame's rows."""
+
+
+def _footer_of_a_whole_file(buffer: io.BytesIO, rows: int):
+    """The footer of the Parquet file in *buffer*, which has to be one file
+    from its first byte to its last and to hold *rows* rows.
+
+    Asked of every file before it is stored.  The footer alone does not say
+    it: a file with other bytes before it has a footer that parses, with the
+    right count of rows, and pages that nobody finds.  ``None`` for a whole
+    file whose footer Arrow does not take (128-bit whole numbers); polars
+    counts its rows.
+    """
+    with buffer.getbuffer() as data:
+        whole = len(data) >= 12 and data[:4] == b"PAR1" and data[-4:] == b"PAR1"
+    if whole:
+        buffer.seek(0)
+        try:
+            footer = pq.read_metadata(buffer)
+            held = footer.num_rows
+        except pa.ArrowException:
+            buffer.seek(0)
+            footer, held = None, polars.scan_parquet(buffer).select(polars.len()).collect().item()
+        if held == rows:
+            return footer
+    raise NotAParquetFile("The Parquet encoder did not make one whole file of the rows; nothing was stored.")
+
+
 def write_parquet_with_safe_statistics(frame, destination, compression_level, *, statistics_safe):
-    """Keep useful footer bounds without certifying unsafe floating statistics."""
+    """Keep useful footer bounds without certifying unsafe floating statistics.
+
+    *destination* is an empty ``BytesIO`` or a local path.  Returns the footer
+    of the file, checked (``_footer_of_a_whole_file``).
+    """
+    if not isinstance(destination, io.BytesIO):
+        buffer = io.BytesIO()
+        footer = write_parquet_with_safe_statistics(
+            frame, buffer, compression_level, statistics_safe=statistics_safe)
+        with open(destination, "wb") as file:
+            file.write(buffer.getbuffer())
+        return footer
     options = {
         "compression": "zstd", "compression_level": int(compression_level),
         "row_group_size": _PARQUET_ROW_GROUP_SIZE,
@@ -2289,15 +2621,20 @@ def write_parquet_with_safe_statistics(frame, destination, compression_level, *,
                     table = table.set_column(index, table.schema.field(index), selection.column(0))
             # A literal dotted name can have the same Parquet path as a
             # nested leaf. Both must be safe before we enable their bounds.
-            pq.write_table(table, destination, write_statistics=sorted(bounded - unbounded),
+            # Into a buffer of its own.  A writer that gave up writes its
+            # footer once more when it is freed, which is after the handler
+            # below: in a buffer the next encoder had taken over, that put
+            # bytes in front of its file and moved every page of it.
+            attempt = io.BytesIO()
+            pq.write_table(table, attempt, write_statistics=sorted(bounded - unbounded),
                            use_dictionary=sorted(dictionaries), **options)
-            return
-        except (pa.ArrowException, polars.exceptions.PolarsError):
-            # Some frames, such as a null fixed-size list, need Polars.
-            if isinstance(destination, io.BytesIO):
-                destination.seek(0)
-                destination.truncate(0)
+            footer = _footer_of_a_whole_file(attempt, frame.height)
+            destination.write(attempt.getbuffer())
+            return footer
+        except (pa.ArrowException, polars.exceptions.PolarsError, NotAParquetFile):
+            pass            # Some frames, such as a null fixed-size list, need Polars.
     frame.write_parquet(destination, statistics=statistics_safe, **options)
+    return _footer_of_a_whole_file(destination, frame.height)
 
 
 def _write_single_parquet_file(
@@ -2325,6 +2662,7 @@ def _write_single_parquet_file(
 
     new_parquet_file = generate_filename("data", "parquet")
     new_parquet_path = os.path.join(target_dir, new_parquet_file)
+    note_file_made(new_parquet_path)
 
     # Sort before writing so each row group covers a tight min/max range.
     # DuckDB uses these zonemaps to skip entire row groups during filtered scans.
@@ -2355,22 +2693,19 @@ def _write_single_parquet_file(
     try:
         with p.span("write.parquet_encode"):
             buf = io.BytesIO()
-            write_parquet_with_safe_statistics(write_df, buf, compression_level, statistics_safe=statistics)
+            footer = write_parquet_with_safe_statistics(write_df, buf, compression_level, statistics_safe=statistics)
             data = buf.getvalue()
 
         if hasattr(_get_storage(), "write_bytes"):
             with p.span("write.upload_bytes"):
                 _get_storage().write_bytes(new_parquet_path, data)
             bounds_certified = True
-            # The uploaded bytes ARE ``data`` here, so parse the footer in memory
-            # (footer-only, no decode, no network round-trip) for stats reuse.
+            # The uploaded bytes ARE ``data`` here, so its footer is kept for
+            # stats reuse (no decode, no network round-trip).
             # The storage fallback may re-encode the frame, so only retain
             # metadata for the exact bytes that were uploaded.
-            if footer_md_out is not None:
-                try:
-                    footer_md_out[new_parquet_path] = pq.read_metadata(io.BytesIO(data))
-                except Exception:
-                    pass
+            if footer_md_out is not None and footer is not None:
+                footer_md_out[new_parquet_path] = footer
         elif hasattr(_get_storage(), "write_parquet"):
             with p.span("write.upload_parquet"):
                 # This backend controls its own encoding and statistics.
@@ -2422,9 +2757,12 @@ def _write_single_parquet_file(
     p.add("rows_written", int(rows))
     p.add("bytes_written", int(file_size))
 
-    resource = {"file": new_parquet_path, "file_size": int(file_size), "rows": rows, "columns": columns}
+    resource = {"file": new_parquet_path, "file_size": int(file_size), "rows": rows, "columns": columns,
+                "decoded_size": _decoded_size(write_df)}
     if bounds_certified:
         resource["float_statistics"] = SAFE_FLOAT_STATISTICS
+    resource[WITHOUT_ID_KEY] = (
+        write_df.get_column(ROWID_COL).null_count() if ROWID_COL in write_df.columns else rows)
     new_resources.append(resource)
 
     # The file is written and holds exactly the rows of write_df (sorting
@@ -3113,6 +3451,7 @@ def _write_df_parquet(
     encode time to the tombstone, which reads as "tombstones are expensive" on
     an append-only workload that creates none.
     """
+    note_file_made(path)
     p = profiler or get_null_profiler()
     data = None
     wrote_exact_bytes = False
@@ -3130,6 +3469,7 @@ def _write_df_parquet(
                 statistics=True,
                 row_group_size=_PARQUET_ROW_GROUP_SIZE,
             )
+            _footer_of_a_whole_file(buf, write_df.height)
             data = buf.getvalue()
         if hasattr(_get_storage(), "write_bytes"):
             _get_storage().write_bytes(path, data)
@@ -3156,6 +3496,7 @@ def _write_df_parquet(
                 statistics=True,
                 row_group_size=_PARQUET_ROW_GROUP_SIZE,
             )
+            _footer_of_a_whole_file(_buf, write_df.height)
             data = _buf.getvalue()
             _storage_be.write_bytes(path, data)
             wrote_exact_bytes = True
@@ -6753,6 +7094,13 @@ def probe_ranges_from_df(
         # and the write with it: an upsert of a key a plain append had put
         # into the table a write earlier.
         try:
+            if isinstance(col.dtype, polars.Datetime) and col.dtype.time_zone:
+                # The instants as they are stored.  A Python value with a
+                # named zone has its wall time from the rules inside polars
+                # and its offset from the installed tz database: where the
+                # two differ it is another instant, and the file that holds
+                # the key was ruled out.
+                col = col.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
             lo, hi = col.min(), col.max()
             bounds = None if lo is None or hi is None else _normalise_probe_bounds(lane, lo, hi)
         except _KEY_VALUES_FAILURES as e:
@@ -7658,6 +8006,15 @@ def _to_us_datetime_from_text(value) -> Optional[datetime]:
     return None
 
 
+@lru_cache(maxsize=64)
+def _ends_of_moments(texts: Tuple[str, ...]) -> Optional[Tuple[datetime, datetime]]:
+    """The earliest and the latest of the moments *texts* are, or None when
+    one of them is not read as one here.  Kept: it is asked for each row group
+    of each file."""
+    moments = [_to_us_datetime_from_text(text) for text in texts]
+    return None if None in moments else (min(moments), max(moments))
+
+
 # The widest UTC offsets in use: -12:00 (Baker Island) to +14:00 (Kiribati).
 # A naive timestamp literal denotes an instant only once a zone is chosen, so
 # it spans [L - 14h, L + 12h] across every zone that could be in effect.
@@ -8089,12 +8446,23 @@ def _string_lane_overlaps(pred: PredInterval, s_min: str, s_max: str) -> bool:
     stored max no longer constrains the value, and both walks account for that
     — the ceiling goes open-ended, and the floor drops to ``'i'``, below
     anything a character can fold down to.
+
+    With SUPERTABLE_DUCKDB_TEXT_COLLATION=binary the engine compares text in
+    the order the stored bounds are in, and nothing is folded.
     """
     for raw in (s_min, s_max, pred.lo, pred.hi):
         if raw is None:
             continue
         if not isinstance(raw, str) or not raw.isascii():
             return True
+
+    if settings.SUPERTABLE_DUCKDB_TEXT_COLLATION == "binary":
+        lo, hi = pred.lo, pred.hi
+        return not (
+            (lo is not None and (s_max < lo or (s_max == lo and not pred.lo_incl)))
+            or (hi is not None and (s_min > hi or (s_min == hi and not pred.hi_incl)))
+            or (lo is not None and hi is not None
+                and (lo > hi or (lo == hi and not (pred.lo_incl and pred.hi_incl)))))
 
     plo = None if pred.lo is None else _nocase_fold(pred.lo)
     phi = None if pred.hi is None else _nocase_fold(pred.hi)
@@ -8262,10 +8630,20 @@ def _pred_overlaps_stored(pred: PredInterval, stored: Tuple[str, object, object]
         # Coerce here rather than in the parser, which does not know column
         # types.  An unparseable string stays incomparable and retains the file,
         # so the conservative contract is unchanged.
-        plo = _to_us_datetime_from_text(pred.lo)
-        phi = _to_us_datetime_from_text(pred.hi)
-        if (pred.lo is not None and plo is None) or (pred.hi is not None and phi is None):
-            return True
+        texts = getattr(pred, "texts", None)
+        if texts:
+            # An IN list: its ends are the earliest and the latest moment,
+            # not the least and the greatest text.
+            ends = _ends_of_moments(texts)
+            if ends is None:
+                return True
+            plo, phi = ends
+            pred = pred._replace(lo_incl=True, hi_incl=True)
+        else:
+            plo = _to_us_datetime_from_text(pred.lo)
+            phi = _to_us_datetime_from_text(pred.hi)
+            if (pred.lo is not None and plo is None) or (pred.hi is not None and phi is None):
+                return True
         # A bare string parses naive, so it carries the timezone ambiguity —
         # and, against a DATE column, the engine truncates it to a day.
         plo = _floor_text_lower_bound_to_day(plo)
@@ -8328,6 +8706,7 @@ def _bounds_index(
         constrained_cols: List[str],
 ) -> Dict[str, Dict[int, Dict[str, Optional[Tuple[str, object, object]]]]]:
     """Index usable bounds by file and row group."""
+    refuse_a_pool_without_threads("A read that looks up the statistics of its files")
     needed = stored_stats_df.filter(polars.col("column_name").is_in(constrained_cols))
     index: Dict[str, Dict[int, Dict[str, Optional[Tuple[str, object, object]]]]] = {}
     for row in needed.iter_rows(named=True):
@@ -8732,16 +9111,24 @@ def columns_of_several_types(
                 in_turn.append(n)
         if decimal_metadata is not None:
             # Only heterogeneous decimal schemas and old or unrecorded
-            # schemas need a plan. Exact current metadata requires no footer.
-            has_decimal, needs_footer = stats_derived(
+            # schemas (their decimals and timestamps) need a plan. Exact
+            # current metadata requires no footer.
+            has_decimal, needs_footer, mixed = stats_derived(
                 stored_stats_df, ("decimal scan types",),
-                lambda: _decimal_kinds(kinds),
+                lambda: (*_decimal_kinds(kinds), _types_read_file_by_file(kinds)),
             )
-            if (None in met or met & needs_footer
+            mixed = mixed and len(in_turn) > 1 and _types_read_file_by_file(
+                [kinds[n] for n in in_turn if n is not None])
+            # What a file holds that no statistics describe is known when its
+            # footer is read: until then it can be another type.
+            mixed = mixed or None in met
+            if (met & needs_footer or mixed
                     or (len(in_turn) > 1 and met & has_decimal)):
+                noted = (_kinds_with_notes(stored_stats_df, kinds, met - {None})
+                         if mixed or met & needs_footer else kinds)
                 for key in file_keys:
                     number = of_file.get(key)
-                    decimal_metadata[key] = kinds[number] if number is not None else None
+                    decimal_metadata[key] = noted[number] if number is not None else None
         if None in met:
             return None
         floats = set()
@@ -8772,13 +9159,106 @@ def _decimal_kinds(kinds) -> Tuple[Set[int], Set[int]]:
     has_decimal = set()
     needs_footer = set()
     for number, columns in enumerate(kinds):
-        for _name, physical, logical, exact in columns:
+        for name, physical, logical, exact in columns:
             decimal = _is_decimal(logical) or " DECIMAL(" in exact
             if decimal:
                 has_decimal.add(number)
-            if not exact and (decimal or physical == "FIXED_LEN_BYTE_ARRAY"):
+            if not exact and (decimal or physical == "FIXED_LEN_BYTE_ARRAY"
+                              # with a zone or without, and in which unit?  (The
+                              # writer's own column is the same in every file.)
+                              or logical == "TIMESTAMP" and name != "__timestamp__"):
                 needs_footer.add(number)
     return has_decimal, needs_footer
+
+
+#: What is said of a leaf's values behind its type, in the kinds that are
+#: handed to a scan of files of several types (``engine.decimal_scan``).
+#: ``EMPTY``: no file that holds the column as this type has a value in it.
+#: ``WIDE``: whole numbers a DOUBLE rounds may be among them.  ``FAR``: a
+#: date or a timestamp that nanoseconds do not reach may be.
+KIND_NOTE = " | "
+KIND_EMPTY, KIND_WIDE, KIND_FAR = "EMPTY", "WIDE", "FAR"
+
+
+def _types_read_file_by_file(layouts) -> bool:
+    """Whether files of these *layouts* hold a column as types that a scan
+    of them all at once would not read exactly (``engine.decimal_scan``
+    reads such files one type at a time): FLOAT or DOUBLE beside whole
+    numbers or decimals, a timestamp with a zone beside one without, one in
+    nanoseconds beside one in another unit, text beside anything else."""
+    seen: Dict[str, Set[str]] = {}
+    for layout in layouts:
+        for name, physical, logical, exact in layout:
+            leaf = exact.partition(_EXACT_TYPE_IN)[0]
+            if logical == "UNKNOWN" or leaf.endswith(" UNKNOWN"):
+                continue                    # a column of no type is read as the others
+            seen.setdefault(fold_column_name(name), set()).add(_family_of_leaf(physical, logical, leaf))
+    return any(len(kinds) > 1 for kinds in seen.values())
+
+
+def _family_of_leaf(physical: str, logical: str, leaf: str) -> str:
+    """``_family_to_a_read`` of a leaf, from its exact type (*leaf*) and the
+    names of its physical and its logical type."""
+    if physical in ("FLOAT", "DOUBLE") or logical == "FLOAT16":
+        return "float"
+    if logical in ("TIMESTAMP", "DATE") or " TIMESTAMP(" in leaf or leaf.endswith(" DATE"):
+        return "zoned" if ",utc" in leaf else "nanoseconds" if "(nanoseconds," in leaf else "instant"
+    if physical == "BYTE_ARRAY":
+        return "text"
+    if logical == "TIME":
+        return "time"                       # stored as a whole number, and not read beside one
+    if physical in ("INT32", "INT64", "FIXED_LEN_BYTE_ARRAY"):
+        return "number"
+    return physical
+
+
+def _kinds_with_notes(stats: polars.DataFrame, kinds, numbers: Set[int]):
+    """*kinds* with what the statistics say of the values of the leaves
+    behind their exact types (``KIND_NOTE``), for the layouts *numbers*.
+
+    It is said of a type as the whole table holds it and not of one file, so
+    that a read of some of the files gives a column the type a read of all
+    of them does."""
+    def told():
+        def text(column):
+            return (polars.col(column).fill_null("") if column in stats.columns
+                    else polars.lit("").alias(column))
+        filled = polars.col("null_count") == polars.col("row_group_rows")
+        rows = stats.lazy().select(
+            "column_name", *[text(column).alias(column) for column in _KIND_COLUMNS],
+            filled.fill_null(False).alias("empty"),
+            "min_bigint", "max_bigint", "min_timestamp", "max_timestamp",
+        ).group_by("column_name", *_KIND_COLUMNS).agg(
+            polars.col("empty").all(),
+            (~polars.col("empty") & (
+                polars.col("min_bigint").is_null() | polars.col("max_bigint").is_null()
+                | (polars.col("min_bigint") < -(2 ** 53)) | (polars.col("max_bigint") > 2 ** 53)
+            )).any().alias("wide"),
+            (~polars.col("empty") & (
+                polars.col("min_timestamp").is_null() | polars.col("max_timestamp").is_null()
+                | (polars.col("min_timestamp") < datetime(1677, 9, 21, 0, 12, 44))
+                | (polars.col("max_timestamp") > datetime(2262, 4, 11, 23, 47, 16))
+            )).any().alias("far"),
+        ).collect()
+        return {tuple(row[:4]): row[4:] for row in rows.rows()}
+    of_type = stats_derived(stats, ("notes on kinds",), told)
+
+    def noted(leaf):
+        name, physical, logical, exact = leaf
+        empty, wide, far = of_type.get(leaf, (False, True, True))
+        # A leaf of a list has more values than its file has rows: how many
+        # of them are NULL does not say that all are.
+        if empty and _EXACT_TYPE_IN not in exact and (exact or "." not in name):
+            note = KIND_EMPTY
+        elif physical == "INT64" and logical in ("", "INT") and wide:
+            note = KIND_WIDE
+        elif logical in ("TIMESTAMP", "DATE") and ",utc" not in exact and "(nanoseconds," not in exact and far:
+            note = KIND_FAR
+        else:
+            return leaf
+        own, separator, where = exact.partition(_EXACT_TYPE_IN)
+        return name, physical, logical, f"{own}{KIND_NOTE}{note}{separator}{where}"
+    return [tuple(map(noted, layout)) if number in numbers else layout for number, layout in enumerate(kinds)]
 
 
 def _is_decimal(logical: str) -> bool:
@@ -10138,6 +10618,7 @@ def compact_tombstones(
         footer_md_out: Optional[Dict] = None,
         left_out: Optional[List[polars.DataFrame]] = None,
         placed: Optional[Dict[str, List[str]]] = None,
+        unread: Optional[Set[str]] = None,
 ) -> Tuple[int, List[Dict], Set[str]]:
     """Physically drop tombstoned rows from the data files that hold them.
 
@@ -10172,6 +10653,12 @@ def compact_tombstones(
     *placed* (optional) is given, for every file written here, the file it
     was written from (``new file -> [source file]``), as ``compact_resources``
     documents: the survivors of a file then stand where the file stood.
+
+    *unread* (optional, with *left_out*) is given the files that could not be
+    read or are not there.  They stay in the table and their pairs in the
+    vector, so no row comes back and none is lost: the drain a write does on
+    its way must not fail the write for a file the write has no need of.
+    Without it such a file raises, which is what an explicit compaction does.
 
     Returns ``(removed_rows, new_resources, sunset_files)``.
     """
@@ -10240,10 +10727,19 @@ def compact_tombstones(
         # must_exist: a file the snapshot lists and the storage does not have
         # ends the compaction as an unreadable one does.  Passed over, its
         # pairs were consumed with the rest.
-        existing_df = _read_parquet_safe(
-            file_path, profiler=p, file_size=file_size, must_exist=True
-        )
         part = dead_by_file.get(file_path)
+        try:
+            existing_df = _read_parquet_safe(
+                file_path, profiler=p, file_size=file_size, must_exist=True
+            )
+        except Exception as e:
+            if unread is None or left_out is None:
+                raise
+            unread.add(file_path)
+            p.add("tombstone_files_unread", 1)
+            logging.warning(f"[tombstone] {file_path} could not be read; its deleted rows stay in the vector: {e}")
+            _leave(file_path, part)
+            continue
         if existing_df is None or ROWID_COL not in existing_df.columns:
             # A file without row ids holds no row the vector can name.
             _leave(TOMBSTONE_NO_FILE, part)
@@ -10314,6 +10810,7 @@ def undrained_vector(
         pointer=None,
         earlier: Optional[polars.DataFrame] = None,
         earlier_pointer=None,
+        not_asked: Optional[polars.DataFrame] = None,
 ) -> Tuple[Any, Optional[polars.DataFrame]]:
     """The deletion vector a drain leaves behind: the pairs it did not take out.
 
@@ -10333,8 +10830,16 @@ def undrained_vector(
     pair for pair, that pointer and frame come back and no file is written:
     a table that carries such pairs does not get a new vector file, and its
     readers a vector to load again, at every drain.
+
+    *not_asked* is the part of the vector the drain was not given, because it
+    was not to rewrite the files those pairs name.  It is kept beside what the
+    drain left.
     """
-    frames = [f for f in (left_out or []) if f is not None and f.height]
+    misplaced = sum(f.height for f in (left_out or []) if f is not None)
+    if not_asked is not None:
+        not_asked = not_asked.select(
+            polars.col(TOMBSTONE_FILE_COL).cast(polars.Utf8), polars.col(ROWID_COL).cast(polars.Int64))
+    frames = [f for f in (*(left_out or []), not_asked) if f is not None and f.height]
     if not frames:
         return None, None
     # A pair without a row id names no row: nothing is hidden by it, and it
@@ -10360,7 +10865,8 @@ def undrained_vector(
             return was_pointer, was
     path = _partitioned_new_path(tombstone_dir, "deleted")
     _write_df_parquet(left, path, compression_level, profiler=profiler, label="tombstone")
-    logging.warning(
-        f"[tombstone] {left.height} row(s) of the deletion vector were not where the "
-        f"vector says and stay in it (hidden from reads, not removed): {path}")
+    if misplaced:
+        logging.warning(
+            f"[tombstone] {misplaced} row(s) of the deletion vector were not where the "
+            f"vector says, or in a file that has to stay, and remain in it (hidden from reads, not removed): {path}")
     return [path], left

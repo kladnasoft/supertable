@@ -770,9 +770,10 @@ class TestWhenTheCatalogCannotAnswer:
         outcome = _outcome(catalog, _tables("SELECT * FROM orders"))
         assert outcome == {"raised": "TimeoutError", "message": "Timeout reading from socket"}
 
-    def test_the_listing_it_replaced_swallowed_the_same_error(self, catalog, client, monkeypatch):
-        """Sealed for contrast: no read that succeeded before can fail now,
-        because the listing needed the same pipeline to answer."""
+    def test_the_listing_it_replaced_raises_the_same_error(self, catalog, client, monkeypatch):
+        """It swallowed it and the read said "No snapshots selected." (D-05);
+        no read that succeeded before can fail now, because the listing needed
+        the same pipeline to answer."""
         _a_lake(client)
 
         def unreachable(*args, **kwargs):
@@ -780,7 +781,7 @@ class TestWhenTheCatalogCannotAnswer:
 
         monkeypatch.setattr(client, "pipeline", unreachable)
         outcome = _outcome(catalog, _tables("SELECT * FROM orders"), list_the_lake=True)
-        assert outcome == {"raised": "RuntimeError", "message": "No snapshots selected."}
+        assert outcome == {"raised": "TimeoutError", "message": "Timeout reading from socket"}
 
     def test_a_root_that_cannot_be_read_fails_both_the_same_way(self, catalog, client, monkeypatch):
         _a_lake(client)

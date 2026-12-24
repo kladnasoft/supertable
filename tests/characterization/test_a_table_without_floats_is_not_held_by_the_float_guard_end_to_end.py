@@ -2,15 +2,18 @@
 A table that holds no float is not held by the float guard.
 
 A file without the current float statistics marker can carry float bounds
-that leave rows out, so a read that compares such a float has its table
-decoded first (a copy of the table), and explicit Spark SQL refuses it.  Which
-columns can be such floats is asked of the statistics
+that leave rows out, so explicit Spark SQL refuses a read that compares such a
+float.  Which columns can be such floats is asked of the statistics
 (``processing.uncertified_float_columns``).
+
+DuckDB is not refused: it reads the column through an expression that carries
+no bounds.  It used to copy the table into a database of its own for each such
+read (M-02); the reads here see to it that nothing is copied any more.
 
 Statistics written by 3.5.9 do not say where a leaf lies: ``payload.key`` is
 the field of a struct or a column of that name.  A table with a struct, or a
-dotted name, and no float at all was guarded whole for it (N13): every read
-copied the table, and Spark refused every read with a predicate.  A leaf that
+dotted name, and no float at all was guarded whole for it (N13), and Spark
+refused every read with a predicate.  A leaf that
 is no float is no float wherever it lies, so such a table is not guarded; a
 float leaf that cannot be placed still guards every column.
 
@@ -31,6 +34,7 @@ from supertable import processing
 from supertable.data_reader import DataReader, engine
 from supertable.data_writer import DataWriter
 from supertable.engine import duckdb as duckdb_engine
+from supertable.engine import engine_common
 from supertable.engine import float_scan
 from supertable.simple_table import SimpleTable
 from supertable.super_table import SuperTable
@@ -104,7 +108,8 @@ def _older_table(lake, columns, placed=False):
 
 @pytest.fixture
 def guard(monkeypatch):
-    """What the guard was told of each table of a read, and which tables it held."""
+    """What the guard was told of each table of a read, and which tables it
+    held.  A read by DuckDB does not ask it: it is asked here for one."""
     asked: list = []
     real = float_scan.tables_needing_float_materialization
 
@@ -115,7 +120,17 @@ def guard(monkeypatch):
         return held
 
     monkeypatch.setattr(float_scan, "tables_needing_float_materialization", recorded)
-    monkeypatch.setattr(duckdb_engine, "tables_needing_float_materialization", recorded)
+    real_stream = duckdb_engine.DuckDBEngine.stream
+
+    def streamed(self, reflection, parser, *args, **kwargs):
+        recorded(reflection, parser)
+        return real_stream(self, reflection, parser, *args, **kwargs)
+
+    def copied(*_args, **_kwargs):
+        pytest.fail("the table was copied")
+
+    monkeypatch.setattr(duckdb_engine.DuckDBEngine, "stream", streamed)
+    monkeypatch.setattr(engine_common, "create_reflection_table", copied)
     return asked
 
 

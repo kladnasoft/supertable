@@ -77,7 +77,9 @@ A typical resource entry is:
 
 `columns` is a count in new resources written by `processing.py`. Some readers also accept older list-based representations. Resource rows are physical counts, including rows that remain in the file but have been tombstoned.
 
-A resource can also carry `float_statistics: "nan_safe_v2"` when the current writer has certified the file's floating-point bounds, and `verified_float_key_columns` for float key columns of an older file that a writer has actually read and proved free of NaN. Missing certification makes pruning and Spark routing conservative; it is not treated as proof that the file is empty or safe.
+`without_row_id` is how many of the file's rows have no row ID: 0 for a file of new rows, and more for one that a compaction or an upsert made of rows from before row IDs existed (releases before 2.3.0). A resource an older release wrote does not have it, and says nothing. `MetaReader.get_odata_table_schema` needs to know, and reads the footers of those files, once in a process.
+
+A resource can also carry `float_statistics: "nan_safe_v2"` when the current writer has certified the file's floating-point bounds, and `verified_float_key_columns` for float key columns of an older file that a writer has actually read and proved free of NaN. Missing certification makes pruning and Spark routing conservative, and DuckDB decides nothing from the bounds of such a column; it is not treated as proof that the file is empty or safe.
 
 `SimpleTable.update` merges retained and new resources, sets the predecessor path, writes a new JSON document, and returns `(snapshot_dict, snapshot_path)`. It does **not** publish the Redis pointer. `DataWriter` performs that later.
 

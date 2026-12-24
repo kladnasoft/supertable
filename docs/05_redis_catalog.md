@@ -20,7 +20,9 @@ The main connector reads host, port, database, username, password, SSL, URL, and
 
 `RedisOptions` derives connection attributes in `__post_init__`; its host and similar fields are not constructor override arguments. A nonempty `SUPERTABLE_REDIS_URL` accepts `redis://` or `rediss://`; its host, port, database, username, and password override the split settings where present, and the scheme selects whether TLS is enabled. URL credentials are percent-decoded, and a username without a password is dropped. The connector does not use `SUPERTABLE_REFLECTION_REDIS_URL`. It forces `decode_responses=True` and `sentinel_strict=True`, independently of the declared strict setting. See [configuration](02_configuration.md) for the complete connection rules.
 
-With Sentinel enabled and at least one parsed `host:port`, the connector discovers the configured master and retries `PING` for roughly three seconds. Discovery failure raises under the forced strict mode. Enabling Sentinel without any parsed hosts falls back to the direct connection. The Sentinel construction branch does not pass the direct connection's SSL flag.
+With Sentinel enabled and at least one parsed `host:port`, the connector discovers the configured master and retries `PING` for roughly three seconds. Discovery failure raises under the forced strict mode, and so does enabling Sentinel without any parsed hosts. The TLS setting holds for the Sentinels and for the master. `redis_infra` makes its client the same way (`sentinel_master_client()` in the connector module); see [configuration](02_configuration.md) for what each does when the Sentinels do not answer.
+
+`RedisCatalog(client=...)` takes a client that exists already in place of one from the connector.
 
 ## Root and leaf records
 
@@ -85,10 +87,10 @@ The writer's publication sequence is:
 2. Write new data, tombstones/statistics as needed, and a new snapshot JSON object.
 3. Call `commit_leaf_and_bump_root()` to check the lock, deletion intents, and base version (or absence for a first write), then publish the leaf and incremented root with one `MSET`. Inline payload is attempted first; a payload Redis cannot store is retried as path-only publication by the same fenced script. An ID-enabled commit includes its terminal receipt in that write.
 4. Retry a commit whose answer was lost, then fence further publication by giving up the lock and determine the outcome from the leaf/snapshot ancestry or operation receipt. An outcome that cannot be established raises `CommitOutcomeUnknownError`.
-5. Update schema and table-name acceleration keys, then synchronize mirrors. If settlement published the snapshot but lost the lock, recover the current snapshot's outputs rather than writing the stale attempt's outputs.
+5. Update schema and table-name acceleration keys, then synchronize mirrors. The same round trip says which mirrors are on and whether an earlier output failure is on record, which the write then clears. If settlement published the snapshot but lost the lock, recover the current snapshot's outputs rather than writing the stale attempt's outputs.
 6. Release the lock if still held and enqueue monitoring outside the lock.
 
-Leaf and root publication are atomic in Redis, but storage writes, post-publication acceleration keys, and mirrors are separate actions. Files written before failed publication can remain unreferenced. Schema/table-name or mirror failures do not roll the leaf back: the writer reports a `SecondaryOutputError` whose `supertable_commit` is `CommitOutcome.PUBLISHED` and whose snapshot path supports recovery. Table readers should derive the current snapshot from the leaf, rather than infer a transaction from matching counters.
+Leaf and root publication are atomic in Redis, but storage writes, post-publication acceleration keys, and mirrors are separate actions. Files written before a publication that was sent and failed can remain unreferenced; those of a write that failed before it are removed. Schema/table-name or mirror failures do not roll the leaf back: the write returns, and `DataWriter.last_output_status` has the failure and the snapshot path that supports recovery. Table readers should derive the current snapshot from the leaf, rather than infer a transaction from matching counters.
 
 ## Snapshot history
 
@@ -127,7 +129,7 @@ Root retrieval remains at the requested namespace. Replica lookup is a single so
 
 ## Enumeration and failure behavior
 
-`scan_leaf_keys()` uses Redis `SCAN` with the lake's leaf pattern. `scan_leaf_items()` batches `GET` calls and yields dictionaries containing `simple`, `version`, `ts`, `path`, and `payload`. Missing or malformed entries in those batches are skipped. `SCAN` is incremental and is not a consistent snapshot of a changing namespace: a table created or dropped while a listing runs may or may not appear in it. Redis may also return a key more than once while the database is being resized; `scan_leaf_keys()` skips a key it has already yielded, so one call lists each leaf once, and `scan_leaf_items()` fetches and yields it once. `find_readonly_clones()` and the package-level lake and table listings, `list_supers()` and `list_tables()`, do the same. `SCAN` also walks every key of the Redis database whatever its pattern, so listing one lake costs time in proportion to everything stored beside it.
+`scan_leaf_keys()` uses Redis `SCAN` with the lake's leaf pattern. `scan_leaf_items()` batches `GET` calls and yields dictionaries containing `simple`, `version`, `ts`, `path`, and `payload`. Missing or malformed entries in those batches are skipped. `SCAN` is incremental and is not a consistent snapshot of a changing namespace: a table created or dropped while a listing runs may or may not appear in it. Redis may also return a key more than once while the database is being resized; `scan_leaf_keys()` skips a key it has already yielded, so one call lists each leaf once, and `scan_leaf_items()` fetches and yields it once. `find_readonly_clones()` and the package-level lake and table listings, `list_supers()` and `list_tables()`, do the same. None of them passes a part of a listing for the whole: a connection that drops is made up for once by scanning from the start again, and a listing that cannot be finished raises `redis.RedisError`. `SCAN` also walks every key of the Redis database whatever its pattern, so listing one lake costs time in proportion to everything stored beside it.
 
 `get_leaf_items(org, sup, simples)` returns the same dictionaries for the tables named in `simples`, without `SCAN`: it reads the root for replica resolution, then fetches the named leaf keys together in one `MULTI`/`EXEC`. Names are matched exactly and come back in the order given, each once. A name with no leaf is left out, and so is a name `redis_keys` does not accept as a key segment, since no leaf key is built under one. Replica lakes resolve as they do for the scan, including the `replica_tables` filter. Use it when the table names are known; `DataEstimator` does, and falls back to a lake listing when the named lookup has no snapshot. A table named like its SuperTable still resolves to its exact leaf.
 
@@ -146,15 +148,35 @@ Failure handling varies by method:
 | `commit_leaf_and_bump_root()` | Log and raise, with the leaf and the root as they were: the script reads everything it reads before its first write. `LockLostError` when the token does not hold the lock, `SnapshotSupersededError` when the leaf is not at the expected version. An error of the connection says nothing of the kind: the script may have run |
 | Commit during a drop | `DeletionInProgressError` leaves the catalog unchanged. Resume the table or lake drop. |
 | Commit to a live replica | `PermissionError` leaves the catalog unchanged. Submit the mutation to the writable source. |
+| Commit to a lake that was set read-only since the write was let in | `PermissionError` leaves the catalog unchanged. |
+| Commit with `SUPERTABLE_REDIS_WAIT_REPLICAS` set that too few replicas confirm | `CommitNotReplicatedError`; the snapshot is published. See [what Redis has to keep](#what-redis-has-to-keep). |
 | `get_mirrors()`, and the read inside `store_schema_and_read_mirrors()` | Propagate Redis command failures. A value that cannot be decoded still yields an empty format list. |
 | `rbac_access_read()` | Log and raise; a key holding another kind of value fails the whole read. An answer that is not the script's five values raises `redis.ResponseError` without a log line; a subclass, a catalog with one of the reads it stands for replaced (on the catalog or on its Redis client), and a Redis that does not run a script sent as a read raise `NotImplementedError` with nothing sent and nothing logged. A refusal by Redis that is not about a key of another kind is remembered for a minute, during which the read is not sent. Nothing is written |
 | `get_role_details()` | Log and return `None`, which is also what a role without a document returns |
 | `ping()` | Return false |
-| Leaf scans and batches | Log and stop/skip the failed operation, potentially yielding partial results |
+| Listings with `SCAN` (leaf scans and batches, read-only clones, pipes, `list_supers()`, `list_tables()`) | Started again once after a dropped connection or a timeout; otherwise raise. A listing that ends is complete |
 | Many metadata getters | Return `None`, an empty list, or defaults |
 | Several metadata mutation helpers | Return false or a partial deletion count |
 
 A missing result from a getter is therefore not universally proof that the resource is absent. Existence checks deliberately propagate connection errors. Callers should use the method's actual contract when deciding whether creation is appropriate.
+
+## What Redis has to keep
+
+Redis is where a table is, not a cache of it. The storage holds the data files and snapshots; which snapshot is a table's current one, the roles, users, tokens and shares are in Redis alone. A write is done when the Redis master has the commit. What Redis loses after that, SuperTable loses: a table goes back to an older snapshot, and the next write goes on from there without an error, or the lake is not found at all. The files stay in the storage, and there is no command that rebuilds the catalog from them.
+
+The defaults of the official `redis` image do not suit this: without a configuration it saves a snapshot now and then and keeps no log, so a crash loses everything since the last save. Production needs:
+
+| Setting | Why |
+| --- | --- |
+| `appendonly yes`, `appendfsync everysec` | Keeps every write in a log on disk. A crash of the server loses at most about the last second; `appendfsync always` loses nothing and makes every write wait for the disk. The data directory has to be a volume that outlives the container. |
+| `maxmemory-policy noeviction` | Any other policy lets Redis delete catalog keys to make room. |
+| a second and third server with Sentinel, or a managed Redis with replicas | Replaces a master that is lost. |
+| `min-replicas-to-write 1`, `min-replicas-max-lag 10`, with two or more replicas | Replication is asynchronous. A master that is cut off from its replicas goes on accepting writes that the failover then discards; with this it stops within about ten seconds and refuses them (`NOREPLICAS`, raised at once by the write). With a single replica, losing the replica stops all writes. |
+| regular copies of the append-only files or an RDB file, kept elsewhere | Against deletion by mistake. |
+
+On a server that runs without the log, turn it on with `CONFIG SET appendonly yes` first and wait until `INFO persistence` says `aof_rewrite_in_progress:0`; then put it into the configuration file. A restart with `appendonly yes` only in the file starts from an empty log and with an empty database.
+
+`SUPERTABLE_REDIS_WAIT_REPLICAS` closes the rest of the gap, the moment between the master's answer and the replica's copy. Set to `n`, each commit of a write or a compaction is followed by `WAIT n` on the same connection. Replicas usually answer within a network round trip. When fewer than `n` have confirmed after `SUPERTABLE_REDIS_WAIT_REPLICAS_TIMEOUT_MS` (1,000; at most 80% of `SUPERTABLE_REDIS_TIMEOUT`), the write finishes its other outputs and its monitoring and audit entries, releases the lock and raises `CommitNotReplicatedError`. The snapshot is published then and its rows are in the table (`commit_outcome(error)` is `PUBLISHED`): do not append them again, but look at the table once Redis is healthy. The same error is raised when the answer to the commit was lost and the commit is found to be in. A call repeated with its operation ID asks the replicas again: it returns the stored result once enough of them have caught up, and raises the same error until then. The table lock is held while waiting. The default 0 waits for nothing and sends nothing. Only commits of snapshots are waited for, not the creation of a lake or changes to roles, users and settings.
 
 ## Table, mirror, and engine configuration
 

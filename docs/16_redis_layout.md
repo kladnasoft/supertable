@@ -75,7 +75,7 @@ Root and leaf versions are independent. Snapshot history is linked by `previous_
 | `pipe_index` | `L:meta:staging:doc:<stage>:pipes:index` | Set of pipe names |
 | `pipe_doc` | `L:meta:staging:doc:<stage>:pipes:doc:<pipe>` | JSON string: pipe definition |
 
-The stage's data-file index is a storage JSON file, `<org>/<sup>/staging/<stage>_files.json`, rather than a Redis list. See [ingestion](07_ingestion.md).
+The stage's data-file index is a storage JSON file, `<org>/<sup>/staging/<stage>_files.json`, with one record per upload under `<org>/<sup>/staging/<stage>/_uploads/`, rather than a Redis list. See [ingestion](07_ingestion.md).
 
 ## RBAC
 
@@ -131,10 +131,11 @@ Organization share definitions and lake-local linked shares have different scope
 | --- | --- | --- |
 | `query_job_doc` | `Q:job:doc:<job_id>` | Hash: job record |
 | `query_job_chunks` | `Q:job:chunks:<job_id>` | List: appended JSON chunk references |
+| `query_job_end` | `Q:job:end:<job_id>` | JSON string: how the job ended (`state`, `error`, `chunks`, `rows`, `bytes`) |
 | `query_job_cancel` | `Q:job:cancel:<job_id>` | Expiring string `1` requesting cancellation |
 | `query_job_index` | `Q:jobs:index` | Set of job IDs |
 
-[JobStore](../supertable/streaming/jobs.py) applies `SUPERTABLE_STREAM_JOB_TTL_SEC` to job records, chunk lists, and cancellation markers. The default is 3,600 seconds. Updates refresh record expiry and chunk appends refresh list expiry. The index itself has no TTL, so expired job hashes can leave index members until explicit cleanup. Chunk contents live in storage; the Redis list contains references.
+[JobStore](../supertable/streaming/jobs.py) applies `SUPERTABLE_STREAM_JOB_TTL_SEC` to job records and cancellation markers. The default is 3,600 seconds. Updates refresh record expiry, and so does the process that runs the job, once a minute at most, for as long as the job is queued or running. Chunk lists, the end of a job and the index have no TTL: `JobStore.delete` or `reap` removes them with the chunks. Expired job hashes leave index members until then. Chunk contents live in storage; the Redis list contains references.
 
 ## Quality state
 

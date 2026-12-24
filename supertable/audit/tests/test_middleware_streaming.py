@@ -165,3 +165,24 @@ def test_early_close_emits_the_partial_error_event(middleware_env):
 
     asyncio.run(exercise())
     assert "open" in _error_text(emitted)
+
+
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_a_long_path_is_cut_in_the_event_of_a_refused_request(middleware_env, status):
+    module, emitted = middleware_env
+    request = _request()
+    request.url.path = "/" + "p" * 60_000
+    request.client = SimpleNamespace(host="9" * 60_000)  # from X-Forwarded-For
+
+    async def exercise():
+        async def call_next(_request):
+            return _response([b"no"], status=status)
+
+        response = await module.AuditMiddleware(object()).dispatch(request, call_next)
+        return [chunk async for chunk in response.body_iterator]
+
+    assert asyncio.run(exercise()) == [b"no"]
+
+    assert len(emitted) == 1
+    assert len(emitted[0]["resource_id"]) < 1100
+    assert len(json.dumps(emitted[0])) < 3000

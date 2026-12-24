@@ -168,7 +168,7 @@ class Lake:
 
     def delta_is_the_table(self, columns=None) -> list:
         table = self.delta()
-        commits = [int(name.split(".")[0]) for name in self.names("delta", T, "_delta_log")]
+        commits = [int(name[:20]) for name in self.names("delta", T, "_delta_log") if name[20:] == ".json"]
         assert commits == list(range(len(commits))), "a log that begins at 0 and has no hole"
         assert table.version() == commits[-1]
         assert sorted(os.path.basename(uri) for uri in table.file_uris()) == self.names("delta", T, "files"), (
@@ -524,22 +524,29 @@ def test_an_unsigned_column_is_left_out_of_iceberg_and_pyiceberg_reads_the_table
 
 def test_files_that_differ_are_read_as_one_table(lake):
     """A column a write did not have is NULL in its file; whole numbers of
-    two widths are the wider; a column that is a text in one file and a
-    number in another is in neither schema, and the rows are still read."""
+    two widths are the wider, and beside text they are their digits, as a
+    read of the table shows them; a column that is text in one file and a
+    double in another is in neither schema, which the write says, and the
+    rows are still read."""
     pytest.importorskip("deltalake")
     pytest.importorskip("pyiceberg")
     lake = lake("DELTA", "ICEBERG", max_memory_chunk_size=1024)
     lake.write(pl.DataFrame({"k": pl.Series([1], dtype=pl.Int64), "n": pl.Series([7], dtype=pl.Int32),
-                             "odd": ["text"]}))
+                             "mixed": ["text"], "odd": ["text"]}))
     lake.write(pl.DataFrame({"k": pl.Series([2], dtype=pl.Int64), "n": pl.Series([2 ** 40], dtype=pl.Int64),
-                             "odd": pl.Series([5], dtype=pl.Int64), "late": [1.5]}))
+                             "mixed": pl.Series([5], dtype=pl.Int64), "odd": [5.5], "late": [1.5]}))
+    status = lake.writer.last_output_status
 
     delta = pl.from_arrow(lake.delta().to_pyarrow_table())
     iceberg = pl.from_arrow(lake.iceberg().scan().to_arrow())
 
     for got in (delta, iceberg):
-        assert sorted(got.select("k", "n", "late").rows()) == [(1, 7, None), (2, 2 ** 40, 1.5)]
+        assert sorted(got.select("k", "n", "mixed", "late").rows()) == [
+            (1, 7, "text", None), (2, 2 ** 40, "5", 1.5)]
         assert "odd" not in got.columns
+    assert sorted(lake.table("mixed")["mixed"].to_list()) == ["5", "text"]
+    assert status["secondary"] == "partial" and {fmt: list(left) for fmt, left in status["left_out"].items()} == {
+        "DELTA": ["odd"], "ICEBERG": ["odd"]}
     assert lake.delta_types()["n"] == "long" and str(lake.iceberg_fields()["n"].field_type) == "long"
 
 

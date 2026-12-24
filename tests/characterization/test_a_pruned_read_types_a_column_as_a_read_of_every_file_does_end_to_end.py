@@ -32,6 +32,10 @@ from supertable.data_writer import DataWriter
 from supertable.simple_table import SimpleTable
 from supertable.super_table import SuperTable
 
+# The tables here hold files of several types, which a writer that compares
+# types no longer makes.
+pytestmark = pytest.mark.usefixtures("every_frame_is_taken_as_it_is")
+
 # ``supertable.engine`` is the enumeration of engines once the package is imported
 data_estimator = importlib.import_module("supertable.engine.data_estimator")
 

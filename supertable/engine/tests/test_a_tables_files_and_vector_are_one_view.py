@@ -40,6 +40,7 @@ import supertable.engine.engine_common as ec
 from supertable.config.settings import settings as real_settings
 from supertable.data_classes import RbacViewDef, Reflection, SuperSnapshot, TombstoneDef
 from supertable.engine.engine_config import EngineRuntimeConfig
+from supertable.utils.exact_text import compared_exactly
 from supertable.utils.sql_parser import SQLParser
 
 RUNTIME = EngineRuntimeConfig(
@@ -549,7 +550,8 @@ def test_a_row_policy_makes_a_query_owned_table_over_the_one_view(lake):
                              {"id": 6, "amount": 60}]
     assert _views(con) == []
     policy_sql = con.sent(f"CREATE TABLE rbac_{below}_")
-    assert len(policy_sql) == 1 and policy_sql[0].endswith(f"FROM {below} WHERE region = 'eu'")
+    assert len(policy_sql) == 1 and policy_sql[0].endswith(
+        f"FROM {below} WHERE " + compared_exactly("region = 'eu'"))
     role_table = policy_sql[0].split()[2]
     assert len(con.sent(f"DROP TABLE IF EXISTS {role_table}")) == 1
 

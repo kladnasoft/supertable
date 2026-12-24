@@ -9,13 +9,13 @@ import time
 
 
 import redis
-from redis import Sentinel
 from redis.sentinel import MasterNotFoundError
 
 
 
 from supertable.config.settings import settings as _cfg
 from supertable import redis_keys as RK
+from supertable.redis_connector import sentinel_master_client, sentinel_tls_hint
 
 logger = logging.getLogger(__name__)
 # ------------------------------ Settings ------------------------------
@@ -316,7 +316,10 @@ def _build_redis_client() -> redis.Redis:
 
     Sentinel:
       If SUPERTABLE_REDIS_SENTINEL is enabled and SUPERTABLE_REDIS_SENTINELS is set,
-      use the same Sentinel connection behavior as RedisCatalog (ping-probe + optional fallback).
+      use the same Sentinel client as RedisCatalog, probed with a PING.  When the
+      probe fails, SUPERTABLE_REDIS_SENTINEL_STRICT raises; otherwise the client
+      is returned all the same and finds the master once the Sentinels answer.
+      The direct host is never used in its place.
     """
     # Gate runtime-credential validation here so that simply importing the
     # module (e.g. to inspect ``redis_keys`` helpers or run unit tests
@@ -335,12 +338,16 @@ def _build_redis_client() -> redis.Redis:
     username = (settings.SUPERTABLE_REDIS_USERNAME or "").strip() or None
     password = _coerce_password(settings.SUPERTABLE_REDIS_PASSWORD)
 
-    use_ssl = url.startswith("rediss://") if url else False
+    # One answer for every branch below, the same one as redis_connector's: a
+    # URL's scheme decides, and without a URL SUPERTABLE_REDIS_SSL does (Azure
+    # Managed Redis accepts only TLS).
+    use_ssl = bool(settings.SUPERTABLE_REDIS_SSL)
 
     if url:
         u = urlparse(url)
         if u.scheme not in ("redis", "rediss"):
             raise ValueError(f"Unsupported Redis URL scheme: {u.scheme}")
+        use_ssl = u.scheme == "rediss"
         # Extract from URL
         if u.hostname:
             host = u.hostname
@@ -401,37 +408,15 @@ def _build_redis_client() -> redis.Redis:
                 continue
 
     if sentinel_enabled and sentinel_hosts:
-        sentinel_kwargs: dict = {
-            "socket_timeout": timeout,
-            "socket_connect_timeout": timeout,
-            "decode_responses": True,
-            "ssl": use_ssl,
-        }
-        if sentinel_password:
-            sentinel_kwargs["password"] = sentinel_password
-        if username:
-            sentinel_kwargs["username"] = username
-
-        sentinel = Sentinel(
+        sentinel_client = sentinel_master_client(
             sentinel_hosts,
-            sentinel_kwargs=sentinel_kwargs,
-            socket_timeout=timeout,
-            socket_connect_timeout=timeout,
-            decode_responses=True,
-            ssl=use_ssl,
-            username=username,
-            password=password,
-        )
-
-        sentinel_client: redis.Redis = sentinel.master_for(
             sentinel_master,
             db=db,
-            decode_responses=True,
-            ssl=use_ssl,
+            timeout=timeout,
             username=username,
             password=password,
-            socket_timeout=timeout,
-            socket_connect_timeout=timeout,
+            sentinel_password=sentinel_password,
+            use_ssl=use_ssl,
         )
 
         # Fail-fast probe (matches RedisCatalog behavior).
@@ -455,18 +440,16 @@ def _build_redis_client() -> redis.Redis:
         if sentinel_strict:
             raise sentinel_err
 
-        # Non-strict fallback to standard Redis
-        return redis.Redis(
-            host=host,
-            port=port,
-            db=db,
-            password=password,
-            username=username,
-            decode_responses=True,
-            ssl=use_ssl,
-            socket_timeout=timeout,
-            socket_connect_timeout=timeout,
+        # Never another server: a client of the direct host went on using it
+        # for the life of the process, beside a catalog that had found the
+        # master.  This one asks the Sentinels at every new connection, so it
+        # fails until they answer and works from then on.
+        logger.error(
+            "Redis Sentinel is unavailable: %s%s. Calls fail until it answers; "
+            "SUPERTABLE_REDIS_HOST is not used in its place.",
+            sentinel_err, sentinel_tls_hint(use_ssl),
         )
+        return sentinel_client
 
     if sentinel_enabled and not sentinel_hosts:
         raise redis.ConnectionError(
@@ -474,9 +457,7 @@ def _build_redis_client() -> redis.Redis:
             "SUPERTABLE_REDIS_SENTINELS host:port entry"
         )
 
-    # Standard Redis mode. Without a URL, SUPERTABLE_REDIS_SSL decides TLS, as
-    # it does for the catalog's client in redis_connector (Azure Managed Redis
-    # accepts only TLS).
+    # Standard Redis mode.
     return redis.Redis(
         host=host,
         port=port,
@@ -484,7 +465,7 @@ def _build_redis_client() -> redis.Redis:
         password=password,
         username=username,
         decode_responses=True,
-        ssl=use_ssl or (not url and bool(settings.SUPERTABLE_REDIS_SSL)),
+        ssl=use_ssl,
         socket_timeout=timeout,
         socket_connect_timeout=timeout,
     )
@@ -494,13 +475,17 @@ def _build_catalog() -> Tuple[object, redis.Redis]:
     r = _build_redis_client()
     try:
         from supertable.redis_catalog import RedisCatalog as _RC  # type: ignore
-        return _RC(), r
-    except Exception:
+    except ImportError:
         try:
             from redis_catalog import RedisCatalog as _RC  # type: ignore
-            return _RC(), r
-        except Exception:
+        except ImportError:
             return _FallbackCatalog(r), r
+    try:
+        return _RC(), r
+    except (redis.RedisError, OSError):
+        # The Sentinels do not answer (logged).  The catalog is given the
+        # client that will find the master when they do.
+        return _RC(client=r), r
 
 
 catalog, redis_client = _build_catalog()

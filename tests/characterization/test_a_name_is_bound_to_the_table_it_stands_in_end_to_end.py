@@ -169,27 +169,32 @@ def test_the_first_of_them_as_it_was_found(lake):
     assert rows_of(read(lake, sql)) == [(1, "open"), (3, "closed")]
 
 
-def test_a_name_the_role_may_not_read_is_not_shown_and_not_bound_elsewhere(lake):
+def test_a_name_the_role_may_not_read_is_not_shown_and_not_bound_elsewhere(lake, monkeypatch):
     """A role that may not read ``customers.status``.  The name is then no
-    column of ``customers`` to that role; it must not be answered with the
-    outer table's column of the same name passed off as the inner one's
-    would be with the column there.  DuckDB binds what the role can see, as
-    it always did for a view of the role's columns: here ``orders.status``,
-    which the role may read, so the query is the role's own query."""
+    column of ``customers`` to that role, and DuckDB binds what the role can
+    see: the outer table's column of the same name, passed off as the inner
+    one's.  The query is refused, as it is with the table's name before the
+    column (``utils.hidden_names``).  With that setting off it is the role's
+    own query, as it always was: here over ``orders.status``."""
     RoleManager(super_name=lake, organization=ORG, actor_role_name=ROLE).create_role({
         "role_name": "no_status", "role": "reader", "tables": {
             "orders": {"columns": ["*"], "filters": ["*"]},
             "customers": {"columns": ["id"], "filters": ["*"]}}})
     sql = UNQUALIFIED[1]
+    frame, status, message = execute(lake, sql, role="no_status")
+    assert not str(status).endswith("OK"), f"answered: {frame}"
+    assert "don't have permission to columns: {'status'} in table 'customers'" in str(message)
+    # and a column of customers named with its table is refused as it always was
+    with pytest.raises(PermissionError, match="status"):
+        execute(lake, "SELECT c.status FROM customers c JOIN orders o ON o.customer_id = c.id",
+                role="no_status")
+    monkeypatch.setattr(engine_duckdb, "settings", dataclasses.replace(
+        real_settings, SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES=False))
     # to this role customers is (id): what DuckDB answers over such a table
     con = oracle(lake, ["orders"])
     con.execute("CREATE TABLE customers AS SELECT 10 AS id UNION ALL SELECT 20 "
                 "UNION ALL SELECT 30 UNION ALL SELECT 40")
     assert rows_of(read(lake, sql, role="no_status")) == rows_of(con.execute(sql))
-    # and a column of customers named with its table is refused as it always was
-    with pytest.raises(PermissionError, match="status"):
-        execute(lake, "SELECT c.status FROM customers c JOIN orders o ON o.customer_id = c.id",
-                role="no_status")
 
 
 def test_a_column_asked_of_a_table_by_its_name_has_to_be_that_tables(lake):
@@ -360,9 +365,18 @@ def test_a_role_that_may_see_the_column_is_answered_with_it(roles):
         assert rows_of(read(roles, sql, role="sees_extra")) == rows_of(expected.execute(sql)), sql
 
 
-def test_a_role_that_may_not_see_the_column_has_a_table_without_it(roles):
-    """To that role ``inner_t`` is (k, a): the query is DuckDB's over such a
-    table, where ``extra`` is ``outer_t``'s."""
+def test_a_role_that_may_not_see_the_column_is_refused_by_its_bare_name(roles):
+    """The schema does not list ``extra``; the statistics of the files do."""
+    for sql in IN_AN_OLDER_FILE[:6]:
+        frame, status, message = execute(roles, sql, role="no_extra")
+        assert not str(status).endswith("OK"), f"answered: {frame}"
+        assert "don't have permission to columns: {'extra'} in table 'inner_t'" in str(message), sql
+
+
+def test_a_role_that_may_not_see_the_column_has_a_table_without_it(roles, monkeypatch):
+    """With that refusal off: to that role ``inner_t`` is (k, a), and the
+    query is DuckDB's over such a table, where ``extra`` is ``outer_t``'s."""
+    _settings(monkeypatch, SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES=False)
     expected = oracle(roles, ["outer_t"])
     whole = oracle(roles, ["inner_t"])
     rows = whole.execute("SELECT k, a FROM inner_t").fetchall()
@@ -488,3 +502,64 @@ def test_an_emptied_table_shows_the_columns_its_schema_declares():
                 "SELECT o.id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM gone g WHERE status = 'open')",
                 "SELECT o.id, (SELECT COUNT(status) FROM gone g WHERE g.id = o.id) AS n FROM orders o"]:
         assert rows_of(read(sup, sql)) == rows_of(expected.execute(sql)), sql
+
+
+# ---------------------------------------------------------------------------
+# A hidden name where the FROM is a PIVOT, or a SEMI or ANTI JOIN
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def hides_status(lake):
+    """``customers.status`` and ``u.v`` are hidden; ``orders`` and ``t`` have
+    columns of these names."""
+    everything = {"columns": ["*"], "filters": ["*"]}
+    RoleManager(super_name=lake, organization=ORG, actor_role_name=ROLE).create_role({
+        "role_name": "no_status", "role": "reader", "tables": {
+            "orders": everything, "t": everything, "customers": {"columns": ["id"], "filters": ["*"]},
+            "u": {"columns": ["k", "grp", "w", "name", "status"], "filters": ["*"]}}})
+    return lake
+
+
+@pytest.mark.parametrize("inner, hidden", [
+    # what stands under a PIVOT is a query of its own
+    ("SELECT id FROM (SELECT c.id, 1 AS n, 'a' AS kind FROM customers c WHERE status = 'active') "
+     "PIVOT (sum(n) FOR kind IN ('a'))", "'status'} in table 'customers'"),
+    ("SELECT id FROM customers PIVOT (count(*) FOR status IN ('active' AS a) GROUP BY id) WHERE a > 0",
+     "'status'} in table 'customers'"),
+    ("SELECT max(a) FROM u PIVOT (max(v) FOR status IN ('new' AS a) GROUP BY k)", "'v'} in table 'u'"),
+    ("SELECT id FROM customers PIVOT (count(*) FOR id IN (10 AS a) GROUP BY status)", "'status'} in table 'customers'"),
+    ("SELECT id FROM (SELECT * FROM customers) PIVOT (count(*) FOR id IN (10 AS a)) WHERE status = 'active'",
+     "'status'} in table 'customers'"),
+    # the right side of these joins answers nothing after the join
+    ("SELECT id FROM customers SEMI JOIN (SELECT k * 10 AS id, status FROM t) x USING (id) WHERE status = 'active'",
+     "'status'} in table 'customers'"),
+    ("SELECT id FROM customers ANTI JOIN (SELECT k AS id, status FROM t) x USING (id) WHERE status = 'active'",
+     "'status'} in table 'customers'"),
+])
+def test_a_hidden_name_is_refused_in_a_pivot_and_beside_a_semi_join(hides_status, inner, hidden):
+    """Each was answered with a column of ``orders`` or ``t``."""
+    outer = "t" if "FROM u " in inner else "orders"
+    key = "k" if outer == "t" else "customer_id"
+    _, status, message = execute(hides_status, f"SELECT count(*) FROM {outer} o WHERE o.{key} IN ({inner})",
+                                 role="no_status")
+    assert not str(status).endswith("OK") and f"don't have permission to columns: {{{hidden}" in str(message)
+
+
+@pytest.mark.parametrize("sql", [
+    # a name of the PIVOT's own source, beside a table that hides one like it
+    "SELECT c.id, p.open FROM customers c JOIN (SELECT customer_id, status, id FROM orders) "
+    "PIVOT (count(id) FOR status IN ('open', 'closed')) p ON p.customer_id = c.id",
+    "SELECT u.k, p.a FROM u JOIN t PIVOT (sum(v) FOR grp IN (0 AS a) GROUP BY k) p ON p.k = u.k",
+    # a column a PIVOT makes that is called like a hidden one
+    "SELECT id, status FROM (SELECT id, 1 AS n, 'a' AS kind FROM customers) PIVOT (sum(n) FOR kind IN ('a' AS status))",
+    "SELECT k, v FROM (SELECT k, grp, name FROM u) PIVOT (max(name) FOR grp IN (1 AS v))",
+    "SELECT k, v_n FROM (SELECT k, grp, name FROM u) PIVOT (max(name) AS n FOR grp IN (1 AS v))",
+    "SELECT name, v FROM (SELECT k, grp FROM u) UNPIVOT (v FOR name IN (k, grp)) WHERE v > 1",
+    # the condition of the join does see its right side
+    "SELECT id FROM customers SEMI JOIN (SELECT k * 10 AS k10, status FROM t) x ON k10 = id AND x.status = 'old'",
+    "SELECT o.id FROM orders o WHERE o.customer_id IN (SELECT id FROM orders ANTI JOIN customers USING (id) "
+    "WHERE status = 'open')",
+])
+def test_a_permitted_name_there_is_answered(hides_status, sql):
+    expected = oracle(hides_status, TABLES)
+    assert rows_of(read(hides_status, sql, role="no_status")) == rows_of(expected.execute(sql))

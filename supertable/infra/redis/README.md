@@ -56,7 +56,11 @@ docker compose --profile sentinel --profile insights down
 
 ## Persistence
 
-Redis master and replica use Docker named volumes mounted at `/bitnami/redis/data`. The Bitnami image writes RDB snapshots and AOF logs here by default. Data survives container recreation. To wipe:
+Redis master and replica use Docker named volumes mounted at `/bitnami/redis/data`. The append-only log is on (`REDIS_AOF_ENABLED: "yes"`, synced to disk every second); the image saves no RDB snapshots. Data survives a crash, up to about its last second, and container recreation. The official `redis` image does not keep such a log unless it is told to: do not swap it in without `--appendonly yes`.
+
+SuperTable keeps the catalog in Redis alone, so losing this data loses the lakes. For production, run two or more replicas on machines of their own and add `REDIS_EXTRA_FLAGS: "--min-replicas-to-write 1 --min-replicas-max-lag 10"` to every Redis node, so that a master cut off from its replicas stops accepting writes that a failover would discard. It is not set here: with the one replica of this file, a failover or the loss of the replica would stop all writes. See "What Redis has to keep" in `docs/05_redis_catalog.md`.
+
+To wipe:
 
 ```bash
 docker compose down -v

@@ -225,17 +225,19 @@ class DQConfig:
 
     # ── Custom rules ──────────────────────────────────────────────────
 
+    def _read_rules(self) -> List[Dict[str, Any]]:
+        rule_ids = self.r.smembers(self._key("rules", "index")) or set()
+        rules = []
+        for rid_raw in rule_ids:
+            rid = rid_raw if isinstance(rid_raw, str) else rid_raw.decode("utf-8")
+            raw = self.r.get(self._key("rules", "doc", rid))
+            if raw:
+                rules.append(json.loads(raw))
+        return sorted(rules, key=lambda x: x.get("created_at", ""))
+
     def list_rules(self) -> List[Dict[str, Any]]:
         try:
-            index_key = self._key("rules", "index")
-            rule_ids = self.r.smembers(index_key) or set()
-            rules = []
-            for rid_raw in rule_ids:
-                rid = rid_raw if isinstance(rid_raw, str) else rid_raw.decode("utf-8")
-                raw = self.r.get(self._key("rules", "doc", rid))
-                if raw:
-                    rules.append(json.loads(raw))
-            return sorted(rules, key=lambda x: x.get("created_at", ""))
+            return self._read_rules()
         except Exception as e:
             logger.error(f"[dq-config] list_rules error: {e}")
             return []
@@ -251,6 +253,12 @@ class DQConfig:
 
     def create_rule(self, rule: Dict[str, Any], created_by: str = "") -> Dict[str, Any]:
         """Register a rule. Requires WRITE on the table it targets.
+
+        A rule that already has the given ``rule_id`` is replaced, which takes
+        WRITE on the table that one targets as well: ``update_rule`` and
+        ``delete_rule`` ask for it, and a role with WRITE on ``public`` alone
+        used to remove the rule that guards ``salaries`` by creating one for
+        ``public`` under its id.
 
         The actor role is stamped onto the rule as ``created_by_role``, and
         the scheduler executes the rule's SQL **as that role**. This is the
@@ -281,12 +289,34 @@ class DQConfig:
         rule["created_by_role"] = actor
         rule["created_at"] = _now_iso()
         try:
-            self.r.set(self._key("rules", "doc", rule_id), json.dumps(rule, default=str))
+            key, document = self._key("rules", "doc", rule_id), json.dumps(rule, default=str)
+            if not self.r.set(key, document, nx=True):
+                self._replace_rule(key, document)
             self.r.sadd(self._key("rules", "index"), rule_id)
+        except PermissionError:
+            raise
         except Exception as e:
             logger.error(f"[dq-config] create_rule error: {e}")
             raise
         return rule
+
+    def _replace_rule(self, key: str, document: str) -> None:
+        """Put *document* in the place of the rule at *key*, as that rule was
+        when WRITE on its table was asked for."""
+        with self.r.pipeline() as pipe:
+            while True:
+                try:
+                    pipe.watch(key)
+                    stored = pipe.get(key)
+                    if stored:
+                        self._require_table_authority(
+                            json.loads(stored).get("table_name") or "*", "replace a quality rule")
+                    pipe.multi()
+                    pipe.set(key, document)
+                    pipe.execute()
+                    return
+                except redis.WatchError:
+                    continue
 
     def update_rule(self, rule_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Update a rule. Requires WRITE on both the old and new target table.
@@ -337,10 +367,26 @@ class DQConfig:
             logger.error(f"[dq-config] delete_rule error: {e}")
             return False
 
-    def list_rules_for_table(self, table: str) -> List[Dict[str, Any]]:
-        all_rules = self.list_rules()
-        return [r for r in all_rules
+    @staticmethod
+    def _in_force(rules: List[Dict[str, Any]], table: str) -> List[Dict[str, Any]]:
+        return [r for r in rules
                 if r.get("enabled") and r.get("table_name") in (table, "*")]
+
+    def list_rules_for_table(self, table: str) -> List[Dict[str, Any]]:
+        return self._in_force(self.list_rules(), table)
+
+    def stored_result(self, table: str, *column: str) -> Optional[Dict[str, Any]]:
+        """The stored result of *table*, or of one *column* of it, for a check
+        that writes it again with its own part changed. A Redis error is raised:
+        the getters log it and answer None, and the parts of the other checks
+        would then be written away."""
+        raw = self.r.get(self._key("latest", table, *column))
+        return json.loads(raw) if raw else None
+
+    def ids_of_rules_in_force(self, table: str) -> set:
+        """The rules that apply to *table*. A Redis error is raised: "no rule"
+        would drop what they found."""
+        return {r.get("rule_id") for r in self._in_force(self._read_rules(), table)}
 
     # ── Schedule config ───────────────────────────────────────────────
 

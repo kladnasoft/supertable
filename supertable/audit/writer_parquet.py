@@ -107,6 +107,21 @@ def _batch_filename(dt: datetime, batch_id: Optional[str] = None) -> str:
     return f"audit_{ts}_{inst}_{uid}.parquet"
 
 
+_WRITTEN_AT_RE = re.compile(r"audit_(\d{8}_\d{6})_[^/\\]*$")
+
+
+def written_at_ms(file_path: str) -> Optional[int]:
+    """When a batch file was written (to the second), from its name."""
+    match = _WRITTEN_AT_RE.search(file_path or "")
+    if match is None:
+        return None
+    try:
+        written = datetime.strptime(match.group(1), "%Y%m%d_%H%M%S")
+    except ValueError:
+        return None
+    return int(written.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
 def _chain_proof_path(org: str, date_str: str) -> str:
     """Path for daily chain proof file: _chain/chain_YYYYMMDD.json"""
     return f"{_audit_base(org)}/_chain/chain_{date_str}.json"
@@ -313,8 +328,14 @@ class ParquetAuditWriter:
         day: int,
         *,
         reverse: bool = False,
+        written_from_ms: Optional[int] = None,
+        written_to_ms: Optional[int] = None,
     ):
-        """Yield one fully checked batch at a time; never skip unreadable files."""
+        """Yield one fully checked batch at a time; never skip unreadable files.
+
+        ``written_from_ms`` and ``written_to_ms`` leave out the files whose
+        names say that they were written before or after.
+        """
         if pa is None or pq is None:
             raise ImportError("pyarrow is required to read audit Parquet files")
 
@@ -324,9 +345,18 @@ class ParquetAuditWriter:
         storage = self._get_storage()
 
         for file_path in sorted(files, reverse=reverse):
+            written = written_at_ms(file_path)
+            if written is not None and (
+                (written_from_ms is not None and written + 999 < written_from_ms)
+                or (written_to_ms is not None and written > written_to_ms)
+            ):
+                continue
             raw_bytes = storage.read_bytes(file_path)
             file_hash = compute_file_hash(raw_bytes)
-            table = pq.read_table(io.BytesIO(raw_bytes))
+            # On this thread alone. A batch is small, and the threads that
+            # read_table starts now and then abort a process that ends soon
+            # after (exit code 134), such as a script that writes an export.
+            table = pq.ParquetFile(io.BytesIO(raw_bytes)).read(use_threads=False)
             rows = table.to_pydict()
             num_rows = table.num_rows
             if num_rows == 0:

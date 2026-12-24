@@ -29,10 +29,12 @@ def test_embedded_backticks_stay_inside_one_identifier(tmp_path):
     )
 
     for sql in cursor.executed:
-        statement = sqlglot.parse_one(sql, read="spark")
+        # SQLGlot does not know how Spark writes the options of a relation.
+        statement = sqlglot.parse_one(sql.split(" USING parquet OPTIONS ")[0], read="spark")
         assert statement is not None
         assert "injected" not in [alias.alias for alias in statement.find_all(exp.Alias)]
         assert name in [identifier.name for identifier in statement.find_all(exp.Identifier)]
+    assert "``, 1 AS injected, ``k` BIGINT)" in cursor.executed[0]      # the declared column
 
 
 def test_an_unreadable_footer_stops_before_view_or_user_sql(tmp_path):
@@ -85,7 +87,7 @@ def test_a_failed_required_timestamp_setting_prevents_user_sql(monkeypatch):
         reflection_bytes=0, supers=[], rbac_views={}, tombstone_views={},
     )
 
-    with pytest.raises(RuntimeError, match="Required Spark timestamp setting"):
+    with pytest.raises(RuntimeError, match="Required Spark setting spark.sql.legacy.parquet.nanosAsLong"):
         executor.execute(reflection, parser, None, lambda _event: None)
     assert not any(sql.startswith("SELECT") for sql in connection.cur.statements)
     assert connection.cur.closed and connection.closed
@@ -162,7 +164,7 @@ def test_empty_views_use_the_declared_schema():
 
 def test_spark_and_monitoring_logs_do_not_contain_secrets(caplog, monkeypatch, tmp_path):
     with caplog.at_level(logging.DEBUG, logger=spark.logger.name):
-        spark._configure_spark_s3(SimpleNamespace(execute=lambda _sql: None), {
+        spark._configure_spark_s3({
             "s3_access_key": "synthetic-access-value",
             "s3_secret_key": "synthetic-secret-value",
         })

@@ -140,6 +140,7 @@ def test_webhooks_use_bounded_shared_admission(monkeypatch):
 def test_audit_stop_never_blocks_on_a_full_queue(monkeypatch):
     writer = AuditLogger.__new__(AuditLogger)
     writer._stop_event = threading.Event()
+    writer._completion = threading.Condition()
     writer._queue = queue.Queue(maxsize=1)
     writer._queue.put(MagicMock())
     writer._thread = None
@@ -236,7 +237,9 @@ def test_shutdown_cancels_a_queued_future_and_releases_its_slot(monkeypatch):
         assert started.wait(1.0)
 
         assert runner.shutdown(timeout=0.02) == 2
-        assert second.state == JobState.CANCELLED
+        # Failed, not cancelled: nobody asked for it, and a reader of a job
+        # that was cancelled may take what there is.
+        assert (second.state, second.error) == (JobState.FAILED, "process is shutting down")
         assert second.job_id not in runner.inflight_job_ids()
 
         release.set()

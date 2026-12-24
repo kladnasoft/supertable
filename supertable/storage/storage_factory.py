@@ -62,10 +62,16 @@ def _require(module: str, extra: str) -> None:
 #
 # FORKING.  A client is NOT safe to share across processes, and a pre-fork
 # ``get_storage()`` would otherwise leak one into every child, so the cache is
-# dropped in the child at fork (see ``os.register_at_fork`` below).
+# dropped in the child at fork (see ``os.register_at_fork`` below).  A backend
+# that something else holds by then (a SuperTable, a Staging) connects again
+# on its first use in the child: see ``storage_interface.ProcessOwned``.
 _CACHE_LOCK = threading.Lock()
 _STORAGE_CACHE: Dict[Tuple[Any, ...], StorageInterface] = {}
 _RESET_HOOKS: List[Callable[[], None]] = []
+
+# The backends of the processes this one was forked from, kept so that no
+# client of theirs is closed here (``_forget_after_a_fork``).
+_INHERITED: List[StorageInterface] = []
 
 
 def register_storage_reset_hook(callback: Callable[[], None]) -> None:
@@ -110,8 +116,20 @@ def reset_storage_cache() -> None:
         callback()
 
 
+def _forget_after_a_fork() -> None:
+    """In a forked child: an empty cache, and a lock nobody holds.
+
+    Another thread of the parent may have been building a backend when the
+    process forked; the lock it held stays held in the child for ever.
+    """
+    global _CACHE_LOCK
+    _CACHE_LOCK = threading.Lock()
+    _INHERITED.extend(_STORAGE_CACHE.values())
+    reset_storage_cache()
+
+
 if hasattr(os, "register_at_fork"):  # pragma: no branch - always true on POSIX
-    os.register_at_fork(after_in_child=reset_storage_cache)
+    os.register_at_fork(after_in_child=_forget_after_a_fork)
 
 
 def get_storage(kind: Optional[str] = None, **kwargs: Any) -> StorageInterface:

@@ -248,7 +248,6 @@ def _pooled_executor(monkeypatch, connections):
     executor.catalog = SimpleNamespace(select_spark_cluster=lambda *_args, **_kwargs: _cluster())
     remaining = iter(connections)
     monkeypatch.setattr(executor, "_get_connection", lambda _cluster: next(remaining))
-    monkeypatch.setattr(spark, "_configure_spark_s3", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(spark, "_read_parquet_schema", lambda *_args, **_kwargs: pa.schema([
         pa.field("id", pa.int64()), pa.field("__rowid__", pa.int64()),
         pa.field("__timestamp__", pa.int64()),
@@ -276,8 +275,10 @@ def test_same_snapshot_reuses_the_complete_base_tombstone_and_rbac_view_chain(mo
     cursor = connection.cur
     creates = [sql for sql in cursor.executed if sql.startswith("CREATE OR REPLACE TEMPORARY VIEW")]
     describes = [sql for sql in cursor.executed if sql.startswith("DESCRIBE ")]
-    assert len(creates) == 3  # Base, tombstone, and RBAC views.
-    assert any("FROM parquet." in sql for sql in creates)
+    # Base, tombstone, and RBAC views; the first two over the files of the
+    # table and of the vector (its one part, projected to one name).
+    assert [sql.split(" VIEW ")[1].split("_")[0] for sql in creates] == ["spark", "spark", "tomb", "tomb", "tomb", "rbac"]
+    assert sum(" USING parquet " in sql for sql in creates) == 2
     assert any("LEFT ANTI JOIN" in sql for sql in creates)
     assert any(" VIEW rbac_" in sql for sql in creates)
     assert len(describes) == 2  # Tombstone projection and result-schema analysis.
@@ -346,3 +347,17 @@ def test_a_failed_query_is_closed_and_never_returned_to_the_pool(monkeypatch):
     cached = next(iter(spark._SPARK_SESSIONS.values()))[0]
     assert cached.connection is replacement
     assert not replacement.closed and not replacement.cur.closed
+
+
+def test_a_stream_whose_fetch_failed_does_not_return_its_session(monkeypatch):
+    connection = _QueryConnection()
+    handle = _execute(_pooled_executor(monkeypatch, [connection]), stream_batch_rows=1)
+
+    def lost(_size):
+        raise EOFError("TSocket read 0 bytes")
+
+    connection.cur.fetchmany = lost
+    with pytest.raises(EOFError):
+        list(handle.batches())
+    assert spark._SPARK_SESSIONS == {}
+    assert connection.closed and connection.cur.closed

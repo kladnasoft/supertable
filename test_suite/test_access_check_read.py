@@ -604,12 +604,14 @@ def test_a_read_redis_refuses_sends_the_check_back_to_the_five(catalog, lake, wh
 
     assert now == was
     assert now[:2] == {
-        "the root": ("returned", None),                         # the guard lets a root it cannot fetch pass
+        "the root": ("raised", "PermissionError"),              # it may say read-only: nobody can tell
         "the superadmin index": ("raised", "ValueError"),
         "the name index": ("raised", "ValueError"),
         "the document": ("raised", "ValueError"),
     }[what]
-    if what != "the root":
+    if what == "the root":
+        assert now[2].startswith("Cannot verify whether")
+    else:
         assert now[2] == "The role record in Redis has an invalid type. Check the catalog role definition."
     assert _held(catalog, lake) == before
 
@@ -685,9 +687,9 @@ def test_a_write_of_the_real_writer_asks_for_access_once(catalog, monkeypatch):
             patched.delattr(RoleManager, "read_for_access_check")
             was = _round_trips(lambda: writer.write("superadmin", "t", data=rows(9), overwrite_columns=[]))
 
-        # A successful output refresh clears the table's single current repair
-        # record with one O(1) delete; no database-wide SCAN is permitted.
-        rest = ["EVALSHA over 5", "INCRBY", "GET", "GET", "EVALSHA over 5", "EVALSHA over 6", "DEL", "EVALSHA over 1"]
+        # The script that stores the schema says whether a failure of the
+        # table's outputs is on record; none is, and nothing is cleared.
+        rest = ["EVALSHA over 5", "INCRBY", "GET", "GET", "EVALSHA over 5", "EVALSHA over 7", "EVALSHA over 1"]
         assert now == ["EVAL_RO over 4"] + rest
         assert was == ["GET", "EXISTS", "SMEMBERS", "HGET", "HGETALL"] + rest
 

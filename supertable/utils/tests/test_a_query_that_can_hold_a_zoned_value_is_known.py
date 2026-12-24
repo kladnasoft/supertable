@@ -37,6 +37,8 @@ from supertable.utils.sql_parser import SQLParser  # noqa: E402
     ('''SELECT from_json('"2024-03-31"', '"DATE"') FROM z''', True),
     ('''SELECT json_transform_strict('{"day":"2024-03-31"}', '{"day":"DATE"}').day FROM z''', True),
     ("SELECT id FROM z WHERE d = DATE '2024-03-31'", False),
+    ("SELECT CURRENT_DATE AS day FROM t", True),
+    ("WITH p AS (SELECT Current_Date - 7 AS a) SELECT * FROM t, p WHERE t.ts >= p.a", True),
 ])
 def test_a_date_made_by_a_query_requires_a_separate_guard(sql, makes_date):
     assert SQLParser("lake", sql, "duckdb").makes_date() is makes_date

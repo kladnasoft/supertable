@@ -8,6 +8,10 @@ from typing import Any, Iterable
 
 _MAX_TYPE_NAME = 64
 _MAX_DIAGNOSTIC_CHARS = 16_000
+_MAX_PATH_CHARS = 1024
+# Longest client address in a log line or audit event; an IPv6 address with a
+# zone has fewer characters.
+MAX_CLIENT_IP = 64
 _MAX_DEPTH = 32
 _REDACTED = "<redacted>"
 _FAILED = "<redaction failed>"
@@ -17,22 +21,30 @@ _SENSITIVE_NAME = (
     r"session[._-]?token|api[._-]?key|authorization|credential|signature|"
     r"bearer|private[._-]?key|fernet[._-]?key|sas[._-]?token|token)"
 )
-_SENSITIVE_ASSIGNMENT = re.compile(
-    r"(?i)(\b[a-z0-9_.-]*" + _SENSITIVE_NAME + r"[a-z0-9_.-]*\b|\bsig\b)"
-    r"(\s*=\s*)(\"[^\"]*\"|'[^']*'|[^\s;,&]+)"
+# Every pattern below is applied in one pass over the text: a name is matched
+# once, from its first character, and judged afterwards. A pattern that looks
+# for the sensitive word itself, with any characters around it, starts again
+# at every word of "a-a-a-..." and reads to the end each time: 4,000 such
+# characters in a URL path held the process for seconds.
+_SENSITIVE_WORD = re.compile(r"(?i)" + _SENSITIVE_NAME)
+# A name begins behind an encoded "=" as well, though that ends in a letter.
+_ASSIGNED_NAME = re.compile(
+    r"(?i)(?:(?<![a-z0-9_.-])|(?<=%3D))([a-z0-9_.-]+)\s*(?:=|%3D)\s*"
 )
-_JSON_FIELD = re.compile(
-    r"(?i)(\"[^\"]*" + _SENSITIVE_NAME + r"[^\"]*\"\s*:\s*)"
-    r"(\"[^\"]*\"|'[^']*')"
-)
+_ASSIGNED_VALUE = re.compile(r"\"[^\"]*\"|'[^']*'|[^\s;,&]+")
+_WORD_EDGE = re.compile(r"(?i)\b|(?<=%3D)")
+_SIG = re.compile(r"(?i)(?:\b|(?<=%3D|%26|%3F))sig")
+_JSON_NAME = re.compile(r"\"([^\"]*)(?=\"\s*:)")
+_JSON_VALUE = re.compile(r"\"\s*:\s*(\"[^\"]*\"|'[^']*')")
 _HEADER_FIELD = re.compile(
     r"(?i)(\b(?:authorization|proxy-authorization|x-api-key|x-amz-security-token)"
     r"\s*:\s*)([^\r\n,;]+)"
 )
 _BEARER = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]+")
 _URL_USERINFO = re.compile(
-    r"(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@:]+(?::[^\s/@]*)?@"
+    r"(?i)(?<![a-z0-9+.-])([a-z0-9+.-]+)://[^/@\s]+@"
 )
+_SCHEME_START = re.compile(r"(?i)\b[a-z]")
 
 
 def _bounded(text: str) -> str:
@@ -41,9 +53,71 @@ def _bounded(text: str) -> str:
     return text
 
 
+def _mask_userinfo(match: re.Match) -> str:
+    if _SCHEME_START.search(match.string, *match.span(1)) is None:
+        return match.group(0)
+    return match.group(1) + "://" + _REDACTED + "@"
+
+
+def _contains_word(words: re.Pattern, text: str, start: int, end: int) -> bool:
+    """Whether the name ``text[start:end]`` holds one of *words*, counted
+    from the first place in it where a word can begin."""
+    edge = _WORD_EDGE.search(text, start, end)
+    return edge is not None and words.search(text, edge.start(), end) is not None
+
+
+def _is_sensitive_assignment(text: str, start: int, end: int) -> bool:
+    if text[end - 1] in ".-":
+        return False
+    return (
+        _contains_word(_SENSITIVE_WORD, text, start, end)
+        or (end - start >= 3 and _SIG.match(text, end - 3, end) is not None)
+    )
+
+
+def _is_secret_assignment(text: str, start: int, end: int) -> bool:
+    return _contains_word(_SECRET_WORD, text, start, end)
+
+
+def _mask_values(text: str, names: re.Pattern, is_sensitive, values: re.Pattern, mask) -> str:
+    """Replace the value after every name of *names* that *is_sensitive*.
+
+    The value of a harmless name is not skipped: in ``a=password=b`` it is
+    the next name.
+    """
+    pieces = []
+    kept = position = 0
+    while True:
+        name = names.search(text, position)
+        if name is None:
+            break
+        position = name.end()
+        if not is_sensitive(text, *name.span(1)):
+            continue
+        value = values.match(text, position)
+        if value is None:
+            continue
+        pieces.append(text[kept:position])
+        pieces.append(mask(value))
+        kept = position = value.end()
+    if not pieces:
+        return text
+    pieces.append(text[kept:])
+    return "".join(pieces)
+
+
+def _mask_whole(_value: re.Match) -> str:
+    return _REDACTED
+
+
 def _mask_json(match: re.Match) -> str:
-    value = match.group(2)
-    return match.group(1) + value[:1] + _REDACTED + value[-1:]
+    value = match.group(1)
+    before = match.string[match.start():match.start(1)]
+    return before + value[:1] + _REDACTED + value[-1:]
+
+
+def _is_sensitive_json_name(text: str, start: int, end: int) -> bool:
+    return _SENSITIVE_WORD.search(text, start, end) is not None
 
 
 def redact_text(value) -> str:
@@ -55,16 +129,74 @@ def redact_text(value) -> str:
     """
     try:
         text = str(value)
-        text = _URL_USERINFO.sub(lambda match: match.group(1) + _REDACTED + "@", text)
-        text = _SENSITIVE_ASSIGNMENT.sub(
-            lambda match: match.group(1) + match.group(2) + _REDACTED, text,
+        # The whole text is searched and only the result is cut: a secret in
+        # quotes that runs over the cut would no longer be known as one.
+        text = _URL_USERINFO.sub(_mask_userinfo, text)
+        text = _mask_values(
+            text, _ASSIGNED_NAME, _is_sensitive_assignment, _ASSIGNED_VALUE, _mask_whole,
         )
-        text = _JSON_FIELD.sub(_mask_json, text)
+        text = _mask_values(
+            text, _JSON_NAME, _is_sensitive_json_name, _JSON_VALUE, _mask_json,
+        )
         text = _HEADER_FIELD.sub(lambda match: match.group(1) + _REDACTED, text)
         text = _BEARER.sub(lambda match: match.group(1) + _REDACTED, text)
         return _bounded(text)
     except Exception:  # noqa: BLE001 - diagnostics must fail closed
         return _FAILED
+
+
+def loggable_path(path: str) -> str:
+    """The URL path of a request for a log line or an audit event: whole, or
+    redacted and cut when it is longer than any real one."""
+    if len(path) <= _MAX_PATH_CHARS:
+        return path
+    return redact_text(path)[:_MAX_PATH_CHARS] + "…<truncated>"
+
+
+_SQL_WORD = re.compile(r"[^\s'\"]+")
+_PLAN_WORD = re.compile(r"[^\s\u2502]+")
+
+
+def hide_url_queries(plan: str, statements: Iterable[str]) -> str:
+    """*plan*, as DuckDB draws it, without what follows the ``?`` of the URLs
+    in *statements*, the SQL the files were named in.
+
+    An analysed plan lists the files it read.  The name of a file read through
+    a signed URL is that URL, and whoever has it reads the file.  DuckDB draws
+    the plan as boxes and breaks a long name over their lines, often beside
+    another box, so the name stands nowhere in one piece and
+    :func:`redact_text` finds no signature.  The pieces are known by what they
+    are pieces of.
+    """
+    queries = {word.partition("?")[2] for statement in statements
+               for word in _SQL_WORD.findall(statement or "") if "://" in word} - {""}
+    if not queries:
+        return plan
+    known = "\n".join(queries)
+    # cut: whether the line held a piece.  A piece too short to be told from
+    # any other word is looked for on the line after such a one alone: it is
+    # the end of a name.
+    lines, cut = [], False
+    for line in plan.split("\n"):
+        previous, cut = cut, False
+
+        def without(match):
+            nonlocal cut
+            word = match.group()
+            piece = word.strip(",")
+            name, mark, query = piece.partition("?")
+            if mark and (not query or query in known):
+                hidden = word.replace(piece, name + mark + "..."[:len(query)].ljust(len(query)), 1)
+            elif piece and ((len(piece) >= 8 and piece in known)
+                            or (previous and any(end.endswith(piece) for end in queries))):
+                hidden = " " * len(word)
+            else:
+                return word
+            cut = True
+            return hidden
+
+        lines.append(_PLAN_WORD.sub(without, line))
+    return "\n".join(lines)
 
 
 def is_sensitive_name(name) -> bool:
@@ -138,12 +270,10 @@ def redact_data(value, *, _depth: int = 0, _seen=None):
         return _FAILED
 
 
-_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b((?:[a-z0-9_.-]*(?:secret|password|token|signature|credential|"
-    r"access[_-]?key|connection[_-]?string)[a-z0-9_.-]*)\s*[=:]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+_SECRET_WORD = re.compile(
+    r"(?i)secret|password|token|signature|credential|access[_-]?key|connection[_-]?string"
 )
-_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@")
+_SECRET_NAME = re.compile(r"(?i)(?<![a-z0-9_.-])([a-z0-9_.-]+)\s*[=:]\s*")
 
 
 def redact_diagnostic(value: Any, *, secrets: Iterable[Any] = ()) -> Any:
@@ -165,8 +295,10 @@ def redact_diagnostic(value: Any, *, secrets: Iterable[Any] = ()) -> Any:
     for secret in sorted((str(item) for item in secrets if item is not None), key=len, reverse=True):
         if secret:
             text = text.replace(secret, "<redacted>")
-    text = _URL_USERINFO.sub(r"\1<redacted>@", text)
-    text = _SECRET_ASSIGNMENT.sub(r"\1<redacted>", text)
+    text = _URL_USERINFO.sub(_mask_userinfo, text)
+    text = _mask_values(
+        text, _SECRET_NAME, _is_secret_assignment, _ASSIGNED_VALUE, _mask_whole,
+    )
     return _BEARER.sub(r"\1<redacted>", text)
 
 

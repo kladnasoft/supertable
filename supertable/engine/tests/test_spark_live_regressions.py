@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import os
 from decimal import Decimal
@@ -51,6 +52,12 @@ def run_query(sql, files=None, column_types=None, columns=None):
         handle.close()
 
 
+@pytest.fixture
+def any_sql(monkeypatch):
+    """What spark_proven_sql leaves to DuckDB still runs on Spark where that is asked for."""
+    monkeypatch.setattr(spark, "settings", dataclasses.replace(spark.settings, SUPERTABLE_SPARK_PROVEN_SQL_ONLY=False))
+
+
 def test_live_permuted_and_missing_columns(tmp_path):
     first = str(tmp_path / "first.parquet")
     second = str(tmp_path / "second.parquet")
@@ -89,10 +96,10 @@ def test_live_nanosecond_timestamp(tmp_path):
         [path], columns={"id", "ts"},
     )
     assert table.to_pylist() == [{"id": 1, "ts": instant}]
-    assert table.schema.field("ts").type == pa.timestamp("us")
+    assert table.schema.field("ts").type == pa.timestamp("ns")      # as DuckDB returns it
 
 
-def test_live_typed_empty_table():
+def test_live_typed_empty_table(any_sql):
     table = run_query(
         "SELECT id, label, items FROM t", [],
         column_types={"id": "Int64", "label": "String", "items": "List(Int64)"},
@@ -109,7 +116,7 @@ def test_live_typed_empty_table():
     assert count.to_pylist() == [{"n": 0}]
 
 
-def test_live_mixed_timestamp_units_across_files(tmp_path):
+def test_live_mixed_timestamp_units_across_files(any_sql, tmp_path):
     first = str(tmp_path / "micros.parquet")
     second = str(tmp_path / "nanos.parquet")
     early = datetime.datetime(2024, 1, 1, 1, 2, 3, 123456)
@@ -130,16 +137,39 @@ def test_live_mixed_timestamp_units_across_files(tmp_path):
 def test_live_nested_and_interval_values():
     table = run_query(
         "SELECT ARRAY(1, 2, CAST(NULL AS INT)) AS a, "
-        "MAP_FROM_ARRAYS(ARRAY(1), ARRAY('x')) AS m, "
+        "MAP_FROM_ARRAYS(ARRAY(1), ARRAY(2)) AS m, "
         "NAMED_STRUCT('x', CAST(1.25 AS DECIMAL(10,2))) AS s, "
         "INTERVAL '1' DAY AS d, INTERVAL '1' YEAR AS y"
     )
     row = table.to_pylist()[0]
     assert row["a"] == [1, 2, None]
-    assert row["m"] == [(1, "x")]
+    assert row["m"] == [(1, 2)]
     assert row["s"] == {"x": Decimal("1.25")}
     assert (row["d"].months, row["d"].days, row["d"].nanoseconds) == (0, 1, 0)
     assert (row["y"].months, row["y"].days, row["y"].nanoseconds) == (12, 0, 0)
+
+
+@pytest.mark.parametrize("value", [
+    "ARRAY('a\",\"b')", "MAP_FROM_ARRAYS(ARRAY(1), ARRAY('x'))", "NAMED_STRUCT('x', 'y')", "ARRAY(ARRAY('z'))",
+])
+def test_live_text_inside_a_nested_value_is_refused(value):
+    """D-36: Spark's server escapes nothing in it, and ``a","b`` came back as two elements."""
+    with pytest.raises(spark.UnsupportedSparkResultType, match="text inside"):
+        run_query(f"SELECT {value} AS v")
+
+
+def test_live_every_session_is_in_utc(tmp_path):
+    """D-11, D-19: whatever the server's zone. An instant in a file is one with a time zone."""
+    path = str(tmp_path / "instant.parquet")
+    pq.write_table(pa.table({
+        "id": pa.array([1], type=pa.int64()),
+        "ts": pa.array([datetime.datetime(2024, 1, 1, 23, 30)], type=pa.timestamp("us")),
+        "at": pa.array([datetime.datetime(2024, 1, 1, 23, 30)], type=pa.timestamp("us", tz="UTC")),
+    }), path)
+    table = run_query("SELECT id, date_trunc('day', ts) AS d, hour(ts) AS h FROM t", [path], columns={"id", "ts"})
+    assert table.to_pylist() == [{"id": 1, "d": datetime.datetime(2024, 1, 1), "h": 23}]
+    zone = run_query("SELECT current_timezone() AS z")
+    assert zone.to_pylist() == [{"z": "UTC"}]
 
 
 def test_live_missing_footer_is_refused(tmp_path):

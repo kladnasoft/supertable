@@ -7,7 +7,7 @@ from supertable.config.settings import settings
 import re
 import json
 import fnmatch
-from typing import Any, Dict, List, Iterable, Optional
+from typing import Any, Dict, Iterator, List, Iterable, Optional
 from urllib.parse import urlparse
 from datetime import timedelta
 
@@ -18,7 +18,10 @@ from minio.commonconfig import CopySource
 from minio.deleteobjects import DeleteObject
 from minio.error import S3Error
 
-from supertable.storage.storage_interface import StorageInterface, StorageRangeReader, _logical_object_key, json_text
+from supertable.storage.storage_interface import (
+    WHOLE_PARQUET_BYTES, ProcessOwned, StorageInterface, StorageRangeReader, _give_own_pools, _put_in_tree,
+    _storage_prefix, json_text,
+)
 
 
 class MinioStorage(StorageInterface):
@@ -27,10 +30,13 @@ class MinioStorage(StorageInterface):
     Exposes endpoint/region/url_style/secure so upstream (DuckDB reader) can auto-configure.
     """
 
+    client = ProcessOwned()
+    parquet_size_hint = True
+
     def __init__(self, bucket_name: str, client: Minio, base_prefix: str = ""):
         self.bucket_name = bucket_name
         self.client = client
-        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
+        self.base_prefix = _storage_prefix(base_prefix)
         self.endpoint_url: Optional[str] = None
         self.region: Optional[str] = None
         self.url_style: str = "path"  # DuckDB: 'path' | 'vhost'
@@ -104,6 +110,16 @@ class MinioStorage(StorageInterface):
             )
         self.region = region
         return self._build_client(endpoint_url, access_key, secret_key, region)
+
+    def _connect_again(self) -> None:
+        """A client of this process, in a child forked after the storage was built."""
+        inherited = MinioStorage.client.inherited(self)
+        if self._endpoint and self._access_key and self._secret_key:
+            self.client = self._build_client(self._endpoint, self._access_key, self._secret_key, self.region)
+            return
+        if isinstance(inherited, Minio):
+            _give_own_pools(lambda: [inherited._http])
+        self.client = inherited
 
     @classmethod
     def from_env(cls) -> "MinioStorage":
@@ -298,17 +314,23 @@ class MinioStorage(StorageInterface):
             path = path + "/"
         for obj in self._list_objects(path, recursive=True):
             key = obj.object_name
+            if key.endswith("/"):
+                continue  # folder marker
             suffix = key[len(path):] if path else key
             parts = [p for p in suffix.split("/") if p]
-            if not parts:
-                continue
-            cursor = root
-            for i, part in enumerate(parts):
-                if i == len(parts) - 1:
-                    cursor[part] = None
-                else:
-                    cursor = cursor.setdefault(part, {})
+            if parts:
+                _put_in_tree(root, parts)
         return root
+
+    _has_key = _object_exists
+
+    def _list_keys(self, prefix: str) -> Iterator[str]:
+        for obj in self._list_objects(prefix, recursive=True):
+            yield obj.object_name
+
+    def _delete_key(self, key: str) -> bool:
+        self.client.remove_object(self.bucket_name, key)
+        return True
 
     # ---------- parquet ----------
 
@@ -326,9 +348,13 @@ class MinioStorage(StorageInterface):
             content_type="application/octet-stream",
         )
 
-    def read_parquet(self, path: str, columns: Optional[List[str]] = None) -> pa.Table:
+    def read_parquet(self, path: str, columns: Optional[List[str]] = None, size: int = 0) -> pa.Table:
         try:
-            with pq.ParquetFile(StorageRangeReader(self, path)) as parquet:
+            if not columns or 0 < size <= WHOLE_PARQUET_BYTES:
+                source = pa.BufferReader(self.read_bytes(path))
+            else:
+                source = StorageRangeReader(self, path, whole_up_to=WHOLE_PARQUET_BYTES)
+            with pq.ParquetFile(source, pre_buffer=True) as parquet:
                 proj = self._project_columns(parquet.schema_arrow.names, columns)
                 return parquet.read(columns=proj) if proj else parquet.read()
         except S3Error as e:

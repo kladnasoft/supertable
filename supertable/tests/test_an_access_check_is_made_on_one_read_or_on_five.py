@@ -430,9 +430,13 @@ def test_a_failed_read_says_nothing_of_the_lake_the_guard_reads_the_root_itself(
     assert doubles.calls == ONE_READ + ["RedisCatalog()", "get_root"]
 
 
+UNREAD_ROOT = ("Could not read from Redis whether this SuperTable is read-only. "
+               "Cannot write to this table. Retry the request.")
+
+
 @pytest.mark.parametrize("unbuildable,expected,calls", [
-    (redis.exceptions.ConnectionError("no sentinel answers"), ("returned", None),
-     ["RedisCatalog()", "RedisCatalog()", "RoleManager()", "get_role_by_name"]),
+    (redis.exceptions.ConnectionError("no sentinel answers"),
+     ("raised", "ConnectionError", UNREAD_ROOT), ["RedisCatalog()", "RedisCatalog()"]),
     (ValueError("bad settings"),
      _refused("Cannot verify whether this SuperTable is read-only. Cannot write to this table."),
      ["RedisCatalog()", "RedisCatalog()"]),
@@ -451,11 +455,12 @@ def test_a_catalog_that_cannot_be_built_is_met_by_the_guard_as_it_was(unbuildabl
 # The five reads are what they were
 # ---------------------------------------------------------------------------
 
-def test_the_guard_passes_a_root_that_cannot_be_fetched_as_it_always_did():
+def test_the_guard_does_not_pass_a_root_that_cannot_be_fetched():
+    """It did, trusting that the role lookup would fail too: S-25."""
     doubles = _Doubles(root=redis.exceptions.TimeoutError("Timeout"), role=dict(WRITER))
 
-    assert doubles.check() == ("returned", None)
-    assert doubles.calls == FIVE_READS
+    assert doubles.check() == ("raised", "TimeoutError", UNREAD_ROOT)
+    assert doubles.calls == ["RedisCatalog()", "get_root"]
 
 
 def test_the_guard_refuses_a_root_that_cannot_be_parsed_as_it_always_did(caplog):
@@ -566,7 +571,8 @@ READERS = {
     "a filter that cannot be rendered": (
         {"role": "reader", "tables": {"orders": {"columns": ["*"], "filters": [
             {"region": {"operation": "DROP", "type": "value", "value": "x"}}]}}},
-        _refused("You don't have permission to read table 'orders'.")),
+        _refused("You don't have permission to read table 'orders'. The row filter of role 'analyst' cannot be "
+                 "applied; an administrator has to save the role with a valid one.")),
     "a writer of the table": ({"role": "writer", "tables": {"orders": {"columns": ["id"]}}}, ONE_VIEW),
     "an admin of nothing": ({"role": "admin", "tables": {}}, ("returned", {})),
     "a superadmin": ({"role": "superadmin", "tables": EVERYTHING}, ("returned", {})),

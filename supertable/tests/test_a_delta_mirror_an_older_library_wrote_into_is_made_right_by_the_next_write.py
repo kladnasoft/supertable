@@ -27,7 +27,7 @@ mirror got
 
 The record now says which snapshot it was written for.  A write that does not
 follow it lists the log: commits the record does not know begin the mirror
-anew, and the copies are set against what the newest commit names.
+anew above them, and the copies are set against what the newest commit names.
 
 Held here on ``write_delta_table`` with real files on a local disk.  The older
 library's step is ``older_write`` below, written out from that library's
@@ -263,7 +263,10 @@ def test_the_write_after_an_older_librarys_leaves_the_mirror_with_the_tables_row
     table, _names, live = played
 
     commits = table.commits()
-    assert commits == list(range(len(commits))), "a reader refuses a log with a commit missing"
+    # A log begins at commit 0, or at a checkpoint.
+    assert commits == list(range(commits[0], commits[0] + len(commits))), "a reader refuses a log with a commit missing"
+    assert commits[0] == 0 or os.path.exists(os.path.join(
+        table.delta_dir, "_delta_log", f"{commits[0]:020d}.checkpoint.parquet"))
     copies = sorted(os.listdir(os.path.join(table.delta_dir, "files")))
     assert [path for path in table.named() if path[len("files/"):] not in copies] == [], (
         "the log names a copy that is not in the mirror")
@@ -296,7 +299,7 @@ def test_the_write_after_that_one_follows_the_record_and_lists_nothing(played, m
     table.this_tree(snapshot + 1, *names, "e")
 
     assert listed == []
-    assert table.commits() == commits + [len(commits)] and table.keys() == live + [8]
+    assert table.commits() == commits + [commits[-1] + 1] and table.keys() == live + [8]
 
 
 def test_the_older_librarys_step_leaves_the_record_as_it_was(table):

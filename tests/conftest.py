@@ -51,6 +51,19 @@ def pytest_addoption(parser):
     )
 
 
+@pytest.fixture
+def every_frame_is_taken_as_it_is():
+    """Write files of several types into one table, as every release before
+    the writer compared types did (``supertable/column_types.py``).  Tables
+    that hold such files stay, and are read, merged and written to."""
+    from supertable.config.settings import settings
+
+    before = settings.SUPERTABLE_WRITE_TYPE_CHECK_ENABLED
+    object.__setattr__(settings, "SUPERTABLE_WRITE_TYPE_CHECK_ENABLED", False)
+    yield
+    object.__setattr__(settings, "SUPERTABLE_WRITE_TYPE_CHECK_ENABLED", before)
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "golden: characterization test sealed by a golden artifact")
     config.addinivalue_line("markers", "spark: cross-engine test requiring Spark")

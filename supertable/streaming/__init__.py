@@ -22,6 +22,7 @@ from supertable.streaming.jobs import (
 )
 from supertable.streaming.runner import (
     Cancelled,
+    JobIncomplete,
     ack,
     iter_job_batches,
     run_job,
@@ -30,5 +31,5 @@ from supertable.streaming.runner import (
 
 __all__ = [
     "ChunkRef", "JobRecord", "JobState", "JobStore", "chunk_prefix",
-    "Cancelled", "ack", "iter_job_batches", "run_job", "submit_and_run",
+    "Cancelled", "JobIncomplete", "ack", "iter_job_batches", "run_job", "submit_and_run",
 ]

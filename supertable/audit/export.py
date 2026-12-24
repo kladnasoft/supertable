@@ -22,6 +22,37 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+# Most events one query of an export returns.
+EXPORT_LIMIT = 50_000
+
+
+class AuditExportIncomplete(RuntimeError):
+    """The export was refused because it would not hold every event."""
+
+
+def _all_events(organization: str, what: str, limit: int, **query: Any) -> List[Dict[str, Any]]:
+    """Every event of the query, from both tiers, or an error: an evidence
+    file does not show that something is missing from it."""
+    from supertable.audit.reader import query_audit_log
+
+    # One more than allowed, to tell "exactly the limit" from "cut at it".
+    events = query_audit_log(organization, limit=limit + 1, source="all", **query)
+    reasons = list(getattr(events, "reasons", ()))
+    if len(events) > limit:
+        reasons = [f"it holds more than {limit} events"]
+    if not reasons:
+        return list(events)
+
+    message = (
+        f"The {what} of {organization} would be incomplete: {'; '.join(reasons)}. "
+        "Export a shorter period or pass a higher limit."
+    )
+    from supertable.config.settings import settings
+    if not settings.SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE:
+        raise AuditExportIncomplete(message)
+    logger.error("[audit-export] %s", message)
+    return list(events)[:limit]
+
 
 def export_events(
     events: List[Dict[str, Any]],
@@ -72,13 +103,18 @@ def export_dora_incident_report(
     start_ms: int,
     end_ms: int,
     output_format: str = "json",
+    limit: int = EXPORT_LIMIT,
 ) -> bytes:
     """Export audit events for a specific time window in DORA-aligned format.
 
+    Raises :class:`AuditExportIncomplete` when the window holds more than
+    *limit* events.
+
     TODO Phase 7: align with RTS/ITS templates (Regulation 2024/1772).
     """
-    from supertable.audit.reader import query_audit_log
-    events = query_audit_log(organization, start_ms=start_ms, end_ms=end_ms, limit=50000)
+    events = _all_events(
+        organization, "DORA incident report", limit, start_ms=start_ms, end_ms=end_ms,
+    )
     return export_events(events, output_format)
 
 
@@ -88,6 +124,7 @@ def export_soc2_evidence(
     period_start_ms: int,
     period_end_ms: int,
     output_format: str = "json",
+    limit: int = EXPORT_LIMIT,
 ) -> bytes:
     """Export audit events relevant to a specific SOC 2 criterion.
 
@@ -96,6 +133,9 @@ def export_soc2_evidence(
 
     Supported criteria: CC6.1, CC6.2, CC6.3, CC7.1, CC7.2, CC7.3,
     CC8.1, PI1.3, A1.2.
+
+    Raises :class:`AuditExportIncomplete` when a category (or an action, where
+    the criterion names actions) has more than *limit* events in the period.
     """
     # Map SOC 2 criteria to (category, [actions]) tuples.
     # None category means "all categories" for that criterion.
@@ -163,19 +203,18 @@ def export_soc2_evidence(
         categories = {category_filter}
     actions = set(spec.get("actions", [])) or {None}
 
-    from supertable.audit.reader import query_audit_log
-
     events: List[Dict[str, Any]] = []
     seen_ids: set = set()
     for category in categories:
         for action in actions:
-            matches = query_audit_log(
+            matches = _all_events(
                 organization,
+                f"SOC 2 evidence for {criteria}",
+                limit,
                 start_ms=period_start_ms,
                 end_ms=period_end_ms,
                 category=category,
                 action=action,
-                limit=50000,
             )
             for event in matches:
                 event_id = event.get("event_id", "")

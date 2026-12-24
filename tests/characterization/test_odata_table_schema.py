@@ -13,18 +13,24 @@ three rows live.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import os
 
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
 
 from supertable import meta_reader as meta_reader_module
 from supertable.data_reader import DataReader, Status
 from supertable.data_writer import DataWriter
 from supertable.meta_reader import MetaReader
+from supertable.odata import row_identity
+from supertable.odata.row_identity import count_rows_without_id, verify_stable_identity
 from supertable.rbac.role_manager import RoleManager
 from supertable.redis_catalog import RedisCatalog
 from supertable.redis_keys import meta_leaf, rbac_role_doc
+from supertable.storage.local_storage import LocalStorage
 from supertable.super_table import SuperTable
 
 ORG = "kladna-soft"
@@ -230,3 +236,136 @@ def test_the_role_is_resolved_once_per_reader(reader, monkeypatch):
     assert len(calls) == 1
     assert MetaReader(SUPER, ORG).get_odata_table_schema("lines", ROLE)
     assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Rows without a row id
+# ---------------------------------------------------------------------------
+
+def _append(*ids):
+    DataWriter(super_name=SUPER, organization=ORG).write(
+        role_name=ROLE, simple_name="orders", overwrite_columns=[],
+        data=pl.DataFrame({"id": list(ids), "name": ["n"] * len(ids), "secret": list(ids)}))
+
+
+def _say_nothing_of_ids():
+    """The entries as an older release wrote them."""
+    _republish(resources=[{key: value for key, value in resource.items() if key != "without_row_id"}
+                          for resource in _leaf()["payload"]["resources"]])
+
+
+def _take_the_ids_out_of(path):
+    pq.write_table(pq.ParquetFile(path).read().drop_columns(["__rowid__"]), path)
+
+
+@pytest.fixture
+def before_row_ids(reader):
+    """The table with one file of three rows, as a release before 2.3.0 left
+    it: no row id, no watermark."""
+    writer = DataWriter(super_name=SUPER, organization=ORG)
+    writer.write(role_name=ROLE, simple_name="orders", overwrite_columns=[], delete_only=True,
+                 data=pl.DataFrame({"id": [0]}))
+    _append(1, 2, 3)
+    resource, = _leaf()["payload"]["resources"]
+    _take_the_ids_out_of(resource["file"])
+    resource["file_size"] = os.path.getsize(resource["file"])
+    schema = {name: kind for name, kind in _leaf()["payload"]["schema"].items() if name != "__rowid__"}
+    _republish(resources=[resource], schema=schema, rowid_high_watermark=None)
+    _say_nothing_of_ids()
+    return reader
+
+
+@pytest.fixture
+def footers(monkeypatch):
+    """The data files whose footer was asked for."""
+    monkeypatch.setattr(row_identity, "_COUNTED", type(row_identity._COUNTED)())
+    asked, read = [], LocalStorage.read_parquet_metadata
+    monkeypatch.setattr(LocalStorage, "read_parquet_metadata",
+                        lambda self, path: (asked.append(path), read(self, path))[1])
+    return asked
+
+
+@pytest.mark.parametrize("by", ["this release", "an older release"])
+def test_a_table_with_rows_from_before_row_ids_is_not_keyed(before_row_ids, by):
+    """An append records a watermark that is no lower than the live rows, and
+    the three older rows then passed for rows with a key. A client that pages
+    by the key never got them."""
+    _append(4, 5)
+    if by == "an older release":
+        _say_nothing_of_ids()
+    payload = _leaf()["payload"]
+    assert payload["rowid_high_watermark"] >= 5 and "__rowid__" in payload["schema"]
+
+    assert before_row_ids.get_odata_table_schema("orders", ROLE) is None
+    verdict = verify_stable_identity(payload, count_rows_without_id(payload, LocalStorage()))
+    assert not verdict and "3 rows have no row id" in verdict.reason
+
+
+def test_a_setting_keys_such_a_table_as_before(before_row_ids, footers, monkeypatch):
+    _append(4, 5)
+    _say_nothing_of_ids()
+    monkeypatch.setattr(row_identity, "settings", dataclasses.replace(
+        row_identity.settings, SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID=True))
+    assert before_row_ids.get_odata_table_schema("orders", ROLE)
+    assert footers == []
+
+
+def test_a_compaction_gives_no_row_an_id(before_row_ids):
+    _append(4, 5)
+    DataWriter(super_name=SUPER, organization=ORG).compact(role_name=ROLE, simple_name="orders")
+    payload = _leaf()["payload"]
+    assert [resource["without_row_id"] for resource in payload["resources"]] == [3]
+    assert before_row_ids.get_odata_table_schema("orders", ROLE) is None
+    assert "3 rows have no row id" in verify_stable_identity(payload).reason
+
+
+def test_the_table_is_keyed_once_it_is_written_again(before_row_ids):
+    """What the verdict and ``RowsWithoutRowIdError`` advise."""
+    rows, _, _ = DataReader(SUPER, ORG, "SELECT id, name, secret FROM orders").execute(role_name=ROLE)
+    writer = DataWriter(super_name=SUPER, organization=ORG)
+    writer.write(role_name=ROLE, simple_name="orders", overwrite_columns=[], delete_only=True,
+                 data=pl.DataFrame({"id": [0]}))
+    writer.write(role_name=ROLE, simple_name="orders", overwrite_columns=[], data=pl.DataFrame(rows))
+    assert before_row_ids.get_odata_table_schema("orders", ROLE) == [
+        {"id": "Int64", "name": "String", "secret": "Int64"}]
+
+
+def test_a_table_of_this_release_is_keyed_without_a_look_into_its_files(reader, footers):
+    assert {resource["without_row_id"] for resource in _leaf()["payload"]["resources"]} == {0}
+    assert reader.get_odata_table_schema("orders", ROLE)
+    assert footers == []
+
+
+def test_the_files_of_an_older_release_are_asked_once(reader, footers):
+    _say_nothing_of_ids()
+    older = [resource["file"] for resource in _leaf()["payload"]["resources"]]
+    assert not verify_stable_identity(_leaf()["payload"]), "the entries prove nothing"
+    for _ in range(2):
+        assert MetaReader(SUPER, ORG).get_odata_table_schema("orders", ROLE)
+    assert sorted(footers) == sorted(older)
+
+    _append(9)
+    assert reader.get_odata_table_schema("orders", ROLE)
+    assert sorted(footers) == sorted(older)
+
+
+def test_a_file_that_cannot_be_asked_leaves_the_table_out_until_it_can(reader, footers, caplog):
+    _say_nothing_of_ids()
+    path = _leaf()["payload"]["resources"][0]["file"]
+    os.rename(path, path + ".away")
+    assert reader.get_odata_table_schema("orders", ROLE) is None
+    assert path in caplog.text
+    os.rename(path + ".away", path)
+    assert reader.get_odata_table_schema("orders", ROLE)
+
+
+@pytest.mark.parametrize("without", [0, 2])
+def test_a_footer_without_statistics_is_not_taken_for_an_answer(reader, footers, without):
+    resource = _leaf()["payload"]["resources"][0]
+    table = pq.ParquetFile(resource["file"]).read()
+    ids = [None] * without + table["__rowid__"].to_pylist()[without:]
+    position = table.schema.get_field_index("__rowid__")
+    pq.write_table(table.set_column(position, table.schema.field(position), [ids]),
+                   resource["file"], write_statistics=False)
+    _say_nothing_of_ids()
+    assert bool(reader.get_odata_table_schema("orders", ROLE)) is (without == 0)

@@ -216,9 +216,11 @@ def _restrict_read_access_as_it_was(
                     f"Role '{role_name}' has an unusable row filter on "
                     f"'{td.simple_name}': {exc}"
                 )
+                # (The second sentence is newer than the rest of this copy.)
                 raise PermissionError(
                     f"You don't have permission to read table "
-                    f"'{td.simple_name}'."
+                    f"'{td.simple_name}'. The row filter of role '{role_name}' cannot be "
+                    f"applied; an administrator has to save the role with a valid one."
                 ) from exc
 
             generated = fb.filter_query

@@ -510,13 +510,14 @@ class TestARedisErrorIsNotAnAbsentTable:
         with pytest.raises(type(error)):
             _bare_catalog(client).get_leaf_items(ORG, LAKE, ["orders"])
 
-    def test_the_scan_still_reads_the_same_failure_as_no_tables(self):
-        """Unchanged, and the reason the two differ is in ``get_leaf_items``."""
+    def test_the_scan_no_longer_reads_the_same_failure_as_no_tables(self):
+        """It did, and a backup of the listed tables left them out (D-05)."""
         client = MagicMock(name="redis")
         client.get.return_value = None
         client.scan.return_value = (0, [RK.meta_leaf(ORG, LAKE, "orders")])
         client.pipeline.return_value = _pipeline_that(fails=True)
-        assert list(_bare_catalog(client).scan_leaf_items(ORG, LAKE)) == []
+        with pytest.raises(redis.RedisError):
+            list(_bare_catalog(client).scan_leaf_items(ORG, LAKE))
 
     def test_a_healthy_redis_still_reports_absence(self):
         client = MagicMock(name="redis")

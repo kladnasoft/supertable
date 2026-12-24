@@ -2,6 +2,7 @@
 
 import pytest
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from supertable.storage.local_storage import LocalStorage
 from supertable.storage.storage_interface import StorageInterface
@@ -109,6 +110,48 @@ def test_object_prefix_confusion_and_valid_logical_keys():
         with pytest.raises(ValueError):
             storage.list_files(key)
     assert storage.keys() == ["lake/lake-other/data.parquet", "lake/tables/t/data.parquet"]
+
+
+def _with_prefix(backend, prefix):
+    if backend is AzureBlobStorage:
+        return AzureBlobStorage("bucket", MagicMock(), base_prefix=prefix)
+    if backend is MinioStorage:
+        return MinioStorage("bucket", MagicMock(), base_prefix=prefix)
+    client = MagicMock(meta=SimpleNamespace(endpoint_url="http://127.0.0.1:1"))
+    return backend("bucket", client=client, base_prefix=prefix)
+
+
+OBJECT_STORES = [S3Storage, MinioStorage, AzureBlobStorage, GCSStorage]
+
+
+@pytest.mark.parametrize("backend", OBJECT_STORES)
+@pytest.mark.parametrize("prefix, base", [
+    ("/tenant9", "tenant9"), ("/tenant9/", "tenant9"), ("tenant9/", "tenant9"), ("tenant9", "tenant9"),
+    ("/a/b/", "a/b"), ("/", ""), ("", ""), (None, ""),
+])
+def test_slashes_around_the_prefix_are_taken_off_as_they_always_were(backend, prefix, base):
+    storage = _with_prefix(backend, prefix)
+    assert storage.base_prefix == base
+    assert storage._with_base("org/a") == (f"{base}/org/a" if base else "org/a")
+
+
+@pytest.mark.parametrize("backend", OBJECT_STORES)
+@pytest.mark.parametrize("prefix, normalized", [
+    ("ten//ant", "ten/ant"), ("./tenant9", "tenant9"), ("/a/./b", "a/b"), ("tenant9/.", "tenant9"),
+])
+def test_a_prefix_that_would_come_to_name_another_place_is_refused(backend, prefix, normalized):
+    """3.5.8 stored under these letter by letter: normalized without a word,
+    the lake was looked for elsewhere and found empty."""
+    with pytest.raises(ValueError, match="SUPERTABLE_PREFIX") as refused:
+        _with_prefix(backend, prefix)
+    assert repr(normalized) in str(refused.value) and repr(prefix) in str(refused.value)
+
+
+@pytest.mark.parametrize("backend", OBJECT_STORES)
+@pytest.mark.parametrize("prefix", ["../lake", "/lake/../other", "s3://bucket/lake", "C:\\lake"])
+def test_a_prefix_outside_the_bucket_is_still_refused(backend, prefix):
+    with pytest.raises(ValueError, match="SUPERTABLE_PREFIX"):
+        _with_prefix(backend, prefix)
 
 
 def test_storage_interface_exposes_one_shared_policy():

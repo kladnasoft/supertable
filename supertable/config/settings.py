@@ -89,7 +89,7 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def _env_bool(name: str, default: bool) -> bool:
+def _env_bool(name: str, default: Optional[bool]) -> Optional[bool]:
     raw = (os.getenv(name) or "").strip().lower()
     if not raw:
         return default
@@ -98,6 +98,11 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw in _FALSY:
         return False
     return default
+
+
+def endpoint_uses_tls(endpoint: str) -> bool:
+    """What the storage client does with ``STORAGE_ENDPOINT_URL``: TLS, unless it says http://."""
+    return not (endpoint or "").strip().lower().startswith("http://")
 
 
 def _env_float_optional(name: str) -> Optional[float]:
@@ -160,7 +165,12 @@ class Settings:
     STORAGE_SECRET_KEY: str = ""                 # STORAGE_SECRET_KEY
     STORAGE_SESSION_TOKEN: str = ""              # STORAGE_SESSION_TOKEN
     STORAGE_FORCE_PATH_STYLE: bool = True        # STORAGE_FORCE_PATH_STYLE  (unified: True)
-    STORAGE_USE_SSL: bool = False                # STORAGE_USE_SSL
+    # Whether DuckDB reads the store over TLS.  Unset, it goes by the scheme of
+    # STORAGE_ENDPOINT_URL, as the library's own client does: http:// is read
+    # in clear, https:// and no endpoint at all (AWS) over TLS.  A value set
+    # here wins over the endpoint, and false on an https store sends the
+    # session token and the data in clear.
+    STORAGE_USE_SSL: Optional[bool] = None       # STORAGE_USE_SSL
 
     # ── Storage — Azure ──────────────────────────────────────────────
     AZURE_STORAGE_ACCOUNT: str = ""              # AZURE_STORAGE_ACCOUNT
@@ -246,6 +256,23 @@ class Settings:
     # files as they are, as they were before: fast, and they show every
     # deleted and replaced row until a compaction drains the vector.
     SUPERTABLE_MIRROR_LIVE_ROWS: bool = True       # SUPERTABLE_MIRROR_LIVE_ROWS
+    # A Delta or an Iceberg table gives a column one type for all its files.
+    # Where the table's files differ in a way those formats cannot read (whole
+    # numbers in one file and doubles in another), the mirror's copies of the
+    # files that hold the narrower type are written with the wider one, when
+    # every value is held exactly.  That reads and writes those files, under
+    # the table's lock: this is how many bytes of them one mirror step may
+    # write again (a file counts as at least 1 MiB).  Above it, and with 0,
+    # the column is left out of that mirror, and the write's output status
+    # names it.
+    SUPERTABLE_MIRROR_CAST_MAX_BYTES: int = 268435456  # SUPERTABLE_MIRROR_CAST_MAX_BYTES
+    # What a write or a compaction does when its rows are committed and a
+    # mirror or the schema record could not be brought up to date.  Off (the
+    # default), it returns as usual and reports the failure in
+    # DataWriter.last_output_status, the log and the metric: a caller that
+    # catches an error and writes again would store the rows twice.  On, it
+    # raises SecondaryOutputError at its very end.
+    SUPERTABLE_RAISE_ON_OUTPUT_FAILURE: bool = False   # SUPERTABLE_RAISE_ON_OUTPUT_FAILURE
     # Deletion-vector (tombstone) table cache.  Each entry is a small
     # `DISTINCT __rowid__` table keyed by the stable tombstone path; the
     # tombstone view ANTI JOINs it instead of re-reading the parquet every
@@ -316,13 +343,38 @@ class Settings:
     # starts or ends.  The first database of the pool is never closed for
     # being idle.  <= 0: closed as soon as its last read closes.
     SUPERTABLE_DUCKDB_POOL_TTL_SEC: int = 300       # SUPERTABLE_DUCKDB_POOL_TTL_SEC
+    # Calls DuckDB can crash on, and this process with it, are refused before
+    # they run (utils/engine_hazards.py lists them).  True: they are admitted,
+    # as before this setting.
+    SUPERTABLE_DUCKDB_ALLOW_CRASHING_CALLS: bool = False  # SUPERTABLE_DUCKDB_ALLOW_CRASHING_CALLS
     SUPERTABLE_DEBUG_TIMINGS: bool = False          # SUPERTABLE_DEBUG_TIMINGS
+    # File of the certificate authorities (PEM) DuckDB trusts when it reads an
+    # https store, in place of the system's.  DuckDB looks at none of the
+    # variables the storage clients take theirs from.  Empty: the file those
+    # variables name, for the backend in use (AWS_CA_BUNDLE, else
+    # REQUESTS_CA_BUNDLE, for S3; SSL_CERT_FILE for MINIO), so that a store the
+    # library can write to can be read as well; none set, the system's.
+    SUPERTABLE_DUCKDB_CA_CERT_FILE: str = ""        # SUPERTABLE_DUCKDB_CA_CERT_FILE
+    # How DuckDB compares, joins, groups and sorts text in a query.  "nocase":
+    # without regard to case, so 'acme' = 'ACME'.  "binary": exactly, as keys
+    # are compared by writes and text is by Spark.  The row filters of roles
+    # and shares are applied exactly under either.
+    SUPERTABLE_DUCKDB_TEXT_COLLATION: str = "nocase"  # SUPERTABLE_DUCKDB_TEXT_COLLATION (nocase | binary)
 
     # ── Engine Routing / Executor ────────────────────────────────────
     SUPERTABLE_ENGINE_LITE_MAX_BYTES: int = 100 * 1024 * 1024    # SUPERTABLE_ENGINE_LITE_MAX_BYTES (100 MB)
     SUPERTABLE_ENGINE_SPARK_MIN_BYTES: int = 0  # fallback only; 0 = active fleet's min_bytes drives Spark routing
     SUPERTABLE_ENGINE_FRESHNESS_SEC: int = 300     # SUPERTABLE_ENGINE_FRESHNESS_SEC
     SUPERTABLE_DEFAULT_ENGINE: str = "AUTO"        # SUPERTABLE_DEFAULT_ENGINE
+    # A role's row filter with a part that is not understood is refused, when
+    # the role is saved and when it is read.  False: that part is left out, as
+    # in releases before this setting, and the role may see more rows than its
+    # filter says; each read says so in the log.
+    SUPERTABLE_RBAC_STRICT_FILTERS: bool = True    # SUPERTABLE_RBAC_STRICT_FILTERS
+    # A query that names a column its role may not see, without the table's
+    # name, is refused where another table of the query would answer the name.
+    # False: that table answers it, as in releases before this setting.
+    SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES: bool = True  # SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES
 
     # ── Spark Engine ─────────────────────────────────────────────────
     SUPERTABLE_SPARK_QUERY_TIMEOUT: int = 300      # SUPERTABLE_SPARK_QUERY_TIMEOUT
@@ -334,6 +386,20 @@ class Settings:
     # Spark scans presigned http(s):// URLs minted per request (use when the
     # cluster cannot reach the object store with its own credentials).
     SUPERTABLE_SPARK_PRESIGNED: bool = False       # SUPERTABLE_SPARK_PRESIGNED
+    # AUTO asks a cluster for one answer before it sends a read there. How long
+    # it waits for it, and how long a cluster that gave none is not asked again.
+    SUPERTABLE_SPARK_PROBE_TIMEOUT: int = 5        # SUPERTABLE_SPARK_PROBE_TIMEOUT
+    SUPERTABLE_SPARK_PROBE_RETRY_SEC: int = 30     # SUPERTABLE_SPARK_PROBE_RETRY_SEC
+    # A session kept for the next read of the same snapshot is dropped after
+    # this many seconds without use; 0 keeps none.
+    SUPERTABLE_SPARK_SESSION_IDLE_SEC: int = 180   # SUPERTABLE_SPARK_SESSION_IDLE_SEC
+    # Spark is sent only the SQL that was proven to answer there as it does on
+    # DuckDB (engine/spark_proven_sql.py). False sends it everything, and
+    # accepts other answers.
+    SUPERTABLE_SPARK_PROVEN_SQL_ONLY: bool = True  # SUPERTABLE_SPARK_PROVEN_SQL_ONLY
+    # Open each session with the s3_* options of the cluster's registration.
+    # False: the server reads with its own configuration, as it always did.
+    SUPERTABLE_SPARK_SEND_S3_OPTIONS: bool = False  # SUPERTABLE_SPARK_SEND_S3_OPTIONS
 
     # ── Redis ────────────────────────────────────────────────────────
     SUPERTABLE_REDIS_URL: str = ""               # SUPERTABLE_REDIS_URL
@@ -350,6 +416,11 @@ class Settings:
     SUPERTABLE_REDIS_SENTINEL_PASSWORD: str = ""  # SUPERTABLE_REDIS_SENTINEL_PASSWORD
     SUPERTABLE_REDIS_SENTINEL_STRICT: str = ""    # SUPERTABLE_REDIS_SENTINEL_STRICT
     SUPERTABLE_REFLECTION_REDIS_URL: str = ""     # SUPERTABLE_REFLECTION_REDIS_URL
+    # How many replicas have to hold a commit before the write returns, and how
+    # long to wait for them.  0 → no wait: a write is done when the master has
+    # it, and is lost if the master is before a replica got it.
+    SUPERTABLE_REDIS_WAIT_REPLICAS: int = 0       # SUPERTABLE_REDIS_WAIT_REPLICAS
+    SUPERTABLE_REDIS_WAIT_REPLICAS_TIMEOUT_MS: int = 1000  # SUPERTABLE_REDIS_WAIT_REPLICAS_TIMEOUT_MS
 
     # ── API Server ───────────────────────────────────────────────────
     SUPERTABLE_API_HOST: str = ""                # SUPERTABLE_API_HOST  (falls back to SUPERTABLE_HOST)
@@ -400,6 +471,9 @@ class Settings:
     SUPERTABLE_ODATA_BASE_URL: str = "/api/v1/reflection"  # SUPERTABLE_ODATA_BASE_URL
     SUPERTABLE_ODATA_HOST: str = "0.0.0.0"               # SUPERTABLE_ODATA_HOST
     SUPERTABLE_ODATA_PORT: int = 8052                     # SUPERTABLE_ODATA_PORT
+    # Whether a table with rows that have no row id (from before row ids
+    # existed) is keyed for OData all the same. Its feed leaves those rows out.
+    SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID: bool = False
     SUPERTABLE_REFLECTION_STATE_DIR: str = "/tmp/supertable_reflection"  # SUPERTABLE_REFLECTION_STATE_DIR
     TEMPLATES_DIR: str = ""                      # TEMPLATES_DIR
 
@@ -448,6 +522,14 @@ class Settings:
     # after another.
     SUPERTABLE_WRITE_READ_AHEAD_THREADS: int = 0   # SUPERTABLE_WRITE_READ_AHEAD_THREADS
 
+    # A delete keyed on a column no file of the table has (a misspelt name),
+    # and an upsert whose NULL key in such a column would replace rows it
+    # does not name, are refused, and so is a delete whose newer_than column
+    # no file has.  Off, they go through as in 3.5.8, with a warning in the
+    # log: such a key matches no row, and without the version column the rows
+    # the keys name are deleted.
+    SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS: bool = True   # SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS
+
     # Max number of tables whose *latest* tombstone (deletion-vector) artifact is
     # held in the in-process tombstone cache (one DataFrame per table; older
     # versions are always read fresh and never cached).  Mirrors the stats cache
@@ -492,6 +574,10 @@ class Settings:
     SUPERTABLE_STREAM_JOB_TTL_SEC: int = 3600
     # Worker threads and at most sixteen admitted running/queued background jobs.
     SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS: int = 4
+    # Whether iter_job_batches ends without an error on a job that was
+    # cancelled, ran out of time or lost its record, after the part it wrote.
+    # A caller can also ask for that itself, with allow_partial=True.
+    SUPERTABLE_STREAM_ALLOW_PARTIAL: bool = False
     SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES: int = 64   # SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES
 
     # Read-path file pruning: when True the estimator uses the stats artifact to
@@ -515,6 +601,14 @@ class Settings:
     # are the same either way. Set False to hand files over as listed.
     SUPERTABLE_READ_FILE_ORDER_ENABLED: bool = True
 
+    # A write compares its columns' types with the types the table's files
+    # hold: a column is stored in the table's type where every value fits it
+    # exactly, and the write is refused where the column could not be read
+    # exactly beside the stored ones (supertable/column_types.py). Set False
+    # to take every frame as it comes, as releases before this did: values
+    # can then be read rounded, as text, or not at all.
+    SUPERTABLE_WRITE_TYPE_CHECK_ENABLED: bool = True
+
     # ── Audit ────────────────────────────────────────────────────────
     # Audit is OFF by default.  Enable per-organization in the WebUI
     # /ui/audit → Compliance tab (persisted at supertable:{org}:system:audit:config),
@@ -534,10 +628,12 @@ class Settings:
     SUPERTABLE_AUDIT_PROOF_KEY: str = ""                     # SUPERTABLE_AUDIT_PROOF_KEY (separate HMAC key)
     SUPERTABLE_AUDIT_SIEM_ENABLED: bool = True               # SUPERTABLE_AUDIT_SIEM_ENABLED
     SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS: int = 10            # SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS
+    SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE: bool = False   # SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE
 
     # ── Data Sharing ────────────────────────────────────────────────
     SUPERTABLE_SHARE_PRESIGN_TTL: int = 14400                # SUPERTABLE_SHARE_PRESIGN_TTL (seconds, default 4h)
     SUPERTABLE_SHARE_REFRESH_BUFFER: int = 600               # SUPERTABLE_SHARE_REFRESH_BUFFER (seconds, refresh 10min before expiry)
+    SUPERTABLE_LINKED_SHARE_WRITES: bool = False             # SUPERTABLE_LINKED_SHARE_WRITES (write, compact, mirror and export a linked share)
 
 
     # ── Convenience properties ───────────────────────────────────────
@@ -651,7 +747,7 @@ def _build_settings() -> Settings:
         STORAGE_SECRET_KEY=_env_str("STORAGE_SECRET_KEY"),
         STORAGE_SESSION_TOKEN=_env_str("STORAGE_SESSION_TOKEN"),
         STORAGE_FORCE_PATH_STYLE=_env_bool("STORAGE_FORCE_PATH_STYLE", True),
-        STORAGE_USE_SSL=_env_bool("STORAGE_USE_SSL", False),
+        STORAGE_USE_SSL=_env_bool("STORAGE_USE_SSL", None),
 
         # ── Storage — Azure ──────────────────────────────────────────
         AZURE_STORAGE_ACCOUNT=_env_str("AZURE_STORAGE_ACCOUNT"),
@@ -686,6 +782,8 @@ def _build_settings() -> Settings:
         SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES=_env_str("SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES"),
         SUPERTABLE_DUCKDB_WRITE_PROBE=_env_bool("SUPERTABLE_DUCKDB_WRITE_PROBE", False),
         SUPERTABLE_MIRROR_LIVE_ROWS=_env_bool("SUPERTABLE_MIRROR_LIVE_ROWS", True),
+        SUPERTABLE_MIRROR_CAST_MAX_BYTES=_env_int("SUPERTABLE_MIRROR_CAST_MAX_BYTES", 256 * 1024 * 1024),
+        SUPERTABLE_RAISE_ON_OUTPUT_FAILURE=_env_bool("SUPERTABLE_RAISE_ON_OUTPUT_FAILURE", False),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE=_env_int("SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE", 8),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC", 300),
         SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_INCREMENTAL=_env_bool(
@@ -697,19 +795,29 @@ def _build_settings() -> Settings:
         SUPERTABLE_DUCKDB_POOL_ENABLED=_env_bool("SUPERTABLE_DUCKDB_POOL_ENABLED", True),
         SUPERTABLE_DUCKDB_POOL_MAX=_env_int("SUPERTABLE_DUCKDB_POOL_MAX", 4),
         SUPERTABLE_DUCKDB_POOL_TTL_SEC=_env_int("SUPERTABLE_DUCKDB_POOL_TTL_SEC", 300),
+        SUPERTABLE_DUCKDB_ALLOW_CRASHING_CALLS=_env_bool("SUPERTABLE_DUCKDB_ALLOW_CRASHING_CALLS", False),
         SUPERTABLE_DEBUG_TIMINGS=_env_bool("SUPERTABLE_DEBUG_TIMINGS", False),
+        SUPERTABLE_DUCKDB_CA_CERT_FILE=_env_str("SUPERTABLE_DUCKDB_CA_CERT_FILE"),
+        SUPERTABLE_DUCKDB_TEXT_COLLATION=_env_str("SUPERTABLE_DUCKDB_TEXT_COLLATION", "nocase").lower(),
 
         # ── Engine Routing ───────────────────────────────────────────
         SUPERTABLE_ENGINE_LITE_MAX_BYTES=_env_int("SUPERTABLE_ENGINE_LITE_MAX_BYTES", 100 * 1024 * 1024),
         SUPERTABLE_ENGINE_SPARK_MIN_BYTES=_env_int("SUPERTABLE_ENGINE_SPARK_MIN_BYTES", 0),
         SUPERTABLE_ENGINE_FRESHNESS_SEC=_env_int("SUPERTABLE_ENGINE_FRESHNESS_SEC", 300),
         SUPERTABLE_DEFAULT_ENGINE=_env_str("SUPERTABLE_DEFAULT_ENGINE", "AUTO"),
+        SUPERTABLE_RBAC_STRICT_FILTERS=_env_bool("SUPERTABLE_RBAC_STRICT_FILTERS", True),
+        SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES=_env_bool("SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES", True),
 
         # ── Spark Engine ─────────────────────────────────────────────
         SUPERTABLE_SPARK_QUERY_TIMEOUT=_env_int("SUPERTABLE_SPARK_QUERY_TIMEOUT", 300),
         SUPERTABLE_SPARK_STATEMENT_TIMEOUT=_env_int("SUPERTABLE_SPARK_STATEMENT_TIMEOUT", 120),
         SUPERTABLE_SPARK_CONNECT_TIMEOUT=_env_int("SUPERTABLE_SPARK_CONNECT_TIMEOUT", 30),
         SUPERTABLE_SPARK_PRESIGNED=_env_bool("SUPERTABLE_SPARK_PRESIGNED", False),
+        SUPERTABLE_SPARK_PROBE_TIMEOUT=_env_int("SUPERTABLE_SPARK_PROBE_TIMEOUT", 5),
+        SUPERTABLE_SPARK_PROBE_RETRY_SEC=_env_int("SUPERTABLE_SPARK_PROBE_RETRY_SEC", 30),
+        SUPERTABLE_SPARK_SESSION_IDLE_SEC=_env_int("SUPERTABLE_SPARK_SESSION_IDLE_SEC", 180),
+        SUPERTABLE_SPARK_PROVEN_SQL_ONLY=_env_bool("SUPERTABLE_SPARK_PROVEN_SQL_ONLY", True),
+        SUPERTABLE_SPARK_SEND_S3_OPTIONS=_env_bool("SUPERTABLE_SPARK_SEND_S3_OPTIONS", False),
 
         # ── Redis ────────────────────────────────────────────────────
         SUPERTABLE_REDIS_URL=_env_str("SUPERTABLE_REDIS_URL"),
@@ -727,6 +835,8 @@ def _build_settings() -> Settings:
         SUPERTABLE_REDIS_SENTINEL_STRICT=_env_str("SUPERTABLE_REDIS_SENTINEL_STRICT"),
 
         SUPERTABLE_REFLECTION_REDIS_URL=_env_str("SUPERTABLE_REFLECTION_REDIS_URL"),
+        SUPERTABLE_REDIS_WAIT_REPLICAS=_env_int("SUPERTABLE_REDIS_WAIT_REPLICAS", 0),
+        SUPERTABLE_REDIS_WAIT_REPLICAS_TIMEOUT_MS=_env_int("SUPERTABLE_REDIS_WAIT_REPLICAS_TIMEOUT_MS", 1000),
 
         # ── API Server ───────────────────────────────────────────────
         SUPERTABLE_API_HOST=api_host,
@@ -777,6 +887,7 @@ def _build_settings() -> Settings:
         SUPERTABLE_ODATA_BASE_URL=_env_str("SUPERTABLE_ODATA_BASE_URL", "/api/v1/reflection"),
         SUPERTABLE_ODATA_HOST=_env_str("SUPERTABLE_ODATA_HOST") or "0.0.0.0",
         SUPERTABLE_ODATA_PORT=_env_int("SUPERTABLE_ODATA_PORT", 8052),
+        SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID=_env_bool("SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID", False),
         SUPERTABLE_REFLECTION_STATE_DIR=_env_str("SUPERTABLE_REFLECTION_STATE_DIR", "/tmp/supertable_reflection"),
         TEMPLATES_DIR=_env_str("TEMPLATES_DIR"),
 
@@ -804,6 +915,7 @@ def _build_settings() -> Settings:
         SUPERTABLE_STATS_CACHE_MAX_TABLES=_env_int("SUPERTABLE_STATS_CACHE_MAX_TABLES", 64),
         SUPERTABLE_KEY_VALUES_CACHE_MAX_BYTES=_env_int("SUPERTABLE_KEY_VALUES_CACHE_MAX_BYTES", 32 * 1024 * 1024),
         SUPERTABLE_WRITE_READ_AHEAD_THREADS=_env_read_ahead_threads(),
+        SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS=_env_bool("SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS", True),
         SUPERTABLE_TOMBSTONE_MAX_PARTS=_env_int("SUPERTABLE_TOMBSTONE_MAX_PARTS", 100),
         SUPERTABLE_STREAM_BATCH_ROWS=_env_int("SUPERTABLE_STREAM_BATCH_ROWS", 65_536),
         SUPERTABLE_STREAM_CHUNK_BYTES=_env_int("SUPERTABLE_STREAM_CHUNK_BYTES", 32 * 1024 * 1024),
@@ -812,10 +924,12 @@ def _build_settings() -> Settings:
         SUPERTABLE_STREAM_DEADLINE_SEC=_env_int("SUPERTABLE_STREAM_DEADLINE_SEC", 3600),
         SUPERTABLE_STREAM_JOB_TTL_SEC=_env_int("SUPERTABLE_STREAM_JOB_TTL_SEC", 3600),
         SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS=_env_int("SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS", 4),
+        SUPERTABLE_STREAM_ALLOW_PARTIAL=_env_bool("SUPERTABLE_STREAM_ALLOW_PARTIAL", False),
         SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES=_env_int("SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES", 64),
         SUPERTABLE_READ_PRUNING_ENABLED=_env_bool("SUPERTABLE_READ_PRUNING_ENABLED", True),
         SUPERTABLE_READ_PROJECTION_SIZING_ENABLED=_env_bool("SUPERTABLE_READ_PROJECTION_SIZING_ENABLED", True),
         SUPERTABLE_READ_FILE_ORDER_ENABLED=_env_bool("SUPERTABLE_READ_FILE_ORDER_ENABLED", True),
+        SUPERTABLE_WRITE_TYPE_CHECK_ENABLED=_env_bool("SUPERTABLE_WRITE_TYPE_CHECK_ENABLED", True),
 
         # ── Audit ────────────────────────────────────────────────────
         SUPERTABLE_AUDIT_ENABLED=_env_bool("SUPERTABLE_AUDIT_ENABLED", False),
@@ -833,9 +947,11 @@ def _build_settings() -> Settings:
         SUPERTABLE_AUDIT_PROOF_KEY=_env_str("SUPERTABLE_AUDIT_PROOF_KEY"),
         SUPERTABLE_AUDIT_SIEM_ENABLED=_env_bool("SUPERTABLE_AUDIT_SIEM_ENABLED", True),
         SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS=_env_int("SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS", 10),
+        SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE=_env_bool("SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE", False),
         # Data Sharing
         SUPERTABLE_SHARE_PRESIGN_TTL=_env_int("SUPERTABLE_SHARE_PRESIGN_TTL", 14400),
         SUPERTABLE_SHARE_REFRESH_BUFFER=_env_int("SUPERTABLE_SHARE_REFRESH_BUFFER", 600),
+        SUPERTABLE_LINKED_SHARE_WRITES=_env_bool("SUPERTABLE_LINKED_SHARE_WRITES", False),
     )
 
 

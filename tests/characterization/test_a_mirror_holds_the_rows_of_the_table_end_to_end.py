@@ -313,11 +313,10 @@ def test_a_mirror_that_cannot_be_made_stays_as_it_was_and_the_write_is_in(lake, 
     def unreadable(*args, **kwargs):
         raise OSError("the vector cannot be read")
     monkeypatch.setattr(mirror_formats, "live_snapshot", unreadable)
-    from supertable.errors import CommitOutcome, SecondaryOutputError
-    with pytest.raises(SecondaryOutputError) as raised:
-        lake.write({"k": [1]}, keys=["k"], delete_only=True)
+    lake.write({"k": [1]}, keys=["k"], delete_only=True)
 
-    assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
+    status = lake.writer.last_output_status
+    assert (status["native"], status["secondary"]) == ("published", "failed")
     assert lake.table() == [(2, "b")], "the primary write is in"
     assert lake.parquet_mirror() == before, "and the mirror is the one before it, not one with the deleted row"
     monkeypatch.undo()

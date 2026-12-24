@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from supertable import redis_keys as RK
 
@@ -70,35 +70,46 @@ def _parse_partition_date(partition_path: str) -> Optional[datetime]:
 # Legal hold — query
 # ---------------------------------------------------------------------------
 
+def _legal_hold(organization: str) -> Tuple[bool, str]:
+    """Whether a legal hold counts as active, and why it does."""
+    try:
+        from supertable.audit.writer_redis import audit_redis
+        val = audit_redis().get(_legal_hold_key(organization))
+        if val is not None:
+            decoded = val if isinstance(val, str) else val.decode("utf-8")
+            # Anything but a clear "no" is a hold.
+            if decoded.strip().lower() in ("0", "false", "no", "off"):
+                return False, ""
+            return True, "legal hold"
+    except Exception as e:
+        # The hold may be set and nobody can say so: the settings only hold
+        # the state before set_legal_hold() was ever called.
+        logger.error(
+            "[audit-retention] The legal hold of %s cannot be looked up, so it counts as active: %s",
+            organization, e,
+        )
+        return True, "legal hold unknown"
+
+    # Redis answered that no override exists.
+    try:
+        from supertable.config.settings import settings
+        return (True, "legal hold") if settings.SUPERTABLE_AUDIT_LEGAL_HOLD else (False, "")
+    except Exception:
+        return True, "legal hold unknown"
+
+
 def is_legal_hold_active(organization: str) -> bool:
     """Check whether legal hold is active for this organization.
 
     Resolution order:
       1. Redis runtime override (set by ``set_legal_hold()``)
-      2. Settings default (``SUPERTABLE_AUDIT_LEGAL_HOLD``)
+      2. Settings default (``SUPERTABLE_AUDIT_LEGAL_HOLD``), only when Redis
+         answered that there is no override
 
-    Fail-safe: if both lookups fail, returns True (hold active) so
+    Fail-safe: if either lookup fails, returns True (hold active) so
     that data is never accidentally deleted.
     """
-    # Try Redis first (runtime override)
-    try:
-        from supertable.redis_infra import redis_client
-        val = redis_client.get(_legal_hold_key(organization))
-        if val is not None:
-            decoded = val if isinstance(val, str) else val.decode("utf-8")
-            return decoded.lower() in ("1", "true", "yes")
-    except Exception as e:
-        logger.debug("[audit-retention] Redis legal_hold lookup failed: %s", e)
-
-    # Fall back to settings default
-    try:
-        from supertable.config.settings import settings
-        return bool(settings.SUPERTABLE_AUDIT_LEGAL_HOLD)
-    except Exception:
-        pass
-
-    # Fail-safe: if we cannot determine, treat as hold active (never delete)
-    return True
+    return _legal_hold(organization)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -124,8 +135,8 @@ def set_legal_hold(enabled: bool, organization: str = "") -> Dict[str, Any]:
 
     # Persist to Redis
     try:
-        from supertable.redis_infra import redis_client
-        redis_client.set(_legal_hold_key(organization), "1" if enabled else "0")
+        from supertable.audit.writer_redis import audit_redis
+        audit_redis().set(_legal_hold_key(organization), "1" if enabled else "0")
     except Exception as e:
         logger.error("[audit-retention] Failed to persist legal hold to Redis: %s", e)
         return {"ok": False, "error": f"Redis persistence failed: {e}"}
@@ -174,6 +185,7 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
         {
             "deleted_partitions": int,
             "skipped_legal_hold": bool,
+            "skipped_reason": str,       # "legal hold", "legal hold unknown" or ""
             "retention_days": int,
             "cutoff_date": str,          # ISO date
             "errors": [...],             # partition paths that failed
@@ -183,6 +195,7 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "deleted_partitions": 0,
         "skipped_legal_hold": False,
+        "skipped_reason": "",
         "retention_days": 0,
         "cutoff_date": "",
         "errors": [],
@@ -196,8 +209,13 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
 
     # ── Legal hold check (fail-safe: if check fails, do not delete) ──
     if is_legal_hold_active(organization):
-        logger.info("[audit-retention] Legal hold active — skipping retention for %s", organization)
         result["skipped_legal_hold"] = True
+        # Asked again for the reason alone; whatever the answer is now, this
+        # run deletes nothing.
+        result["skipped_reason"] = _legal_hold(organization)[1] or "legal hold"
+        logger.info(
+            "[audit-retention] %s — skipping retention for %s", result["skipped_reason"], organization,
+        )
         return result
 
     # ── Load retention period ──

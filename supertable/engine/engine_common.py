@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
+import glob
 import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
+import uuid
 import weakref
 from dataclasses import dataclass
 from functools import lru_cache
@@ -20,14 +24,16 @@ import sqlglot
 from sqlglot import exp
 
 from supertable.config.defaults import logger
-from supertable.config.settings import settings
+from supertable.config.settings import endpoint_uses_tls, settings
 from supertable.config.homedir import get_app_home
 from supertable.engine.engine_config import normalize_memory_size
 from supertable.utils.engine_reading import (
+    PIVOT_BY_FILTERS,
     EngineReadingError,
     engine_reading,
     name_as_compared,
 )
+from supertable.utils.exact_text import compared_exactly
 from supertable.utils.sql_compat import (
     is_cte_reference,
     normalize_and_parse,
@@ -161,7 +167,31 @@ def detect_url_style() -> str:
 
 
 def detect_ssl() -> bool:
-    return settings.STORAGE_USE_SSL
+    if settings.STORAGE_USE_SSL is not None:
+        return settings.STORAGE_USE_SSL
+    return endpoint_uses_tls(settings.STORAGE_ENDPOINT_URL)
+
+
+def _ca_cert_source() -> str:
+    """The path of the certificate authorities DuckDB is to trust, "" for its own."""
+    if settings.SUPERTABLE_DUCKDB_CA_CERT_FILE:
+        return settings.SUPERTABLE_DUCKDB_CA_CERT_FILE
+    # Where the clients of these two look, in their order.
+    variables = {"S3": ("AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE"), "MINIO": ("SSL_CERT_FILE",)}
+    paths = [os.environ.get(name, "") for name in variables.get(settings.STORAGE_TYPE, ())]
+    return next(filter(None, paths), "")
+
+
+def detect_ca_cert_file() -> str:
+    """That file, "" where it is not there and nobody named it for DuckDB."""
+    path = os.path.expanduser(_ca_cert_source())
+    if not path or os.path.isfile(path):
+        return path
+    if settings.SUPERTABLE_DUCKDB_CA_CERT_FILE:
+        raise RuntimeError(
+            f"SUPERTABLE_DUCKDB_CA_CERT_FILE names {path!r}, which is not a file: DuckDB cannot "
+            "check the certificate of the object store. Correct the path, or unset it.")
+    return ""
 
 
 def detect_creds():
@@ -292,6 +322,8 @@ def _httpfs_fingerprint() -> tuple:
         settings.SUPERTABLE_DUCKDB_EXTERNAL_CACHE_DIR,
         settings.SUPERTABLE_DUCKDB_ALLOW_EXTENSION_DOWNLOAD,
         get_app_home(),
+        # Not whether it is there: a file being replaced is no new configuration.
+        _ca_cert_source(),
     )
 
 
@@ -442,6 +474,14 @@ def configure_httpfs_and_s3(
     region = detect_region()
     url_style = detect_url_style()
     use_ssl = detect_ssl()
+    if use_ssl != endpoint_uses_tls(settings.STORAGE_ENDPOINT_URL):
+        logger.warning(
+            f"[duckdb.httpfs] STORAGE_USE_SSL={str(use_ssl).lower()} contradicts the storage endpoint "
+            f"({endpoint or 'AWS'}): writes go over {'http' if use_ssl else 'https'}, "
+            + ("and DuckDB reads over https. " if use_ssl else
+               "and DuckDB reads in clear, the session token and the data with it. ")
+            + "Unset STORAGE_USE_SSL to have reads follow the endpoint."
+        )
 
     # The store goes into a TEMPORARY secret, not into s3_* settings.  A
     # setting is readable by any SQL run where it holds: current_setting() is
@@ -474,6 +514,9 @@ def configure_httpfs_and_s3(
         f"CREATE OR REPLACE TEMPORARY SECRET {_S3_SECRET_NAME} "
         f"({', '.join(params)});"
     )
+
+    # A setting of the database, like the secret; '' is DuckDB's own choice.
+    set_if_supported("ca_cert_file", f"'{detect_ca_cert_file()}'")
 
     http_timeout_env = settings.SUPERTABLE_DUCKDB_HTTP_TIMEOUT
     if http_timeout_env:
@@ -780,35 +823,56 @@ def shown_as_read(relation: str, columns: Optional[Any] = None) -> str:
     return f"(SELECT * REPLACE ({replaced}) FROM {relation})"
 
 
+#: Files that are always scanned in the snapshot's order.  Of more, the files
+#: of one type are scanned together where files are of several types.
+_FILES_IN_ORDER = 64
+
+
 def files_scanned(
         files: List[str],
         *,
         file_projections: Optional[Dict[int, str]] = None,
         decimal_projections: Optional[Dict[int, Tuple[str, tuple]]] = None,
+        row_filters: Optional[Dict[int, tuple]] = None,
 ) -> str:
-    """Scan in snapshot order, coercing individual layouts before union."""
+    """Scan in snapshot order, coercing individual layouts before union, and
+    applying *row_filters* (``row_filter_scan``) to the values as stored."""
     def scan(paths, *, union_by_name: bool = True) -> str:
         listed = ", ".join(f"'{escape_parquet_path(path)}'" for path in paths)
         union = "union_by_name=TRUE, " if union_by_name else ""
         return f"parquet_scan([{listed}], {union}HIVE_PARTITIONING=FALSE)"
 
-    if not file_projections and not decimal_projections:
+    if not file_projections and not decimal_projections and not row_filters:
         return scan(files)
     names = file_projections or {}
     decimals = decimal_projections or {}
+    filters = row_filters or {}
 
     def layout(position: int):
         # A legacy projection uses positional references to one physical file.
-        return position if position in names else None, decimals.get(position)
+        return position if position in names else None, decimals.get(position), filters.get(position)
 
+    positions = range(len(files))
+    if len(files) > _FILES_IN_ORDER and (decimals or filters) and not names:
+        # Each part is a scan DuckDB plans on its own.
+        first: dict = {}
+        positions = sorted(positions, key=lambda position: first.setdefault(layout(position), position))
     parts = []
-    for (legacy, decimal), indexes in groupby(range(len(files)), key=layout):
+    for (legacy, decimal, filtered), indexes in groupby(positions, key=layout):
         paths = [files[position] for position in indexes]
         source = scan(paths, union_by_name=legacy is None)
         if legacy is not None:
             source = f"(SELECT {names[legacy]} FROM {source})"
         select = decimal[0] if decimal else "*"
-        parts.append(f"SELECT {select} FROM {source}")
+        if not filtered:
+            parts.append(f"SELECT {select} FROM {source}")
+            continue
+        if decimal:
+            source = f"(SELECT {select} FROM {source})"
+        for shown, of_rows, where, returned in filtered[0]:
+            rows = f" WHERE {of_rows}" if of_rows else ""
+            parts.append(f"SELECT {returned} FROM (SELECT {shown} FROM {source}{rows}) "
+                         f"WHERE {compared_exactly(where)}")
     return "(" + " UNION ALL BY NAME ".join(parts) + ")"
 
 
@@ -1654,6 +1718,99 @@ def _external_file_cache_cappable(con: duckdb.DuckDBPyConnection) -> bool:
     return result
 
 
+# Process id -> the name of its spill directories and the lock file of that
+# name, which the process holds open until it ends.  A number, not a file
+# object: that would be closed at exit before the databases are.
+_SPILL_OWNERS: Dict[int, Tuple[str, int]] = {}
+
+
+def _spill_owner() -> str:
+    """The name this process gives its spill directories.
+
+    It is also the name of a lock file in the home's ``tmp``, held for as long
+    as the process lives, however it ends.  A forked child takes its own.
+    """
+    owner = _SPILL_OWNERS.get(os.getpid())
+    if owner is not None:
+        return owner[0]
+    root = os.path.join(get_app_home(), "tmp")
+    os.makedirs(root, exist_ok=True)
+    _remove_spill_of_ended_processes(root)
+    while True:
+        name = f"spill-{uuid.uuid4().hex}"
+        path = os.path.join(root, f"{name}.lock")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.path.exists(path):
+                break
+        except OSError:
+            os.close(fd)
+            os.remove(path)
+            raise
+        os.close(fd)  # taken for an ended process's before it was locked
+    owner = _SPILL_OWNERS.setdefault(os.getpid(), (name, fd))
+    if owner[1] != fd:
+        os.close(fd)  # another thread was first
+    return owner[0]
+
+
+def _remove_spill_of_ended_processes(root: str) -> None:
+    """Remove the spill directories under *root* whose lock nobody holds.
+
+    A process that is killed, and a forked worker at its normal end, leave
+    their spill files, and no other database uses that directory again.  Their
+    age says nothing: an idle database may need a file it wrote days ago.
+    """
+    ended: Dict[str, int] = {}
+    for path in glob.glob(os.path.join(glob.escape(root), "spill-*.lock")):
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # refused while it lives
+            ended[os.path.basename(path)[:-len(".lock")]] = fd
+        except OSError:
+            os.close(fd)
+    if not ended:
+        return
+    # Looked for only now: an ended process makes no more of them.
+    for directory, names, _ in os.walk(root):
+        for name in names:
+            if name.rpartition("-")[0] in ended:
+                shutil.rmtree(os.path.join(directory, name), ignore_errors=True)
+    for name, fd in ended.items():
+        try:
+            os.remove(os.path.join(root, f"{name}.lock"))
+            fcntl.flock(fd, fcntl.LOCK_UN)  # closing is not enough once a child has it too
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _own_spill_directory(parent: str) -> str:
+    """Name a spill directory under *parent* for one database alone.
+
+    DuckDB gives its spill files the same names in every database, and a
+    database that closes removes all of them in its directory.  Two databases
+    in one directory therefore write over each other's rows: wrong results,
+    or another reader's rows, with no error.
+
+    Only *parent* is made here.  DuckDB makes the directory at the first spill
+    and removes it when the database closes, but only if it made it itself.
+    """
+    os.makedirs(parent, exist_ok=True)
+    try:
+        owner = _spill_owner()
+    except OSError as e:
+        # No lock to be had: a name of its own all the same, which nobody
+        # will take for an ended process's.
+        logger.warning(f"[duckdb.init] spill directories get no lock file: {e}")
+        owner = f"spill-{uuid.uuid4().hex}"
+    return os.path.join(parent, f"{owner}-{uuid.uuid4().hex}")
+
+
 def init_connection(
         con: duckdb.DuckDBPyConnection,
         temp_dir: str,
@@ -1723,17 +1880,23 @@ def init_connection(
     # guaranteed to be created and writable at import time.  Absolute paths
     # from callers are used as-is; relative paths are re-rooted under the
     # app home so DuckDB can always resolve and write the spill directory.
+    # Every database gets a directory of its own under that path.
     if os.path.isabs(temp_dir):
         abs_temp_dir = temp_dir
     else:
         abs_temp_dir = os.path.join(get_app_home(), "tmp", temp_dir)
-    os.makedirs(abs_temp_dir, exist_ok=True)
-    con.execute(f"PRAGMA temp_directory='{abs_temp_dir}';")
+    con.execute(f"PRAGMA temp_directory='{_own_spill_directory(abs_temp_dir)}';")
+    _OPENED.add(weakref.ref(con, _OPENED.discard))
 
     if profile_path:
         con.execute("PRAGMA enable_profiling='json';")
         con.execute(f"PRAGMA profile_output='{profile_path}';")
-    con.execute("PRAGMA default_collation='nocase';")
+    if settings.SUPERTABLE_DUCKDB_TEXT_COLLATION not in ("nocase", "binary"):
+        raise ValueError(
+            f"SUPERTABLE_DUCKDB_TEXT_COLLATION={settings.SUPERTABLE_DUCKDB_TEXT_COLLATION!r} is not known; "
+            f"use 'nocase' or 'binary'")
+    con.execute(f"PRAGMA default_collation='{settings.SUPERTABLE_DUCKDB_TEXT_COLLATION}';")
+    con.execute(f"SET GLOBAL pivot_filter_threshold={PIVOT_BY_FILTERS};")   # for every cursor
 
     # Reduce memory pressure during large parquet scans.
     # Row order is still deterministic for queries that include ORDER BY.
@@ -1875,6 +2038,39 @@ def get_pooled_duckdb_connection(
     elif for_paths and any("://" in str(p) for p in for_paths):
         configure_httpfs_and_s3(con, for_paths)
     return con
+
+
+# A forked child drops what the other threads kept for themselves.  DuckDB would
+# close their databases there and remove the spill directories, which are the
+# living parent's: the child keeps every connection there is at the fork, for
+# good, and starts with no probe connection of its own.  The connections are
+# collected per thread, for two threads may fork at the same time.
+_OPENED: set = set()
+_AT_FORK = threading.local()
+_INHERITED: List[Any] = []
+
+
+def _keep_what_is_open() -> None:
+    _AT_FORK.connections = [ref() for ref in list(_OPENED)]
+
+
+def _let_it_go() -> None:
+    _AT_FORK.connections = None
+
+
+def _start_without_a_probe_connection() -> None:
+    global _probe_pool
+    _INHERITED.append(getattr(_AT_FORK, "connections", None))
+    _INHERITED.append(_probe_pool)
+    _probe_pool = threading.local()
+
+
+if hasattr(os, "register_at_fork"):  # pragma: no branch - always true on POSIX
+    os.register_at_fork(
+        before=_keep_what_is_open,
+        after_in_parent=_let_it_go,
+        after_in_child=_start_without_a_probe_connection,
+    )
 
 
 def reset_pooled_duckdb_connections() -> None:
@@ -2155,8 +2351,8 @@ def _file_access_directories(con: duckdb.DuckDBPyConnection) -> List[str]:
 
     The application home holds the files of a LOCAL lake, DuckDB's pinned
     home with its extensions, and the default spill and cache directories.
-    The connection's own spill directory and a configured cache directory are
-    named besides, for when they lie elsewhere, and so is whatever
+    The directory the connection's own spill directory lies in and a configured
+    cache directory are named besides, for when they lie elsewhere, and so is whatever
     SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES names: a LOCAL lake kept
     somewhere other than the home.  A directory inside another on the list is
     left out.  DuckDB resolves every entry, and every local path it later
@@ -2171,7 +2367,7 @@ def _file_access_directories(con: duckdb.DuckDBPyConnection) -> List[str]:
     except Exception:
         spill = None
     if spill:
-        directories.append(str(spill))
+        directories.append(os.path.dirname(str(spill)))
     cache_dir = settings.SUPERTABLE_DUCKDB_EXTERNAL_CACHE_DIR
     if cache_dir and _external_file_cache_cappable(con):
         directories.append(cache_dir)
@@ -2426,12 +2622,13 @@ def run_engine_diagnostics(cfg=None, engine: str = "lite") -> Dict[str, Any]:
     except Exception as e:
         add("threads", "Worker threads", "warn", f"Could not read threads: {e}")
 
-    # 5. Spill (temp) directory: set, exists, writable, on real disk?
+    # 5. Spill (temp) directory: set, exists, writable, on real disk?  Looked
+    # at is the one above the database's own, which DuckDB makes when it spills.
     temp_dir = ""
     try:
-        temp_dir = con.execute(
+        temp_dir = os.path.dirname(con.execute(
             "SELECT current_setting('temp_directory')"
-        ).fetchone()[0] or ""
+        ).fetchone()[0] or "")
     except Exception:
         temp_dir = ""
 
@@ -2794,10 +2991,10 @@ def rbac_view_select(
         else:
             select_cols = ", ".join(quote_identifier(c) for c in allowed)
 
-    # Row filter
+    # Row filter: text in it is compared exactly, whatever the collation.
     where_sql = ""
     if rbac_view_def.where_clause:
-        where_sql = f" WHERE {rbac_view_def.where_clause}"
+        where_sql = f" WHERE {compared_exactly(rbac_view_def.where_clause)}"
 
     return f"SELECT {select_cols} FROM {base_table_name}{where_sql}"
 

@@ -12,6 +12,7 @@ from typing import List, Optional, Dict, Any, Set, Tuple
 from supertable.errors import SuperTableNotFoundError, TableNotFoundError
 from supertable.odata.row_identity import (
     ROWID_COLUMN,
+    count_rows_without_id,
     identity_column_present,
     verify_stable_identity,
 )
@@ -23,7 +24,7 @@ from supertable.rbac.access_control import (
     visible_columns_for_policy,
 )
 from supertable.rbac.permissions import Permission
-from supertable.redis_catalog import RedisCatalog
+from supertable.redis_catalog import RedisCatalog, scan_pages
 from supertable import redis_keys as RK
 
 from supertable.super_table import SuperTable
@@ -60,31 +61,25 @@ def _get_redis_items(pattern) -> List[str]:
     keyspace is resized between two calls of one iteration, and
     ``list_supers`` / ``list_tables`` name one lake or table per key: a
     repeated key was a lake or a table listed twice.
-    """
-    catalog = RedisCatalog()
-    try:
-        items = []
-        seen = set()
-        cursor = 0
-        while True:
-            cursor, keys = catalog.r.scan(cursor=cursor, match=pattern, count=1000)
-            for key in keys:
-                # Handle both bytes and string keys
-                if isinstance(key, bytes):
-                    key_str = key.decode('utf-8')
-                else:
-                    key_str = str(key)
 
-                if key_str in seen:
-                    continue
-                seen.add(key_str)
-                items.append(key_str)
-            if cursor == 0:
-                break
-        return items
-    except Exception as e:
-        logger.error(f"Error getting tables from Redis: {e}")
-        return []
+    Raises when Redis cannot be read to the end of the listing: an empty list
+    said that there are no lakes and no tables.
+    """
+    items = []
+    seen = set()
+    for keys in scan_pages(RedisCatalog().r, pattern, 1000):
+        for key in keys:
+            # Handle both bytes and string keys
+            if isinstance(key, bytes):
+                key_str = key.decode('utf-8')
+            else:
+                key_str = str(key)
+
+            if key_str in seen:
+                continue
+            seen.add(key_str)
+            items.append(key_str)
+    return items
 
 
 
@@ -245,24 +240,24 @@ class MetaReader:
 
 
     def _get_all_tables(self) -> List[str]:
-        """Get all tables for this super table via catalog (replica-aware)."""
-        try:
-            tables = []
-            seen = set()
-            for key in self.catalog.scan_leaf_keys(
-                self.super_table.organization,
-                self.super_table.super_name,
-                count=1000,
-            ):
-                key_str = key if isinstance(key, str) else key.decode('utf-8')
-                table_name = key_str.rsplit("meta:leaf:doc:", 1)[-1]
-                if table_name and table_name not in seen:
-                    seen.add(table_name)
-                    tables.append(table_name)
-            return tables
-        except Exception as e:
-            logger.error(f"Error getting tables from Redis: {e}")
-            return []
+        """Get all tables for this super table via catalog (replica-aware).
+
+        Raises when they cannot all be listed: an empty or a shorter list said
+        that the lake holds no more.
+        """
+        tables = []
+        seen = set()
+        for key in self.catalog.scan_leaf_keys(
+            self.super_table.organization,
+            self.super_table.super_name,
+            count=1000,
+        ):
+            key_str = key if isinstance(key, str) else key.decode('utf-8')
+            table_name = key_str.rsplit("meta:leaf:doc:", 1)[-1]
+            if table_name and table_name not in seen:
+                seen.add(table_name)
+                tables.append(table_name)
+        return tables
 
     def _meta_scope(self, table_name: str) -> str:
         """The access scope for a metadata read of *table_name*.
@@ -340,7 +335,9 @@ class MetaReader:
                 try:
                     raws = self.catalog.r.mget(leaf_keys) if leaf_keys else []
                 except Exception:
-                    raws = []
+                    # Each table is then asked for by itself below.  With no
+                    # answers here the lake's schema came out empty.
+                    raws = [None for _ in tables]
 
                 for t, raw in zip(tables, raws):
                     try:
@@ -399,8 +396,9 @@ class MetaReader:
         * it exists and is not a linked share, whose rows and rowids are the
           provider lake's;
         * its snapshot proves the rowid contract (``verify_stable_identity``:
-          a watermark, and no more live rows than ids reserved) and its schema
-          carries ``__rowid__``;
+          a watermark, no more live rows than ids reserved, and an id in
+          every row) and its schema carries ``__rowid__``. The footers of data
+          files an older release wrote are read for that, once in a process;
         * the role's column policy grants ``__rowid__``, which the service
           selects with every page;
         * the role sees at least one other column.
@@ -453,7 +451,7 @@ class MetaReader:
         ):
             return None
         schema = _schema_to_dict(snapshot.get("schema", {}))
-        if not verify_stable_identity(snapshot) or not identity_column_present(schema):
+        if not identity_column_present(schema):
             return None
         try:
             if not visible_columns_for_policy(entry, [ROWID_COLUMN], snapshot=snapshot, role_info=context.role_info):
@@ -465,6 +463,9 @@ class MetaReader:
         except (PermissionError, ValueError):
             return None
         if not visible:
+            return None
+        if not verify_stable_identity(
+                snapshot, count_rows_without_id(snapshot, self.super_table.storage)):
             return None
         return [dict(sorted((name, schema[name]) for name in visible))]
 

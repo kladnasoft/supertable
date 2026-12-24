@@ -112,11 +112,10 @@ def test_a_mirror_whose_folder_cannot_be_listed_is_left_and_the_write_stands(lak
         return real(path, pattern)
     with monkeypatch.context() as broken:
         broken.setattr(lake.storage, "list_files", refused)
-        from supertable.errors import CommitOutcome, SecondaryOutputError
-        with pytest.raises(SecondaryOutputError) as raised:
-            lake.write([2], delete_only=True)
-        assert raised.value.supertable_commit is CommitOutcome.PUBLISHED
-        assert "PARQUET" in raised.value.failed_outputs
+        lake.write([2], delete_only=True)
+        status = lake.writer.last_output_status
+        assert (status["native"], status["secondary"]) == ("published", "failed")
+        assert "Parquet mirror could not be listed" in status["errors"][0]["message"]
 
     assert lake.mirrored() == [1, 2, 3, 4]                   # was [1, 1, 2, 3, 3, 4, 4]
     lake.write([9])

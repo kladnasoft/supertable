@@ -110,6 +110,7 @@ import pyarrow as pa
 
 from supertable.config.defaults import logger
 from supertable.utils.arrow_maps import _list_of, _maps_as_lists
+from supertable.utils.polars_after_fork import made_by_a_fork, refuse_a_pool_without_threads
 from supertable.utils.schema import iter_arrow_arrays, iter_arrow_types
 
 
@@ -745,6 +746,11 @@ def _as_frame(table: pa.Table):
     refuse_types_no_result_holds(table.schema)
     _refuse_a_time_past_the_day(table)
     _refuse_unrepresentable_temporal_values(table)
+    if made_by_a_fork() and table.num_rows and any(
+            column.num_chunks > 1 or pa.types.is_string(column.type) or pa.types.is_dictionary(column.type)
+            for column in table.columns):
+        # What polars makes on its threads; the other types it takes as they are.
+        refuse_a_pool_without_threads("A read whose result is made into a frame")
     try:
         # A MAP that is NULL stays NULL: see the module's note.
         return pl.from_arrow(_maps_as_lists(table))

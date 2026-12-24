@@ -63,7 +63,7 @@ def test_a_mirrored_write_goes_to_redis_as_often_as_one_that_is_not(lake, format
     MirrorFormats.set_with_lock(lake.super_table, formats)
     lake.write(_rows(3))                                   # this process learns that the lake is mirrored
     _result, trips = lake.write(_rows(6))
-    assert trips == APPEND[:-3] + [AFTER_THE_COMMIT_MIRRORED, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
+    assert trips == APPEND[:-2] + [AFTER_THE_COMMIT_MIRRORED, UNLOCK_AND_RELEASE]
     _result, upsert = lake.write(pl.DataFrame({"id": [1], "region": ["eu"], "amount": [-1]}),
                                  overwrite_columns=["id"])
     assert upsert == trips
@@ -116,7 +116,7 @@ def test_the_first_write_of_a_process_to_a_mirrored_lake_claims_with_the_schema(
     for hint in ("_UNMIRRORED_LAKES", "_MIRRORED_LAKES"):  # what this process knows: nothing, as a new one
         getattr(redis_catalog, hint, set()).clear()
     _result, trips = lake.write(_rows(3))
-    assert trips == APPEND[:-3] + [AFTER_THE_COMMIT_MIRRORED, CLEAR_REPAIR, UNLOCK_AND_RELEASE]
+    assert trips == APPEND[:-2] + [AFTER_THE_COMMIT_MIRRORED, UNLOCK_AND_RELEASE]
 
 
 def test_an_unmirrored_write_names_no_claim(lake):

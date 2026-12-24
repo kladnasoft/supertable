@@ -9,6 +9,7 @@ Thorough test suite for the storage layer:
 All external dependencies (pyarrow, minio, boto3) are mocked so the suite
 runs with only the Python stdlib + pytest.
 """
+import importlib
 import io
 import json
 import os
@@ -64,6 +65,17 @@ def _ensure_stub(name, attrs=None):
 
 
 # ---------------------------------------------------------------------------
+# Where the real SDKs are installed the backends are bound to them first, so
+# that a module collected after this one tests the backends and not the stubs.
+# ---------------------------------------------------------------------------
+_BACKENDS_ARE_REAL = True
+for _backend in ("supertable.storage.minio_storage", "supertable.storage.s3_storage"):
+    try:
+        importlib.import_module(_backend)
+    except ImportError:
+        _BACKENDS_ARE_REAL = False
+
+# ---------------------------------------------------------------------------
 # Snapshot the pre-bootstrap state of every module name / attribute the minio &
 # boto3 stubs below create or overwrite. ``tearDownModule`` uses this to undo the
 # process-global mutations so LATER test modules in the same interpreter import
@@ -73,7 +85,7 @@ def _ensure_stub(name, attrs=None):
 # ---------------------------------------------------------------------------
 _STUBBED_MODULE_NAMES = (
     "minio", "minio.commonconfig", "minio.deleteobjects", "minio.error",
-    "boto3", "botocore", "botocore.config", "botocore.exceptions",
+    "boto3", "botocore", "botocore.client", "botocore.config", "botocore.exceptions",
 )
 _ORIGINAL_SYS_MODULES = {n: sys.modules.get(n) for n in _STUBBED_MODULE_NAMES}
 # The one *existing* attribute we overwrite is ``minio.Minio`` (set below).
@@ -133,6 +145,7 @@ _minio_error = _ensure_stub("minio.error", {"S3Error": _FakeS3Error})
 
 # --- boto3 / botocore stubs ---
 _botocore = _ensure_stub("botocore")
+_botocore_client = _ensure_stub("botocore.client", {"BaseClient": type("BaseClient", (), {})})
 _botocore_config = _ensure_stub("botocore.config", {
     "Config": type("Config", (), {"__init__": lambda self, **kw: None}),
 })
@@ -1207,7 +1220,7 @@ class TestMinioStorage(unittest.TestCase):
         s, client = self._make_storage()
         with patch.object(s, "size", side_effect=FileNotFoundError("missing")):
             with self.assertRaises(FileNotFoundError):
-                s.read_parquet("missing.parquet")
+                s.read_parquet("missing.parquet", columns=["id"])
         client.get_object.assert_not_called()
 
     def test_read_parquet_corrupt(self):
@@ -1216,7 +1229,7 @@ class TestMinioStorage(unittest.TestCase):
         with patch.object(s, "size", return_value=len(raw)):
             with patch.object(s, "read_range", side_effect=lambda _key, offset, length: raw[offset:offset + length]):
                 with self.assertRaises(RuntimeError):
-                    s.read_parquet("corrupt.parquet")
+                    s.read_parquet("corrupt.parquet", columns=["id"])
         client.get_object.assert_not_called()
 
     # ---- bytes ----
@@ -2080,7 +2093,7 @@ class TestS3Storage(unittest.TestCase):
         s, _ = self._make_storage()
         with patch.object(s, "size", side_effect=FileNotFoundError("missing")):
             with self.assertRaises(FileNotFoundError):
-                s.read_parquet("missing.parquet")
+                s.read_parquet("missing.parquet", columns=["id"])
 
     def test_read_parquet_corrupt(self):
         s, _ = self._make_storage()
@@ -2088,7 +2101,7 @@ class TestS3Storage(unittest.TestCase):
         with patch.object(s, "size", return_value=len(raw)):
             with patch.object(s, "read_range", side_effect=lambda _key, offset, length: raw[offset:offset + length]):
                 with self.assertRaises(RuntimeError):
-                    s.read_parquet("corrupt.parquet")
+                    s.read_parquet("corrupt.parquet", columns=["id"])
 
     # ---- bytes ----
 
@@ -2470,8 +2483,9 @@ def tearDownModule():
     #    via ``from X import Y`` so they re-import against the real packages.
     for module, (attribute, original) in _ORIGINAL_PRODUCTION_EXCEPTIONS.items():
         setattr(module, attribute, original)
-    for name in _PRODUCTION_MODULES_TO_REFRESH:
-        sys.modules.pop(name, None)
+    if not _BACKENDS_ARE_REAL:
+        for name in _PRODUCTION_MODULES_TO_REFRESH:
+            sys.modules.pop(name, None)
 
 
 if __name__ == "__main__":

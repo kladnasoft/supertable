@@ -44,7 +44,6 @@ import redis
 
 from supertable import redis_keys as RK
 from supertable.data_writer import DataWriter
-from supertable.errors import SecondaryOutputError
 from supertable.mirroring.mirror_formats import MirrorFormats
 from supertable.rbac.role_manager import RoleManager
 from supertable.redis_catalog import RedisCatalog
@@ -288,11 +287,11 @@ def test_the_lock_is_free_and_no_longer_renewed(holder, how, monkeypatch, hermet
     assert before_change.get() is None, "an interrupted operation leaked its storage guard"
 
 
-# What an ``Exception`` of the release did before, holder by holder: write and
-# compact go on without it (the output recovery runs inside a write), the
-# others raise it.
+# What an ``Exception`` of the release does, holder by holder: write and
+# compact go on without it (the output recovery runs inside a write, whose
+# rows are in: it is in the write's output status), the others raise it.
 AFTER_AN_ERROR = {
-    "write": "returned", "compact": "returned", "output recovery": "SecondaryOutputError",
+    "write": "returned", "compact": "returned", "output recovery": "returned",
     "manifest refresh": "RuntimeError", "drop": "RuntimeError", "resumed drop": "RuntimeError",
     "role set-up": "RuntimeError",
 }
@@ -317,9 +316,6 @@ def test_an_ordinary_error_of_the_release_is_not_answered_with_another_try(holde
         try:
             operation()
             outcome = "returned"
-        except SecondaryOutputError as error:
-            assert error.supertable_commit.value == "published"
-            outcome = "SecondaryOutputError"
         except RuntimeError as error:
             assert str(error) == "the release failed"
             outcome = "RuntimeError"

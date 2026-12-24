@@ -36,6 +36,20 @@ logger = logging.getLogger(__name__)
 
 ARCHIVAL_GROUP = "__archival__"
 
+
+def audit_redis():
+    """The Redis client of the audit package: the one the catalog uses.
+
+    ``supertable.redis_infra`` is not asked for it. That module serves the
+    API servers and refuses to connect without ``SUPERTABLE_ORGANIZATION``
+    and ``SUPERTABLE_SUPERUSER_TOKEN``, which a process that only reads and
+    writes tables does not have; it then had no audit log and saw no legal
+    hold.
+    """
+    from supertable.redis_connector import RedisConnector
+    return RedisConnector().r
+
+
 _LUA_XDEL_DEDUP = """
 local removed = redis.call('XDEL', KEYS[1], ARGV[1])
 redis.call('DEL', KEYS[2])
@@ -231,6 +245,25 @@ class RedisAuditWriter:
             row["_stream_id"] = sid
             results.append(row)
         return results
+
+    def oldest_entry_ms(self) -> Optional[int]:
+        """When the oldest event still in the stream was recorded, or None
+        for an empty stream. Everything recorded before is only in Parquet.
+
+        The entry ID is the clock of the Redis server and ``timestamp_ms`` the
+        clock of the writer; the later one counts.
+        """
+        entries = self._r.xrange(self._stream, count=1)
+        if not entries:
+            return None
+        stream_id, fields = entries[0]
+        sid = stream_id if isinstance(stream_id, str) else stream_id.decode("utf-8")
+        recorded = int(sid.split("-", 1)[0])
+        try:
+            own = fields.get("timestamp_ms", fields.get(b"timestamp_ms", 0))
+            return max(recorded, int(own))
+        except (TypeError, ValueError):
+            return recorded
 
     # ── Stream management ──────────────────────────────────
 

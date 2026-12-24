@@ -129,6 +129,11 @@ def _listed(con):
     return con.execute("SELECT current_setting('allowed_directories')").fetchone()[0]
 
 
+def _spill_directory(con):
+    """The connection's own, inside the one it was given."""
+    return con.execute("SELECT current_setting('temp_directory')").fetchone()[0]
+
+
 def _refused(con, sql):
     with pytest.raises(duckdb.PermissionException):
         con.execute(sql).fetchall()
@@ -303,7 +308,7 @@ def test_a_local_lock_reads_no_url(lake):
     """Without httpfs there is no scheme on the list and none can be loaded."""
     con = _connection(lake)
     ec.lock_file_access(con, [lake.key])
-    assert _listed(con) == [str(lake.home) + "/", str(lake.home) + "/tmp/spill/"]
+    assert _listed(con) == [str(lake.home) + "/", _spill_directory(con) + "/"]
     with pytest.raises(duckdb.Error):
         con.execute("SELECT * FROM read_parquet(['http://127.0.0.1:1/b/k.parquet'])")
     assert ec._httpfs_loaded(con) is False
@@ -340,7 +345,7 @@ def test_a_lake_kept_outside_the_home_is_named_in_the_setting(lake, monkeypatch)
     _refused(con, f"SELECT content FROM read_text('{lake.secret}')")
     # a directory named in the setting that the home already covers adds nothing
     assert _listed(con) == sorted([
-        str(lake.home) + "/", str(lake.home) + "/tmp/spill/", str(elsewhere) + "/"])
+        str(lake.home) + "/", _spill_directory(con) + "/", str(elsewhere) + "/"])
 
 
 # --------------------------------------------------------------------------
@@ -384,7 +389,7 @@ def _remote_connection(lake, monkeypatch, paths):
 
 def test_an_object_store_lock_lists_the_home_and_the_schemes(lake, httpfs, monkeypatch):
     con = _remote_connection(lake, monkeypatch, [STORE_FORMS["S3/MinIO key"]])
-    assert _listed(con) == [str(lake.home) + "/", str(lake.home) + "/tmp/spill/",
+    assert _listed(con) == [str(lake.home) + "/", _spill_directory(con) + "/",
                             "gcs://", "http://", "https://", "s3://"]
 
 

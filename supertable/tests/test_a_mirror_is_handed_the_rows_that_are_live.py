@@ -147,6 +147,57 @@ def test_the_same_state_is_found_again_and_nothing_is_read_or_written(lake, monk
     assert [path for path in reads if path.endswith("a.parquet")] == [] and writes == []
 
 
+def test_a_file_whose_write_was_cut_off_is_made_again(lake):
+    """A process was killed, or the disk was full, while the file was written
+    in place.  Its name says how many bytes it has, and it was found by its
+    name by every mirror after that: a Parquet mirror held a file no reader
+    opens, under writes that returned with the status ``ok``."""
+    a = lake.file("a.parquet", _rows(0, 4))
+    lake.delete((a, 1))
+    path = lake.live()["resources"][0]["file"]
+    whole = open(path, "rb").read()
+    with open(path, "wb") as cut_off:
+        cut_off.write(whole[:len(whole) // 2])
+
+    live = lake.live()
+
+    assert _mirrored(live) == [0, 2, 3] and live["resources"][0]["file"] == path
+    assert os.path.getsize(path) == live["resources"][0]["file_size"] == len(whole)
+
+
+def test_a_write_that_is_cut_off_leaves_no_file_under_the_name(lake, monkeypatch):
+    a = lake.file("a.parquet", _rows(0, 4))
+    lake.delete((a, 1))
+    real_fdopen, real_write = os.fdopen, LocalStorage.write_bytes
+
+    class _FullDisk:
+        def __init__(self, file):
+            self.file = file
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *raised):
+            self.file.close()
+
+        def write(self, data):
+            self.file.write(data[:len(data) // 2])
+            raise OSError(28, "No space left on device")
+
+    def in_place(storage, path, data):
+        real_write(storage, path, data[:len(data) // 2])
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as full:
+        full.setattr(os, "fdopen", lambda *args, **kwargs: _FullDisk(real_fdopen(*args, **kwargs)))
+        full.setattr(LocalStorage, "write_bytes", in_place)
+        with pytest.raises(OSError, match="No space left"):
+            lake.live()
+
+    assert lake.made() == []
+    assert _mirrored(lake.live()) == [0, 2, 3]
+
+
 def test_more_rows_deleted_from_a_file_make_it_again_and_the_old_one_goes(lake):
     a = lake.file("a.parquet", _rows(0, 4))
     lake.delete((a, 1))

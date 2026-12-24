@@ -38,8 +38,9 @@ gate's rules:
   * one statement, a SELECT;
   * every relation it reads is a table the reader replaces with a view, a
     CTE of the query where DuckDB itself would find one, a subquery, VALUES,
-    or a row generator (``unnest``, ``range``, ...): any other table
-    function, and any kind of relation this module does not know, is refused;
+    a row generator (``unnest``, ``range``, ...), or a PIVOT or an UNPIVOT of
+    these: any other table function, and any kind of relation this module
+    does not know, is refused;
   * every function it calls, wherever it stands, is put to the gate's own
     test (``system_query._refuse_function``).
 
@@ -146,12 +147,13 @@ import secrets
 import threading
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from supertable.system_query import (
     _LATERAL_ROW_GENERATORS,
     _refuse_function as _gate_refuses_function,
 )
+from supertable.utils.engine_hazards import is_a_hazard, refuse_a_hazard
 from supertable.utils.helper import fold_column_name
 
 
@@ -170,11 +172,19 @@ _QUERY_NODES = frozenset({
 #: module does not expect a relation is noticed.
 _ADMITTED_RELATIONS = frozenset({
     "BASE_TABLE", "JOIN", "SUBQUERY", "TABLE_FUNCTION", "EXPRESSION_LIST",
-    "EMPTY", "EMPTY_FROM",
+    "EMPTY", "EMPTY_FROM", "PIVOT",
 })
 _RELATIONS = _ADMITTED_RELATIONS | frozenset({
-    "PIVOT", "SHOW_REF", "COLUMN_DATA", "DELIM_GET", "BOUND_TABLE_REF", "CTE",
+    "SHOW_REF", "COLUMN_DATA", "DELIM_GET", "BOUND_TABLE_REF", "CTE",
 })
+
+#: The most columns of values a PIVOT may make for DuckDB to answer it with
+#: one filtered aggregate each (``init_connection`` sets it).  A larger one it
+#: answers from a list of the values by the bytes of their text, where every
+#: other comparison of the reader takes ``N`` and ``n`` for one: the rows of
+#: either spelling could be in no column.  So could those of a 0.0 in a FLOAT
+#: column that holds a -0.0 too: they are one group there, and it has one text.
+PIVOT_BY_FILTERS = 100
 
 #: Expression classes whose meaning does not depend on which columns a table
 #: has.  An expression of any other class is one this module does not know:
@@ -295,6 +305,13 @@ class EngineReading:
     #: constant or cast with no local time, or (table, names) for plain columns.
     quantified_sides: tuple = ()
     unsafe_optimizers: FrozenSet[str] = frozenset()
+    #: The columns the query sorts by to keep the first rows of something, or
+    #: None when DuckDB can answer it wrongly whatever their types: see "The
+    #: first rows, or the first rows of each group".
+    first_rows_sorted_by: Optional[FrozenSet[str]] = frozenset()
+    #: In a query with a PIVOT, which names are asked of its stored tables:
+    #: see ``_Walk.names_of_stored_tables``.
+    names_of_stored_tables: Optional[Tuple[FrozenSet[str], FrozenSet[str]]] = None
 
     def names_for(self, alias_or_name: str) -> FrozenSet[str]:
         """Every name that could be a column of the table the query knows
@@ -503,6 +520,9 @@ def _statement_of(document_text: Any, what: str) -> Dict[str, Any]:
         message = str(document.get("error_message") or "").strip() or "no reason given"
         if str(document.get("error_type") or "").casefold() == "parser":
             raise EngineReadingError(f"DuckDB cannot read {what}: {message}")
+        if message.startswith("Only SELECT"):
+            # A PIVOT that looks its values up is several statements to it.
+            message += " A PIVOT has to name its values: PIVOT (... FOR column IN ('a', 'b'))."
         raise EngineReadingError(
             f"DuckDB gives no reading of {what}: {message}")
     statements = document.get("statements")
@@ -823,8 +843,9 @@ def _makes_a_date(node: Any, *, comparison_operand: bool = False) -> bool:
         name = name.casefold()
         if name in _DATE_FUNCTIONS or (name in _JSON_SCHEMA_FUNCTIONS and _json_schema_can_produce_date(node)):
             return True
-    if expression == "COLUMN_REF" and node.get("column_names") == ["current_date"]:
-        return True
+    if expression == "COLUMN_REF" and [
+            str(part).casefold() for part in node.get("column_names") or ()] == ["current_date"]:
+        return True                           # in any spelling: DuckDB keeps the query's
     is_comparison = expression in {"BETWEEN", "COMPARISON"}
     return any(_makes_a_date(value, comparison_operand=is_comparison)
                for value in node.values())
@@ -1092,6 +1113,114 @@ def unsafe_optimizers(text, statement=None, *, condition=False) -> FrozenSet[str
     return frozenset(disabled)
 
 
+# ---------------------------------------------------------------------------
+# The first rows, or the first rows of each group
+# ---------------------------------------------------------------------------
+# DuckDB (1.5.5) makes an aggregate of a ``row_number()`` by one sort key of
+# which the query keeps the first (``= 1``, ``<= 3``), and of an ORDER BY with
+# a LIMIT in a lateral join, which it plans as such a window: its
+# ``top_n_window_elimination``.  Three things go wrong there, in any query
+# and for any user:
+#
+#   * with no PARTITION BY the aggregate has no GROUP BY, and gives one row
+#     over no rows: the latest order of a customer who has none came back as
+#     a row of NULLs;
+#   * the rows found are fetched by their number, and where the query has a
+#     condition on a column it does not return, that column is taken for the
+#     number: other rows, or an INTERNAL error.
+#
+#         WITH o AS (SELECT * FROM orders) SELECT id, ts FROM o WHERE qty > 4
+#         QUALIFY row_number() OVER (PARTITION BY customer ORDER BY id) = 1
+#
+#   * the aggregate does not sort as the window does: a NULL text can come
+#     before a text (under the reader's collation), and a NULL beside a NaN
+#     is put anywhere.
+#
+# With the step off all are right.  It is worth having otherwise (the first
+# rows of each group are found without holding all rows), so a query is read
+# without it only where one of them can happen: a window with no PARTITION
+# BY in a statement with any condition or join, without which nothing keeps
+# its first rows; a window, or a LIMIT that may be a lateral one, in one with
+# more conditions than the one that keeps the first rows or ties the lateral
+# side to its left; or a sort key that is not a column of the tables, of a
+# type both sort alike (the reader knows the types, ``SORTED_ALIKE``).  Two
+# sort keys, or none, are never made an aggregate.
+# ``test_the_first_rows_by_row_number_are_those_of_the_query`` runs the plain
+# DuckDB cases and fails the day DuckDB answers them right: this, and what the
+# reader does with it, can go then.
+
+#: How the types begin (as a snapshot names them) by which the aggregate and
+#: the window put rows in one order.
+SORTED_ALIKE = ("Int", "UInt", "Decimal", "Boolean", "Date", "Time")
+
+
+def _is_one_comparison(condition: Any) -> bool:
+    """Whether *condition* is one comparison of names, windows and constants,
+    which gives one filter whatever is made of it."""
+    return (isinstance(condition, dict) and condition.get("class") == "COMPARISON"
+            and all(isinstance(side, dict) and side.get("class") in ("COLUMN_REF", "CONSTANT", "WINDOW")
+                    for side in (condition.get("left"), condition.get("right"))))
+
+
+def _first_rows_by_window(node: Any) -> Optional[FrozenSet[str]]:
+    """Whether DuckDB may answer the statement under *node* wrongly for the
+    first rows it keeps (see above): None when it may; otherwise the names of
+    the columns they are sorted by, whose types are still to be looked at
+    (empty where the statement keeps no first rows)."""
+    keys: List[Any] = []
+    conditions: List[Any] = []
+    over_all = joins = False
+    # What the query itself calls something: such a name is no column of a
+    # table, or not only.  None once it may make names that are not seen here.
+    made: Optional[Set[str]] = set()
+    pending = [(node, False)]
+    while pending:
+        item, beside = pending.pop()
+        if isinstance(item, list):
+            pending.extend((child, beside) for child in item)
+            continue
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "WINDOW_ROW_NUMBER" and len(item.get("orders") or ()) == 1:
+            if item.get("partitions"):
+                keys.append(item["orders"][0].get("expression"))
+            else:
+                over_all = True
+        joins = joins or kind == "JOIN"
+        # A query beside another relation, or inside an expression, can ask
+        # for a column of what is around it.
+        if beside and isinstance(kind, str) and kind in _QUERY_NODES:
+            modifiers = {modifier.get("type"): modifier for modifier in item.get("modifiers") or ()
+                         if isinstance(modifier, dict)}
+            orders = (modifiers.get("ORDER_MODIFIER") or {}).get("orders") or ()
+            if "LIMIT_MODIFIER" in modifiers and len(orders) == 1:
+                keys.append(orders[0].get("expression"))
+        if ((isinstance(kind, str) and kind in _QUERY_NODES and kind != "SELECT_NODE")
+                or kind in ("TABLE_FUNCTION", "PIVOT") or item.get("function_name") == "unnest"
+                or (kind == "STAR" and any(item.get(part) for part in ("columns", "replace_list", "rename_list")))):
+            made = None
+        if made is not None:
+            names = [*(item.get("aliases") or ()), *(item.get("column_name_alias") or ())]
+            if item.get("class"):
+                names.append(item.get("alias"))
+            made.update(name_as_compared(name) for name in names if isinstance(name, str) and name)
+        for key, value in item.items():
+            if key in ("where_clause", "having", "qualify", "condition") and value is not None:
+                conditions.append(value)
+            pending.append((value, beside or item.get("class") == "SUBQUERY"
+                            or (kind == "JOIN" and key == "right")))
+    if over_all and (made is None or joins or conditions):
+        return None
+    if not keys:
+        return frozenset()
+    if made is None or len(conditions) > 1 or not all(map(_is_one_comparison, conditions)):
+        return None
+    sorted_by = {name_as_compared(str((key.get("column_names") or [""])[-1])) if isinstance(key, dict)
+                 and key.get("class") == "COLUMN_REF" else "" for key in keys}
+    return None if "" in sorted_by or sorted_by & made else frozenset(sorted_by)
+
+
 def _distinct_beside_or(node: Any) -> bool:
     """Whether the tree under *node* holds a DISTINCT comparison and an OR,
     a NOT or a WITH query, anywhere in it."""
@@ -1165,13 +1294,13 @@ _PATTERNS_LOCK = threading.Lock()
 
 
 def _pattern(kind: str) -> Dict[str, Any]:
-    """A node of DuckDB's own making, to be copied: a cast of a text, and a
-    LIMIT.  Taken from the DuckDB that will read it back, so that it has the
-    fields that version gives such a node."""
+    """A node of DuckDB's own making, to be copied: a cast of a text, a
+    LIMIT, a condition that always holds.  Taken from the DuckDB that will
+    read it back, so that it has the fields that version gives such a node."""
     with _PATTERNS_LOCK:
         if kind not in _PATTERNS:
             statement = _statement_of(_ask(
-                _READ, "SELECT CAST('0' AS DOUBLE), mark, mark_fn(mark_l, mark_r) LIMIT 7"
+                _READ, "SELECT CAST('0' AS DOUBLE), mark, mark_fn(mark_l, mark_r), 1 = 1 LIMIT 7"
             )[0], "a pattern")
             node = statement.get("node") or {}
             cast = (node.get("select_list") or [None])[0]
@@ -1186,7 +1315,7 @@ def _pattern(kind: str) -> Dict[str, Any]:
                     f"writes a query from; {_REFUSED}")
             _PATTERNS["cast"] = cast
             _PATTERNS["limit"] = limits[0]
-            _PATTERNS["column_mark"], _PATTERNS["function_mark"] = node["select_list"][1:]
+            _PATTERNS["column_mark"], _PATTERNS["function_mark"], _PATTERNS["always"] = node["select_list"][1:]
             # DuckDB's reading of its own writing of a VALUES list: a
             # subquery named as the list is, that is ``SELECT *`` of it.
             wrapped = _without_locations(_statement_of(_ask(
@@ -1211,9 +1340,31 @@ def _pattern(kind: str) -> Dict[str, Any]:
 _NOT_ASKED = object()
 
 
+def _grouping_by_content(select: Dict[str, Any]) -> Dict[str, Any]:
+    """*select* with each of its several grouping sets given as the
+    expressions in it.
+
+    DuckDB numbers the expressions of a GROUP BY as they are written, and
+    writes ``ROLLUP(region, product), year`` as ``GROUPING SETS ((year),
+    (region, year), (region, product, year))``, where ``year`` comes first:
+    the same sets by other numbers.  The order of the sets, and a set that is
+    there twice, are kept.
+    """
+    sets, held = select.get("group_sets"), select.get("group_expressions")
+    if not (isinstance(sets, list) and len(sets) > 1 and isinstance(held, list)):
+        return select
+    texts = [json.dumps(expression, sort_keys=True, default=str) for expression in held]
+    try:
+        by_content = [sorted(texts[number] for number in numbers) for numbers in sets]
+    except (TypeError, IndexError):
+        return select
+    return dict(select, group_sets=by_content, group_expressions=sorted(texts))
+
+
 def _values_as_they_are(node: Any, shape: Any = _NOT_ASKED) -> Any:
     """*node* (without locations) with DuckDB's reading of its own writing of
-    a VALUES list taken for the list.
+    a VALUES list taken for the list, and grouping sets held by what is in
+    them (``_grouping_by_content``).
 
     Only that: a subquery that has the list's own name, no column names, no
     sample, and is ``SELECT *`` of the list with nothing else, which is the
@@ -1222,15 +1373,15 @@ def _values_as_they_are(node: Any, shape: Any = _NOT_ASKED) -> Any:
     """
     if shape is _NOT_ASKED:
         shape = _pattern("values")
-    if shape is None:
-        return node                           # this DuckDB reads it another way
     if isinstance(node, list):
         return [_values_as_they_are(item, shape) for item in node]
     if not isinstance(node, dict):
         return node
     out = {key: _values_as_they_are(value, shape) for key, value in node.items()}
-    if out.get("type") != "SUBQUERY" or "class" in out:
-        return out
+    if out.get("type") == "SELECT_NODE":
+        return _grouping_by_content(out)
+    if out.get("type") != "SUBQUERY" or "class" in out or shape is None:
+        return out                            # (None: this DuckDB reads it another way)
     around, statement, select = shape
     held = out.get("subquery")
     inner = held.get("node") if isinstance(held, dict) else None
@@ -1335,7 +1486,7 @@ def _has_positional_names(query: Any, aliases: Any) -> bool:
 class _Frame:
     """One SELECT: the tables its FROM names, and what it asks of them."""
 
-    __slots__ = ("tables", "every_column", "can_prune", "other_sources", "aliases")
+    __slots__ = ("tables", "every_column", "can_prune", "other_sources", "aliases", "items")
 
     def __init__(self) -> None:
         self.tables: List[int] = []                  # positions in ``_Walk.tables``
@@ -1343,6 +1494,54 @@ class _Frame:
         self.can_prune = True
         self.other_sources = False
         self.aliases: FrozenSet[str] = frozenset()   # the aliases its select list gives
+        self.items: List[Any] = []                   # its select list
+
+
+def _relations_seen(ref: Any) -> List[Tuple[Dict[str, Any], str]]:
+    """The relations of a FROM clause a query can name, each with its name."""
+    if not isinstance(ref, dict):
+        return []
+    if ref.get("type") == "JOIN":
+        right = [] if str(ref.get("join_type") or "").upper() in {"SEMI", "ANTI"} else [ref.get("right")]
+        return [seen for side in (ref.get("left"), *right) for seen in _relations_seen(side)]
+    name = ref.get("alias") or ref.get("table_name")
+    return [(ref, name_as_compared(name))] if isinstance(name, str) and name else []
+
+
+def _parts_of_conditions(join: Any) -> Set[str]:
+    """The first part of every column named in the condition of *join*, and
+    in those of the joins its right side is made of."""
+    named: Set[str] = set()
+    pending = [join.get("condition")]
+    sides = [join.get("right")]
+    while sides:
+        side = sides.pop()
+        if isinstance(side, dict) and side.get("type") == "JOIN":
+            pending.append(side.get("condition"))
+            sides += [side.get("left"), side.get("right")]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            parts = item.get("column_names") or [item.get("relation_name")]
+            if isinstance(parts, list) and parts and isinstance(parts[0], str):
+                named.add(name_as_compared(parts[0]))
+            pending.extend(item.values())
+    return named
+
+
+def _text_is_not_the_value(value: Dict[str, Any]) -> bool:
+    """Whether a value of a PIVOT may be equal to one of another text: it has
+    letters, or is the 0.0 of a FLOAT, which is -0.0 as well.  (The 0 of an
+    integer and the 0.00 of a decimal have one text.)"""
+    held = value.get("value")
+    if isinstance(held, str):
+        return held.lower() != held.upper() or held in ("0.0", "-0.0")
+    kind = value.get("type") or {}
+    if kind.get("id") == "DECIMAL":
+        return (kind.get("type_info") or {}).get("scale") == 1 and held in (0, {"upper": 0, "lower": 0})
+    return isinstance(held, float) and held == 0
 
 
 class _Walk:
@@ -1380,6 +1579,24 @@ class _Walk:
         # written in its place): see ``_written_as_it_is_read``.  Made after
         # the walk, so that the tree can be had with and without them.
         self.replacements: List[Tuple[Any, Any, Dict[str, Any], Optional[Dict[str, Any]]]] = []
+        # What a name can be that the SELECT being walked does not have: a
+        # column that is no stored one, or one of these names; and the names
+        # of the lambda parameters around it.
+        self.derived_around = False
+        self.names_around: FrozenSet[str] = frozenset()
+        # In the arguments of a FROM's function: whether what stands before it
+        # there gives stored columns only.
+        self.stored_before: Optional[bool] = None
+        self.parameters: FrozenSet[str] = frozenset()
+        # (a call DuckDB can crash on, what its columns are): judged when the
+        # whole query is known.  See ``engine_hazards``.
+        self.hazards: List[Tuple[Dict[str, Any], Any]] = []
+        # The right sides of SEMI and ANTI joins that go by a name of the
+        # left side: see ``_right_side_apart``.
+        self.apart: List[Dict[str, Any]] = []
+        self.not_apart: Optional[str] = None         # ... that cannot be named otherwise
+        self.pivots = False
+        self.one_name_as_written: Optional[str] = None
 
     # -- relations ---------------------------------------------------------
 
@@ -1453,6 +1670,26 @@ class _Walk:
             return None
         return (position,), name
 
+    def _only_stored(self, frame: _Frame) -> bool:
+        """Whether every column the FROM of *frame* gives is a stored one,
+        under its own name."""
+        return not frame.other_sources and not any(
+            self.is_cte[at] or self.tables[at].get("column_name_alias") for at in frame.tables)
+
+    def column_is(self, frame: Optional[_Frame], derived: bool,
+                  names_around: FrozenSet[str], parameters: FrozenSet[str],
+                  node: Dict[str, Any]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """What a column written in *frame* can be (``engine_hazards.ColumnIs``)."""
+        parts = [name_as_compared(p) for p in (node.get("column_names") or []) if isinstance(p, str)]
+        if frame is None or not parts or parts[0] in parameters:
+            return False, None
+        own = self.own_table(parts[0], frame) if len(parts) > 1 else None
+        if own is not None:
+            return not self.tables[own].get("column_name_alias"), None
+        called_so = next((item for item in frame.items if isinstance(item, dict)
+                          and item.get("alias") and name_as_compared(item["alias"]) == parts[0]), None)
+        return not derived and parts[0] not in names_around, called_so
+
     def relation(self, ref: Any, ctes: FrozenSet[str], frame: Optional[_Frame]) -> None:
         if not isinstance(ref, dict) or "class" in ref:
             raise EngineReadingError(
@@ -1503,6 +1740,8 @@ class _Walk:
                 if isinstance(column, str):
                     self.names.add(name_as_compared(column))
             self.others(ref, ctes, frame, skip=("left", "right", "using_columns"))
+            if str(ref.get("join_type") or "").upper() in {"SEMI", "ANTI"}:
+                self._right_side_apart(ref)
             return
 
         if kind == "TABLE_FUNCTION":
@@ -1516,8 +1755,13 @@ class _Walk:
                     "only named tables may be queried; table functions such as "
                     f"{str(name or '?').lower()}() are not permitted on the read path")
 
+        if kind == "PIVOT":
+            self._pivot(ref, ctes)
+
         # A subquery, VALUES, a row generator, or no FROM at all: what it
         # holds is walked like everything else.
+        # A subquery here can name the columns of what stands before it.
+        only_stored = frame is None or self._only_stored(frame)
         if frame is not None and kind not in {"EMPTY", "EMPTY_FROM"}:
             frame.other_sources = True
         if isinstance(ref.get("alias"), str) and ref.get("alias"):
@@ -1525,26 +1769,138 @@ class _Walk:
         if kind == "SUBQUERY":
             query = ref.get("subquery")
             named = _has_positional_names(query, ref.get("column_name_alias"))
-            self.named_query(query, ctes, not named)
+            self.named_query(query, ctes, not named, within=(only_stored, frozenset()))
             self.others(ref, ctes, frame, skip=("subquery",))
-        else:
+        elif kind != "PIVOT":
+            self.stored_before = only_stored
             self.others(ref, ctes, frame, skip=())
+            self.stored_before = None
+
+    def _pivot(self, ref: Dict[str, Any], ctes: FrozenSet[str]) -> None:
+        """Walk a PIVOT or an UNPIVOT.
+
+        What stands under it is a FROM of its own: the names in it are those
+        of its source, and the query around it sees none of the source's
+        tables, only what is made of them.  The rows it makes are of all rows
+        of the source and, unless a GROUP BY names them, one for each
+        different value of every column that is not used up: a table that
+        stands there is read in full, whatever the query names, and no
+        condition of the query around it rules out a file of it.
+        """
+        self.pivots = True
+        inner = _Frame()
+        inner.can_prune = False
+        self.relation(ref.get("source"), ctes, inner)
+        for position in inner.tables:
+            self.all_columns[position] = True
+        aggregates = ref.get("aggregates") or []
+        for index, item in enumerate(aggregates):
+            if isinstance(item, dict) and item.get("filter") is not None:
+                # DuckDB (1.5.5) puts its own condition in the place of it.
+                raise ValueError(
+                    "a FILTER on the aggregate of a PIVOT is not applied by DuckDB; put the "
+                    "condition in the query the PIVOT reads, or in a CASE inside the aggregate")
+            first_rewrite = len(self.replacements)
+            self.walk_slot(aggregates, index, item, ctes, inner)
+            if len(aggregates) > 1 and isinstance(item, dict) and not item.get("alias"):
+                # Its text is part of the names of the columns.
+                self.name_sensitive_rewrites.update(
+                    id(original) for _, _, original, _ in self.replacements[first_rewrite:])
+        entries = [pivot.get("entries") or [] for pivot in ref.get("pivots") or []]
+        if aggregates and math.prod(map(len, entries)) > PIVOT_BY_FILTERS and any(
+                _text_is_not_the_value(value)
+                for listed in entries for entry in listed for value in entry.get("values") or []):
+            raise ValueError(
+                f"a PIVOT by more than {PIVOT_BY_FILTERS} values with letters in them, or with 0.0 "
+                "among them, is not answered: DuckDB would tell upper and lower case, and 0.0 and "
+                "-0.0, apart there and nowhere else; name fewer values")
+        # Columns it names without writing them as such: its GROUP BY, and
+        # what an UNPIVOT turns.
+        named = list(ref.get("groups") or [])
+        if not aggregates:
+            named += [value.get("value") for listed in entries for entry in listed
+                      for value in entry.get("values") or []]
+        self.columns.extend(([name_as_compared(name)], inner) for name in named if isinstance(name, str))
+        self.others(ref, ctes, inner, skip=("source", "aggregates", "alias"))
+        self.selects.append((inner, frozenset()))
+
+    def names_of_stored_tables(self) -> Optional[Tuple[FrozenSet[str], FrozenSet[str]]]:
+        """In a query with a PIVOT: the names that are written where nothing
+        but stored tables is read, and those written where a stored table is
+        read beside something else, or where that is not known.  A name in
+        neither is one of what the query makes, as the columns of a PIVOT
+        are, which no parser can tell from a table's.  None for any other
+        query."""
+        if not self.pivots:
+            return None
+        stored, perhaps = set(), set()
+        for parts, frame in self.columns:
+            tables = [at for at in frame.tables if not self.is_cte[at]] if frame is not None else []
+            made = frame is not None and (frame.other_sources or len(tables) < len(frame.tables))
+            if (tables and not made) or (len(parts) > 1 and self.own_table(parts[0], frame) is not None):
+                stored.update(parts)
+            elif tables or not made:
+                perhaps.update(parts)
+        return frozenset(stored), frozenset(perhaps - stored)
+
+    def _right_side_apart(self, join: Dict[str, Any]) -> None:
+        """Note what of the right side of a SEMI or ANTI join goes by a name
+        the left side has too.
+
+        Nothing but the join's own condition can name the right side, and
+        DuckDB takes its names away after the join, by name: with
+        ``orders ANTI JOIN archive.orders`` (two lakes' tables, ``orders``
+        both of them in the query DuckDB is given) the left side lost its
+        name as well.  A column of it was then not found, or was taken from
+        the query around it: ``WHERE i.order_id IN (SELECT order_id FROM
+        orders ANTI JOIN archive.orders USING (order_id))`` held for every
+        row.  Such a right side is given a name of its own (``_read``); where
+        a condition uses the name, which side it means cannot be told, and
+        the query is refused.  So is one that is run as it is written, when
+        DuckDB takes the two for one there: two equal aliases, or one table
+        twice.
+        """
+        def as_duckdb_knows_it(ref):
+            return True if ref.get("alias") else name_as_compared(ref.get("schema_name") or "")
+
+        left: Dict[str, set] = {}
+        for ref, name in _relations_seen(join.get("left")):
+            left.setdefault(name, set()).add(as_duckdb_knows_it(ref))
+        both = [(ref, name) for ref, name in _relations_seen(join.get("right")) if name in left]
+        if not both:
+            return
+        for ref, name in both:
+            if as_duckdb_knows_it(ref) in left[name]:
+                self.one_name_as_written = self.one_name_as_written or name
+        shared = {name for _, name in both}
+        for part in _parts_of_conditions(join):
+            if part in shared:
+                self.not_apart = self.not_apart or part
+                return
+        self.apart.extend(ref for ref, _ in both)
 
     # -- queries -----------------------------------------------------------
 
     def named_query(self, value: Any, ctes: FrozenSet[str], names_matter: bool,
-                    heads_the_result: bool = False) -> None:
+                    heads_the_result: bool = False,
+                    within: Tuple[bool, FrozenSet[str]] = (True, frozenset())) -> None:
         """Walk a query that is part of another.  *heads_the_result* says
         that its names are the names of the query it is part of (the query
         after a WITH, the left side of a set operation), and so the result's
-        where that one's are."""
+        where that one's are.  *within* says of the SELECT it stands in
+        whether its columns are stored ones, and which names it gives."""
         previous = self.output_names_matter, self.heads_the_result
+        around = self.derived_around, self.names_around, self.stored_before
+        self.derived_around = self.derived_around or not within[0]
+        self.names_around |= within[1]
+        self.stored_before = None
         self.output_names_matter = names_matter
         self.heads_the_result = heads_the_result and self.heads_the_result
         try:
             self.walk(value, ctes, None)
         finally:
             self.output_names_matter, self.heads_the_result = previous
+            self.derived_around, self.names_around, self.stored_before = around
 
     def preserve_quantified_names(self, indexes: tuple) -> None:
         """Get implicit names from DuckDB before changing any expression.
@@ -1727,6 +2083,7 @@ class _Walk:
             frame = _Frame()
             frame.can_prune = not bool(node.get("sample"))
             items = node.get("select_list") or []
+            frame.items = items
             frame.aliases = frozenset(
                 name_as_compared(str(item.get("alias"))) for item in items
                 if isinstance(item, dict) and item.get("alias"))
@@ -1823,6 +2180,13 @@ class _Walk:
                 self.columns.append((qualifier, frame))
                 if len(qualifier) == 1:
                     self.single_names.add(qualifier[0])
+        if is_a_hazard(node):
+            stored = self.stored_before
+            if stored is None:
+                stored = frame is not None and self._only_stored(frame)
+            self.hazards.append((node, functools.partial(
+                self.column_is, frame, self.derived_around or not stored,
+                self.names_around, self.parameters)))
 
         if expression == "SUBQUERY":
             if node.get("subquery_type") == "ANY":
@@ -1857,7 +2221,9 @@ class _Walk:
                     len(items) == 1 and subquery.get("type") == "SELECT_NODE"
                     and _holds_no_local_time(items[0]),
                 ))
-            self.named_query(node.get("subquery"), ctes, False)
+            self.named_query(node.get("subquery"), ctes, False, within=(
+                frame is not None and self._only_stored(frame),
+                frame.aliases if frame is not None else frozenset()))
             self.others(node, ctes, frame, skip=("subquery",))
             return None
         if expression == "COLUMN_REF":
@@ -1896,7 +2262,14 @@ class _Walk:
             self.every_column_everywhere = True
 
         first_rewrite = len(self.replacements)
+        parameters = self.parameters
+        if expression == "LAMBDA":
+            named = node.get("lhs") or {}
+            self.parameters = parameters | frozenset(
+                name_as_compared(part) for item in [named, *(named.get("children") or [])]
+                for part in item.get("column_names") or [] if isinstance(part, str))
         self.others(node, ctes, frame, skip=())
+        self.parameters = parameters
         if isinstance(name, str) and name.casefold() == "alias":
             self.name_sensitive_rewrites.update(
                 id(original) for _, _, original, _ in self.replacements[first_rewrite:]
@@ -2173,9 +2546,12 @@ def _read(sql: str, row_cap: Optional[int], local_quantifiers: tuple = ()) -> En
     unsafe = unsafe_optimizers(sql, statement)
     counts_rows_only = _counts_rows_only(node)
     row_policy_limit = _limit_for_row_policy(node)
+    first_rows_sorted_by = _first_rows_by_window(statement)
 
     walk = _Walk()
     walk.query(node, frozenset())
+    for call, column_is in walk.hazards:
+        refuse_a_hazard(call, column_is)
     if local_quantifiers:
         walk.preserve_quantified_names(local_quantifiers)
 
@@ -2245,6 +2621,17 @@ def _read(sql: str, row_cap: Optional[int], local_quantifiers: tuple = ()) -> En
         table["schema_name"] = ""
         if not alias:
             table["alias"] = name
+    # A query with an unnamed output of a subquery is run as it is written,
+    # over views that have the names of its tables: two lakes' tables are told
+    # apart there.
+    one_name = walk.one_name_as_written if walk.unnamed_subquery_output else walk.not_apart
+    if one_name is not None:
+        raise ValueError(
+            f"both sides of a SEMI or ANTI JOIN are called '{one_name}'; "
+            f"give each table an alias of its own")
+    if not walk.unnamed_subquery_output:
+        for position, ref in enumerate(walk.apart):
+            ref["alias"] = f"__st_{_NONCE}_right_{position}__"
     expected = {placeholder: sum(1 for t in tables if t.placeholder == placeholder)
                 for placeholder in placeholders.values()}
     selects = []
@@ -2286,20 +2673,7 @@ def _read(sql: str, row_cap: Optional[int], local_quantifiers: tuple = ()) -> En
         statement, walk, as_it_is, expected,
     )
     if template is None:
-        if walk.name_sensitive_rewrites:
-            raise EngineReadingError(
-                "DuckDB cannot rewrite an unnamed expression while keeping its name; "
-                "give the column an alias"
-            )
-        for container, key, _constant, replacement in walk.replacements:
-            if replacement is not None:
-                container[key] = replacement
-        try:
-            template = _written_by_duckdb(statement, expected)
-        except EngineReadingError as unfaithful:
-            template = _written_by_sqlglot(sql, placeholders, as_it_is, expected, row_cap)
-            if template is None:
-                raise unfaithful
+        template = _written_otherwise(sql, statement, walk, placeholders, as_it_is, expected, row_cap)
 
     return EngineReading(
         template=template,
@@ -2317,7 +2691,125 @@ def _read(sql: str, row_cap: Optional[int], local_quantifiers: tuple = ()) -> En
         quantified_operands=tuple(walk.quantified_operands),
         quantified_sides=tuple(sides),
         unsafe_optimizers=unsafe,
+        first_rows_sorted_by=first_rows_sorted_by,
+        names_of_stored_tables=walk.names_of_stored_tables(),
     )
+
+
+def _written_otherwise(
+        sql: str,
+        statement: Dict[str, Any],
+        walk: _Walk,
+        placeholders: Dict[Tuple[str, str, str], str],
+        as_it_is: Dict[str, Any],
+        expected: Dict[str, int],
+        row_cap: Optional[int],
+) -> str:
+    """A writing of *statement* DuckDB reads as the query, once the one that
+    keeps its literals (``_written_with_literals``) is not: DuckDB's own,
+    SQLGlot's, and DuckDB's with each cross join named as one."""
+    def by_duckdb() -> str:
+        for container, key, _constant, replacement in walk.replacements:
+            if replacement is not None:
+                container[key] = replacement
+        try:
+            return _written_by_duckdb(statement, expected)
+        finally:
+            for container, key, constant, _replacement in reversed(walk.replacements):
+                container[key] = constant
+
+    # Its writing of the literals changes the name of an unnamed output.
+    keeps_names = not walk.name_sensitive_rewrites
+    refusal = EngineReadingError(
+        "DuckDB cannot rewrite an unnamed expression while keeping its name; "
+        "give the column an alias"
+    )
+    if keeps_names:
+        try:
+            return by_duckdb()
+        except EngineReadingError as unfaithful:
+            refusal = unfaithful
+        written = _written_by_sqlglot(sql, placeholders, as_it_is, expected, row_cap)
+        if written is not None:
+            return written
+    if _cross_joins_named(statement):
+        written = _written_with_literals(statement, walk, _without_locations(statement), expected)
+        if written is not None:
+            return written
+        if keeps_names:
+            try:
+                return by_duckdb()
+            except EngineReadingError:
+                pass
+    raise refusal
+
+
+def _cross_joins_named(node: Any) -> bool:
+    """Make the CROSS JOINs of the tree under *node* that DuckDB does not
+    write as they are INNER JOINs on a condition that always holds; whether
+    there was one and it could be done.
+
+    DuckDB writes a cross join as a comma, and ``a CROSS JOIN b JOIN c ON
+    ...`` as ``a, b JOIN c ON ...``, where the condition cannot name ``a``:
+    another tree, and the query was refused.  The rows, their columns and the
+    order of the columns are the same.  The cross joins a FROM clause is a
+    list of (``a, b, c``) stay as they are.
+
+    Not where a join stands on the right of a join and may name something
+    outside itself: there DuckDB (1.5.5) does not give the two the same rows.
+    """
+    found: List[Dict[str, Any]] = []
+    pending: List[Tuple[Any, bool]] = [(node, True)]         # ..., in a list of relations
+    while pending:
+        item, listed = pending.pop()
+        if isinstance(item, list):
+            pending.extend((child, True) for child in item)
+        elif isinstance(item, dict):
+            cross = item.get("type") == "JOIN" and item.get("ref_type") == "CROSS"
+            if cross and not listed:
+                found.append(item)
+            if item.get("type") == "JOIN" and (item.get("right") or {}).get("type") == "JOIN" \
+                    and ((cross and not listed) or _holds_a_cross_join(item["right"])) \
+                    and _may_name_what_is_outside(item["right"]):
+                return False
+            pending.extend((value, (cross and listed) if key == "left" else key not in ("right", "source"))
+                           for key, value in item.items())
+    for join in found:
+        join.update(ref_type="REGULAR", join_type="INNER", condition=_pattern("always"))
+    return bool(found)
+
+
+def _holds_a_cross_join(relation: Any) -> bool:
+    if not isinstance(relation, dict) or relation.get("type") != "JOIN":
+        return False
+    return (relation.get("ref_type") == "CROSS" or _holds_a_cross_join(relation.get("left"))
+            or _holds_a_cross_join(relation.get("right")))
+
+
+def _may_name_what_is_outside(item: Any, known: FrozenSet[str] = frozenset()) -> bool:
+    """Whether a column named in *item*, a relation, may be one of something
+    that is not in it.  A name with no qualifier may.  *known* are the
+    relations of *item* that can be named where this one stands."""
+    if isinstance(item, list):
+        return any(_may_name_what_is_outside(child, known) for child in item)
+    if not isinstance(item, dict):
+        return False
+    if item.get("class") == "COLUMN_REF":
+        parts = item.get("column_names") or [""]
+        return len(parts) < 2 or name_as_compared(str(parts[0])) not in known
+    if item.get("relation_name"):                             # x.*
+        return name_as_compared(str(item["relation_name"])) not in known
+    source = item.get("from_table") if item.get("type") == "SELECT_NODE" else item
+    sides = [source]
+    while sides:
+        side = sides.pop()
+        # (The type of a constant's value is a dictionary, not a name.)
+        kind = side.get("type") if isinstance(side, dict) and "class" not in side else None
+        if kind == "JOIN":
+            sides += [side.get("left"), side.get("right")]
+        elif isinstance(kind, str) and kind in _RELATIONS:
+            known = known | {name_as_compared(str(side.get("alias") or side.get("table_name") or ""))}
+    return any(_may_name_what_is_outside(child, known) for child in item.values())
 
 
 def _placed(written: str, expected: Dict[str, int]) -> bool:

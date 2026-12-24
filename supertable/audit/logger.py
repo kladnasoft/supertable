@@ -15,17 +15,21 @@ Compliance: DORA Art. 6(5), 10; SOC 2 CC7.1.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import logging
+import os
 import queue
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from supertable.audit.events import AuditEvent, INSTANCE_ID
+from supertable import redis_keys as RK
+from supertable.audit.events import AuditEvent, INSTANCE_ID, _build_instance_id
 from supertable.audit.chain import (
     InstanceChain,
     compute_batch_hash,
@@ -98,6 +102,10 @@ class AuditDeliveryError(RuntimeError):
     """An audit event was refused, could not be delivered, or flush timed out."""
 
 
+class AuditLoggerStopped(AuditDeliveryError):
+    """The event was refused because this logger has been stopped."""
+
+
 # ---------------------------------------------------------------------------
 # NullAuditLogger (no-op when auditing is disabled)
 # ---------------------------------------------------------------------------
@@ -120,6 +128,11 @@ class NullAuditLogger:
 # ---------------------------------------------------------------------------
 
 _QUEUE_MAX = 10_000  # Bounded queue — backpressure at this depth
+_STOP_TIMEOUT_S = 7.0  # How long stop() waits for the queued events
+_REDIS_RETRY_S = 30.0  # Pause between two attempts to set up the Redis writer
+_OWNER_PID = os.getpid()  # The process INSTANCE_ID names
+# By organization: the worker that writes the hash chain of this process.
+_CHAIN_WORKERS: Dict[str, threading.Thread] = {}
 _WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="audit-webhook")
 _WEBHOOK_SLOTS = threading.BoundedSemaphore(16)
 
@@ -131,15 +144,27 @@ class AuditLogger:
       1. get_audit_logger(org) → returns cached AuditLogger
       2. emit(event) → enqueues, returns immediately
       3. Background worker drains queue → writes to Redis and Parquet
-      4. stop() → signals worker to drain and exit
+      4. stop() → no further events; the worker drains the queue and exits
     """
 
+    # The name of this logger's hash chain, stamped on its events. It differs
+    # from INSTANCE_ID in a forked child, and in a logger that could not read
+    # where its chain had got to.
+    _instance_id = INSTANCE_ID
+    _redis_retry_at = 0.0
+    _continues_chain = False
+
     def __init__(self, organization: str, config: Optional[AuditConfig] = None):
+        # Refuses a name that is no organization before anything is stored
+        # under it.
+        RK.audit_stream(organization)
         self._org = organization
+        if os.getpid() != _OWNER_PID:
+            self._instance_id = _build_instance_id()
         self._config = config or AuditConfig.from_settings()
         self._queue: queue.Queue[Optional[AuditEvent]] = queue.Queue(maxsize=_QUEUE_MAX)
         self._stop_event = threading.Event()
-        self._chain = InstanceChain(instance_id=INSTANCE_ID)
+        self._chain = InstanceChain(instance_id=self._instance_id)
         self._chain_lock = threading.Lock()
         self._delivery_lock = threading.Lock()
         self._completion = threading.Condition()
@@ -171,17 +196,20 @@ class AuditLogger:
     def _init_redis(self) -> None:
         """Initialize Redis Stream writer."""
         try:
-            from supertable.redis_infra import redis_client
-            from supertable.audit.writer_redis import RedisAuditWriter
+            from supertable.audit.writer_redis import RedisAuditWriter, audit_redis
             self._redis_writer = RedisAuditWriter(
-                redis_client=redis_client,
+                redis_client=audit_redis(),
                 org=self._org,
-                instance_id=INSTANCE_ID,
+                instance_id=self._instance_id,
                 maxlen=self._config.redis_stream_maxlen,
                 dedup_ttl_sec=self._config.redis_stream_ttl_hours * 3600,
             )
         except Exception as e:
-            logger.error("[audit] Failed to initialize Redis writer: %s — events will be logged only", e)
+            self._redis_retry_at = time.monotonic() + _REDIS_RETRY_S
+            logger.error(
+                "[audit] Failed to initialize the Redis writer for %s: %s — until Redis answers, "
+                "events are written to Parquet only", self._org, e,
+            )
 
     def _init_parquet(self) -> None:
         """Initialize Parquet writer (warm tier)."""
@@ -192,35 +220,66 @@ class AuditLogger:
             logger.error("[audit] Failed to initialize Parquet writer: %s", e)
 
     def _restore_chain(self) -> None:
-        """Restore chain state from Redis on startup."""
+        """Restore chain state from Redis on startup.
+
+        If Redis cannot say where the chain had got to, or a stopped logger
+        still adds its last events to it, this logger begins a chain of its
+        own, under an instance ID of its own: its events are recorded and can
+        be verified, and the earlier chain keeps its head.
+        """
         if not self._config.hash_chain:
             return
-        if not self._redis_writer:
-            raise AuditDeliveryError("Cannot restore the audit chain without Redis")
+        stopped = _CHAIN_WORKERS.get(self._org)
+        still_writing = stopped is not None and stopped.is_alive()
         try:
+            if still_writing:
+                raise RuntimeError("the logger stopped before still delivers its events")
+            if self._redis_writer is None:
+                raise ConnectionError("no Redis writer")
             head, count = self._redis_writer.load_chain_head()
         except Exception as e:
-            raise AuditDeliveryError(f"Cannot restore the audit chain: {e}") from e
+            earlier = self._instance_id
+            # Cut, so that a long host name does not push the new part out of
+            # the Redis key of the chain head (64 characters).
+            self._instance_id = f"{earlier[:55]}-{uuid.uuid4().hex[:8]}"
+            self._chain = InstanceChain(instance_id=self._instance_id)
+            if self._redis_writer is not None:
+                self._redis_writer._instance_id = self._instance_id
+            logger.log(
+                logging.WARNING if still_writing else logging.ERROR,
+                "[audit] Cannot continue the chain of %s/%s: %s — a new chain begins as %s",
+                self._org, earlier, e, self._instance_id,
+            )
+            return
+        self._continues_chain = True
         if head:
             self._chain.head = head
             self._chain.batch_count = count
             logger.info(
                 "[audit] Restored chain for %s/%s: head=%s, batches=%d",
-                self._org, INSTANCE_ID, head[:16] + "...", count,
+                self._org, self._instance_id, head[:16] + "...", count,
             )
 
     # ── Public API ─────────────────────────────────────────
 
     def emit(self, event: AuditEvent) -> None:
-        """Enqueue an event or raise :class:`AuditDeliveryError` when full."""
+        """Enqueue an event or raise :class:`AuditDeliveryError` when the
+        queue is full or the logger has been stopped."""
+        accepted = True
+        # One lock for the stop flag and the queue: after stop() has set the
+        # flag nothing is added, so the worker leaves no event behind.
         with self._completion:
-            self._pending_events += 1
-        try:
-            self._queue.put_nowait(event)
-        except queue.Full:
-            with self._completion:
-                self._pending_events -= 1
-                self._completion.notify_all()
+            if self._stop_event.is_set():
+                raise AuditLoggerStopped(
+                    f"The audit logger of {self._org} is stopped; "
+                    f"event {event.event_id} was not accepted"
+                )
+            try:
+                self._queue.put_nowait(event)
+                self._pending_events += 1
+            except queue.Full:
+                accepted = False
+        if not accepted:
             with self._stats_lock:
                 self._stats["total_dropped"] += 1
                 self._stats["total_delivery_errors"] += 1
@@ -238,9 +297,14 @@ class AuditLogger:
                 self._completion.notify_all()
 
     def flush(self, timeout_s: float = 2.0) -> None:
-        """Drain queued and worker-owned events, then report delivery failures."""
+        """Wait until every accepted event is delivered, then report failures.
+
+        The worker delivers them, so that a sink that hangs cannot hold the
+        caller longer than *timeout_s*. Without a worker the events are
+        delivered here.
+        """
         deadline = time.monotonic() + max(0.0, timeout_s)
-        while time.monotonic() <= deadline:
+        while not (self._thread and self._thread.is_alive()):
             events = self._drain_queue(
                 max_items=max(1, self._config.batch_size),
                 deadline=deadline,
@@ -258,8 +322,10 @@ class AuditLogger:
             while self._pending_events:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self._record_failure("audit flush timed out with events in flight")
-                    raise AuditDeliveryError("Audit flush timed out with events in flight")
+                    raise AuditDeliveryError(
+                        f"Audit flush timed out with events in flight: {self._pending_events} "
+                        f"event(s) of {self._org} not delivered after {timeout_s:g} s"
+                    )
                 self._completion.wait(remaining)
 
         if self._delivery_failures:
@@ -267,16 +333,26 @@ class AuditLogger:
                 "Audit delivery failed: " + "; ".join(self._delivery_failures[-16:])
             )
 
-    def stop(self) -> None:
-        """Signal the worker, drain remaining events, and report final failures."""
-        self._stop_event.set()
+    def _begin_stop(self) -> None:
+        """Accept no further event; the worker delivers what is queued and ends."""
+        with self._completion:
+            self._stop_event.set()
         try:
             self._queue.put_nowait(None)
         except queue.Full:
-            pass  # The stop event also wakes the worker after its bounded wait.
+            pass  # The worker has events to take and sees the stop event then.
+
+    def stop(self, timeout_s: float = _STOP_TIMEOUT_S) -> None:
+        """Stop accepting events, wait for the queued ones, and report failures.
+
+        Raises :class:`AuditDeliveryError` with the number of events left when
+        they are not delivered within *timeout_s*; the worker goes on with them
+        as long as the process lives.
+        """
+        self._begin_stop()
+        self.flush(timeout_s=timeout_s)
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=5.0)
-        self.flush(timeout_s=2.0)
+            self._thread.join(timeout=1.0)  # Nothing is left; it is on its way out.
 
     @property
     def stats(self) -> Dict[str, int]:
@@ -292,22 +368,29 @@ class AuditLogger:
             daemon=True,
         )
         self._thread.start()
-        logger.info("[audit] Started worker for org=%s instance=%s", self._org, INSTANCE_ID)
+        if self._continues_chain:
+            for org in [org for org, worker in list(_CHAIN_WORKERS.items()) if not worker.is_alive()]:
+                _CHAIN_WORKERS.pop(org, None)
+            _CHAIN_WORKERS[self._org] = self._thread
+        logger.info("[audit] Started worker for org=%s instance=%s", self._org, self._instance_id)
 
     def _worker_loop(self) -> None:
         batch_wait = min(self._config.flush_interval_sec, 5.0)
         backoff = 0.1
 
-        while not self._stop_event.is_set():
+        while True:
+            # Asked before the queue: nothing is added once it is set, so an
+            # empty queue after that is the end.
+            stopping = self._stop_event.is_set()
             try:
-                first = self._queue.get(timeout=batch_wait)
+                first = self._queue.get(block=not stopping, timeout=batch_wait)
                 if first is None:
                     continue  # Sentinel — check stop flag
 
                 events = [first]
                 events.extend(self._drain_queue(
                     max_items=self._config.batch_size - 1,
-                    deadline=time.time() + 0.05,
+                    deadline=time.monotonic() + 0.05,
                 ))
                 try:
                     self._write_batch(events)
@@ -315,15 +398,17 @@ class AuditLogger:
                     self._mark_complete(len(events))
                 backoff = 0.1
             except queue.Empty:
-                continue
+                if stopping:
+                    return
             except Exception as e:
                 logger.error("[audit] Worker error for %s: %s", self._org, e)
-                time.sleep(backoff)
+                self._stop_event.wait(backoff)
                 backoff = min(5.0, backoff * 2.0)
 
     def _drain_queue(self, max_items: int, deadline: float) -> List[AuditEvent]:
+        """Take up to *max_items* events until *deadline* (``time.monotonic``)."""
         items: List[AuditEvent] = []
-        while len(items) < max_items and time.time() < deadline:
+        while len(items) < max_items and time.monotonic() < deadline:
             try:
                 item = self._queue.get_nowait()
                 if item is not None:
@@ -385,6 +470,11 @@ class AuditLogger:
                 self._stats["batches_failed"] += 1
             raise error from e
         partition_ms = int(time.time() * 1000)
+        if self._redis_writer is None and time.monotonic() >= self._redis_retry_at:
+            self._init_redis()
+        if self._instance_id != INSTANCE_ID:
+            for value in event_dicts:
+                value["instance_id"] = self._instance_id
 
         if self._config.hash_chain:
             with self._chain_lock:
@@ -491,7 +581,7 @@ class AuditLogger:
             "resource_id": event.resource_id,
             "outcome": event.outcome,
             "detail": event.detail,
-            "instance_id": event.instance_id,
+            "instance_id": self._instance_id,
         }
 
         def _send():
@@ -547,6 +637,21 @@ _ORG_CFG_LOCK = threading.Lock()
 _ORG_CFG_TTL_S: float = 30.0  # toggle takes effect within this many seconds
 
 
+def _forget_loggers_after_fork() -> None:
+    """In a forked child: the parent's loggers have no worker here, their
+    queued events are the parent's to deliver, and their locks may be held."""
+    global _LOGGERS_LOCK, _ORG_CFG_LOCK, _WEBHOOK_EXECUTOR, _WEBHOOK_SLOTS
+    _LOGGERS_LOCK = threading.Lock()
+    _ORG_CFG_LOCK = threading.Lock()
+    _WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="audit-webhook")
+    _WEBHOOK_SLOTS = threading.BoundedSemaphore(16)
+    _LOGGERS.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_loggers_after_fork)
+
+
 def _resolve_config_for(organization: str) -> AuditConfig:
     """Resolve the effective AuditConfig for *organization*.
 
@@ -600,7 +705,7 @@ def get_audit_logger(organization: str) -> "AuditLogger | NullAuditLogger":
         existing = _LOGGERS.get(organization)
         if not config.enabled:
             if existing is not None and not isinstance(existing, NullAuditLogger):
-                to_stop.append(existing)
+                to_stop.append((organization, existing))
                 selected = NullAuditLogger()
                 _LOGGERS[organization] = selected
             elif existing is None:
@@ -618,27 +723,48 @@ def get_audit_logger(organization: str) -> "AuditLogger | NullAuditLogger":
 
         _LOGGERS.move_to_end(organization)
         while len(_LOGGERS) > _LOGGER_CACHE_MAX:
-            _, evicted = _LOGGERS.popitem(last=False)
+            evicted_org, evicted = _LOGGERS.popitem(last=False)
             if not isinstance(evicted, NullAuditLogger):
-                to_stop.append(evicted)
+                to_stop.append((evicted_org, evicted))
 
-    for displaced in to_stop:
+    for displaced_org, displaced in to_stop:
         try:
             displaced.stop()
         except Exception as e:
-            logger.warning("[audit] graceful stop failed for %s: %s", organization, e)
+            logger.error("[audit] graceful stop failed for %s: %s", displaced_org, e)
 
     return selected
 
 
-def shutdown_all() -> None:
-    """Stop all audit loggers. Called on application shutdown."""
+def shutdown_all(timeout_s: float = 10.0) -> Dict[str, str]:
+    """Stop all audit loggers. Called on application shutdown.
+
+    All of them deliver their queued events at the same time, within one
+    *timeout_s*. Returns the organizations whose events were not all delivered,
+    with the reason; an empty dict means that nothing was lost.
+    """
     with _LOGGERS_LOCK:
-        loggers = list(_LOGGERS.items())
+        loggers = [
+            (org, audit_logger) for org, audit_logger in _LOGGERS.items()
+            if not isinstance(audit_logger, NullAuditLogger)
+        ]
         _LOGGERS.clear()
+    failures: Dict[str, str] = {}
+    if not loggers:
+        return failures
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    for _org, audit_logger in loggers:
+        audit_logger._begin_stop()
     for org, audit_logger in loggers:
         try:
-            audit_logger.stop()
+            audit_logger.stop(timeout_s=max(0.0, deadline - time.monotonic()))
         except Exception as e:
-            logger.warning("[audit] Shutdown error for %s: %s", org, e)
+            failures[org] = str(e)
+            logger.error("[audit] Shutdown error for %s: %s", org, e)
     logger.info("[audit] All audit loggers stopped")
+    return failures
+
+
+# The worker is a daemon thread and ends with the interpreter: without this, a
+# script that writes a table and ends loses the event of its write.
+atexit.register(shutdown_all, timeout_s=5.0)

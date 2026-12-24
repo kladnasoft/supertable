@@ -90,6 +90,44 @@ def test_mixed_physical_timestamp_units_are_projected_per_file(monkeypatch):
 
     spark._spark_create_parquet_view(cursor, "tbl", ["/one.parquet", "/two.parquet"])
 
-    sql = cursor.execute.call_args.args[0]
-    assert "timestamp_micros(`event_ts` DIV 1000) AS `event_ts`" in sql
-    assert "SELECT `event_ts` FROM parquet." in sql
+    statements = [call.args[0] for call in cursor.execute.call_args_list]
+    assert "tbl_f0 (`event_ts` BIGINT) USING parquet OPTIONS (path '/one.parquet')" in statements[0]
+    assert "tbl_f1 (`event_ts` TIMESTAMP) USING parquet OPTIONS (path '/two.parquet')" in statements[1]
+    # A value with nanoseconds to lose stops the read, others are exact.
+    assert "timestamp_micros(IF(`event_ts` % 1000 <> 0, raise_error(" in statements[2]
+    assert "`event_ts` DIV 1000)) AS `event_ts` FROM tbl_f0" in statements[2]
+    assert "SELECT `event_ts` FROM tbl_f1" in statements[2]
+
+
+def test_the_session_is_in_utc_before_anything_is_read(monkeypatch):
+    """D-11, D-19: the server's own zone decided what a timestamp showed and
+    which day it fell on, while files are ruled out by bounds in UTC."""
+    monkeypatch.setattr(spark, "_read_parquet_schema", lambda *_args: pa.schema([("event_ts", pa.timestamp("us"))]))
+    cursor = MagicMock()
+    with pytest.raises(Exception):          # the mock describes no result
+        _executor(cursor).execute(
+            _reflection(["/one.parquet"]), SQLParser("lake", "SELECT event_ts FROM t", "duckdb"), None,
+            lambda _event: None,
+        )
+    statements = [call.args[0] for call in cursor.execute.call_args_list]
+    first_view = next(i for i, sql in enumerate(statements) if sql.startswith("CREATE"))
+    settled = statements[:first_view]
+    assert "SET spark.sql.session.timeZone=UTC" in settled
+    assert all(sql.startswith("SET ") for sql in settled)
+    # Nothing in the text of a query stands for a setting, which may hold a key.
+    assert settled[0] == "SET spark.sql.variable.substitute=false"
+
+
+def test_a_server_that_refuses_utc_is_not_read_from():
+    cursor = MagicMock()
+
+    def execute(sql):
+        if "session.timeZone" in sql:
+            raise RuntimeError("SET refused")
+    cursor.execute.side_effect = execute
+
+    with pytest.raises(RuntimeError, match="spark.sql.session.timeZone could not be applied"):
+        _executor(cursor).execute(
+            _reflection(), SQLParser("lake", "SELECT 1 AS v FROM t", "duckdb"), None, lambda _event: None,
+        )
+    assert all(call.args[0].startswith("SET ") for call in cursor.execute.call_args_list)

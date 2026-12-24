@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional, Tuple
 
+from supertable.utils.engine_hazards import is_a_hazard, refuse_a_hazard
 from supertable.utils.sql_compat import normalize_and_parse, texts_and_statements
 
 
@@ -587,18 +588,33 @@ def _judge_row_predicate_as_duckdb_reads_it(text: str) -> None:
         raise ValueError(_NOT_ONE_EXPRESSION)
 
     pending = [argument]
+    hazards, parameters, only_the_row = [], set(), True
     while pending:
         item = pending.pop()
         if isinstance(item, dict):
             if item.get("class") == "SUBQUERY" or "subquery" in item:
                 if not _selects_from_nothing(item.get("subquery")):
                     raise ValueError(_READS_ELSEWHERE)
+                only_the_row = False
+            if item.get("class") == "LAMBDA" and (item.get("expr") or {}).get("class") != "CONSTANT":
+                lhs = item.get("lhs") or {}
+                for named in [lhs, *(lhs.get("children") or [])]:
+                    parameters.update(name.casefold() for name in named.get("column_names") or [])
+            if is_a_hazard(item):
+                hazards.append(item)
             name = item.get("function_name")
             if isinstance(name, str) and name:
                 _refuse_function(name.casefold())
             pending.extend(item.values())
         elif isinstance(item, list):
             pending.extend(item)
+
+    # A column is one of the row that is filtered, unless a lambda or a list
+    # of rows in the predicate gives one of its own.
+    for item in hazards:
+        refuse_a_hazard(item, lambda column: (
+            only_the_row and str((column.get("column_names") or [""])[0]).casefold() not in parameters,
+            None))
 
 
 def _selects_from_nothing(subquery: Any) -> bool:

@@ -6,16 +6,20 @@ import os
 
 from supertable.config.settings import settings
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlparse
 
 import boto3
+from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import ClientError
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from supertable.storage.storage_interface import StorageInterface, StorageRangeReader, _logical_object_key, json_text
+from supertable.storage.storage_interface import (
+    WHOLE_PARQUET_BYTES, ProcessOwned, StorageInterface, StorageRangeReader, _give_own_pools, _put_in_tree,
+    _storage_prefix, json_text,
+)
 
 
 class S3Storage(StorageInterface):
@@ -24,6 +28,11 @@ class S3Storage(StorageInterface):
     - list_files(): one-level listing under a prefix, pattern applied to child basename
     - delete(): deletes a single object if it exists, otherwise deletes all objects under prefix
     """
+
+    client = ProcessOwned()
+    parquet_size_hint = True
+    # Whether the client is one the caller gave, with settings only it knows.
+    _client_given = False
 
     def __init__(
             self,
@@ -40,7 +49,7 @@ class S3Storage(StorageInterface):
             **_: Any,
     ):
         self.bucket_name = bucket_name
-        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
+        self.base_prefix = _storage_prefix(base_prefix)
         if endpoint_url and "://" not in endpoint_url:
             endpoint_url = "https://" + endpoint_url
         if endpoint_url:
@@ -63,6 +72,7 @@ class S3Storage(StorageInterface):
         self._aws_session_token: Optional[str] = aws_session_token
         self._bucket_region_checked: bool = False
 
+        self._client_given = bool(client)
         self.client = client or boto3.client(
             "s3",
             endpoint_url=endpoint_url,
@@ -282,7 +292,22 @@ class S3Storage(StorageInterface):
         except Exception:
             return None
 
+    def _connect_again(self) -> None:
+        """A client of this process, in a child forked after the storage was built."""
+        if not self._client_given:
+            self._rebuild_client()
+            return
+        inherited = S3Storage.client.inherited(self)
+        if isinstance(inherited, BaseClient):
+            def managers():
+                session = inherited._endpoint.http_session
+                return [session._manager, *session._proxy_managers.values()]
+
+            _give_own_pools(managers)
+        self.client = inherited
+
     def _rebuild_client(self) -> None:
+        self._client_given = False
         self.client = boto3.client(
             "s3",
             endpoint_url=self._endpoint_url_arg,
@@ -623,15 +648,22 @@ class S3Storage(StorageInterface):
                     continue
                 suffix = key[len(path):] if path else key
                 parts = [p for p in suffix.split("/") if p]
-                if not parts:
-                    continue
-                cursor = root
-                for i, part in enumerate(parts):
-                    if i == len(parts) - 1:
-                        cursor[part] = None
-                    else:
-                        cursor = cursor.setdefault(part, {})
+                if parts:
+                    _put_in_tree(root, parts)
         return root
+
+    _has_key = _object_exists
+
+    def _list_keys(self, prefix: str) -> Iterator[str]:
+        self._ensure_bucket_region()
+        paginator = self.client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                yield obj["Key"]
+
+    def _delete_key(self, key: str) -> bool:
+        self._call("delete_object", Bucket=self.bucket_name, Key=key)
+        return True
 
     # -------------------------
     # Parquet
@@ -649,10 +681,14 @@ class S3Storage(StorageInterface):
                    ContentType="application/octet-stream",
                    )
 
-    def read_parquet(self, path: str, columns: Optional[List[str]] = None) -> pa.Table:
+    def read_parquet(self, path: str, columns: Optional[List[str]] = None, size: int = 0) -> pa.Table:
         self._ensure_bucket_region()
         try:
-            with pq.ParquetFile(StorageRangeReader(self, path)) as parquet:
+            if not columns or 0 < size <= WHOLE_PARQUET_BYTES:
+                source = pa.BufferReader(self.read_bytes(path))
+            else:
+                source = StorageRangeReader(self, path, whole_up_to=WHOLE_PARQUET_BYTES)
+            with pq.ParquetFile(source, pre_buffer=True) as parquet:
                 proj = self._project_columns(parquet.schema_arrow.names, columns)
                 return parquet.read(columns=proj) if proj else parquet.read()
         except ClientError as e:

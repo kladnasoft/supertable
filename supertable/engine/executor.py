@@ -21,6 +21,7 @@ from supertable.engine.engine_config import resolve_engine_configs, EngineRuntim
 from supertable.utils.spark_clusters import spark_cluster_accepts
 from supertable.data_classes import Reflection, has_row_filter_or_exclusions
 from supertable.config.defaults import logger
+from supertable.utils.diagnostic_redaction import redact_text
 
 
 class Executor:
@@ -153,6 +154,15 @@ class Executor:
                 if engine is Engine.SPARK_SQL:
                     raise ValueError("Use DuckDB for this read or re-encode files with legacy float statistics.")
                 return Engine.DUCKDB
+        if chosen is Engine.SPARK_SQL and settings.SUPERTABLE_SPARK_PROVEN_SQL_ONLY:
+            from supertable.engine.spark_proven_sql import not_proven
+
+            refused = not_proven(reflection, parser)
+            if refused is not None:
+                if engine is Engine.SPARK_SQL:
+                    raise refused
+                logger.info(f"[engine.auto] duckdb — {refused.what} was not proven on Spark")
+                return Engine.DUCKDB
         if chosen is Engine.SPARK_SQL and engine is Engine.AUTO:
             # Redis registration is only a routing hint.  AUTO must prove a real
             # Thrift round trip before it runs the user's query.  Forced Spark
@@ -164,6 +174,24 @@ class Executor:
             if not available:
                 return Engine.DUCKDB
         return chosen
+
+    @staticmethod
+    def _duckdb_answers_instead(error: Exception, engine: Engine) -> bool:
+        """Whether DuckDB is asked for what Spark failed to answer: always
+        where Spark cannot return a type exactly, and under AUTO after every
+        failure but a timeout, whose limit the caller has waited for already.
+        """
+        from supertable.engine.spark_thrift import SparkQueryStopped, UnsupportedSparkResultType
+
+        if isinstance(error, UnsupportedSparkResultType):
+            logger.info("[engine.spark] result type cannot be preserved; retrying with DuckDB")
+            return True
+        if engine is not Engine.AUTO or isinstance(error, SparkQueryStopped):
+            return False
+        # Spark's message goes on with the statement, its plan and a Java stack.
+        reason = redact_text(error).replace("\\n", "\n").partition("\n")[0][:500]
+        logger.warning(f"[engine.auto] Spark did not answer; retrying with DuckDB: {reason}")
+        return True
 
     def stream(
         self,
@@ -202,7 +230,6 @@ class Executor:
 
         used = "duckdb"
         if chosen == Engine.SPARK_SQL:
-            from supertable.engine.spark_thrift import UnsupportedSparkResultType
             rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
             try:
                 handle = self._get_spark().execute(
@@ -215,8 +242,9 @@ class Executor:
                     stream_batch_rows=rows,
                 )
                 used = "spark_sql"
-            except UnsupportedSparkResultType:
-                logger.info("[engine.spark] result type cannot be preserved; retrying with DuckDB")
+            except Exception as error:
+                if not self._duckdb_answers_instead(error, engine):
+                    raise
                 handle = self.duck_exec.stream(
                     reflection=reflection, parser=parser, query_manager=query_manager,
                     timer_capture=timer_capture, log_prefix=log_prefix,
@@ -286,7 +314,6 @@ class Executor:
             used = "duckdb"
 
         elif chosen == Engine.SPARK_SQL:
-            from supertable.engine.spark_thrift import UnsupportedSparkResultType
             try:
                 handle = self._get_spark().execute(
                     reflection=reflection,
@@ -299,8 +326,9 @@ class Executor:
                 )
                 df = materialize(handle)
                 used = "spark_sql"
-            except UnsupportedSparkResultType:
-                logger.info("[engine.spark] result type cannot be preserved; retrying with DuckDB")
+            except Exception as error:
+                if not self._duckdb_answers_instead(error, engine):
+                    raise
                 handle = self.duck_exec.stream(
                     reflection=reflection, parser=parser, query_manager=query_manager,
                     timer_capture=timer_capture, log_prefix=log_prefix,

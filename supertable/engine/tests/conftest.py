@@ -39,10 +39,11 @@ import supertable.super_table  # noqa: F401  (ensure in sys.modules)
 sys.modules["supertable"].engine = sys.modules["supertable.engine"]
 
 
-@pytest.fixture(autouse=True, scope="session")
+@pytest.fixture(autouse=True, scope="package")
 def _suppress_test_log_noise():
     """
-    Suppress INFO/WARNING log output during tests.
+    Suppress INFO/WARNING log output during the tests of this package; a test
+    of another one that runs later looks at what was logged.
 
     Engine code emits expected warnings on error-path tests (presign
     fallback, missing columns, connection reset, etc.).  These are

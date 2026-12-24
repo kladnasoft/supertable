@@ -24,7 +24,9 @@ assert storage.read_json("examples/run.json")["state"] == "ready"
 | `AZURE` | `AzureBlobStorage` | `supertable[azure]` | Blob endpoint/account, container, credentials, prefix |
 | `GCS` or `GCP` | `GCSStorage` | `supertable[gcp]` | Bucket, service-account credentials or default credentials, project, prefix |
 
-Unknown kinds raise `ValueError`. Missing provider dependencies raise an installation error. With no keyword arguments, the factory caches backend instances using backend and storage settings as the key. `reset_storage_cache()` clears that cache and registered module-level references, including Processing's backend slot; it is also registered to run in forked children. Passing keyword arguments bypasses the cache and calls the backend constructor directly. Keyword arguments are constructor arguments, not environment-variable names.
+Unknown kinds raise `ValueError`. Missing provider dependencies raise an installation error. With no keyword arguments, the factory caches backend instances using backend and storage settings as the key. `reset_storage_cache()` clears that cache and registered module-level references, including Processing's backend slot; it also runs in forked children, which start with an empty cache. Passing keyword arguments bypasses the cache and calls the backend constructor directly. Keyword arguments are constructor arguments, not environment-variable names.
+
+A storage built before a fork is safe to use in the child, whoever holds it (a `SuperTable`, a `DataWriter`, a `Staging`): on its first use there it connects again, and never sends on the connections of the parent. A backend the library built from the settings gets a new client. A client you built yourself and passed in keeps its settings and gets connection pools of its own; should a later SDK keep its pools where the library does not find them, the first use in the child raises `RuntimeError`, and the client has to be built in the child.
 
 ## Paths and physical layout
 
@@ -41,6 +43,7 @@ Table code constructs relative logical paths:
     mirror_live/
   staging/
     <staging_name>/
+      _uploads/
     <staging_name>_files.json
 ```
 
@@ -48,7 +51,7 @@ Table code constructs relative logical paths:
 
 Object backends prepend `SUPERTABLE_PREFIX`, if set, to the logical path. For example, prefix `warehouse` and path `acme/sales/tables/orders/data/part.parquet` address object key `warehouse/acme/sales/tables/orders/data/part.parquet` in the configured bucket or container. Supply paths without that prefix to ordinary read/write methods: `_with_base()` prepends it and does not detect an already-prefixed key.
 
-Before backend I/O, `_logical_object_key()` rejects NULs, absolute paths, URI/drive-qualified values, and any `..` segment on either separator. The configured base prefix is validated by the same rules, and `_without_base()` refuses a listed object outside that prefix. These are containment checks, not filename normalization performed after access.
+Before backend I/O, `_logical_object_key()` rejects NULs, absolute paths, URI/drive-qualified values, and any `..` segment on either separator. The configured base prefix is validated by the same rules, after the slashes around it are taken off (`/warehouse/` is `warehouse`), and `_without_base()` refuses a listed object outside that prefix. A prefix with an empty or `.` part inside, such as `ten//ant` or `./warehouse`, is refused when the backend is built. Releases up to 3.5.8 stored under such a name letter by letter; normalized, it names another place, where the lake is not. The error gives the normalized form: set `SUPERTABLE_PREFIX` to that if the objects are stored there, and move them there first if they are not. These are containment checks, not filename normalization performed after access.
 
 LOCAL storage resolves relative paths under the application home regardless of the process working directory. In default application-home mode with no explicit allow-list, absolute caller paths remain accepted for compatibility. `LocalStorage.absolute_path()` otherwise requires the resolved path to remain under the configured root, a root explicitly supplied through `allowed_roots`, or a directory in `SUPERTABLE_DUCKDB_FILE_ACCESS_DIRECTORIES`; this rejects absolute paths outside those locations, traversal, and symlink escapes. Atomic-replace mutations can retain a final symlink's name while containing its parent. Every process that uses a LOCAL lake should configure the same `SUPERTABLE_HOME`. Tools that need a separate root can pass `LocalStorage(root=...)`. If a process falls back to the system temporary directory because its configured home is unwritable, it refuses relative LOCAL mutations. Restore files misplaced by an older process to the relative paths named in its snapshot under the intended root.
 
@@ -58,7 +61,7 @@ LOCAL storage resolves relative paths under the application home regardless of t
 | --- | --- |
 | `read_json(path)`, `write_json(path, data)` | Load/store JSON; absent reads raise `FileNotFoundError`; empty or invalid JSON produces an error. Every backend stores the text of `storage_interface.json_text(data)`: one line, no indentation, text outside ASCII as itself. A reader parses that and an indented document written by an earlier release to the same value |
 | `read_bytes`, `write_bytes`, `read_text`, `write_text` | Read/store a complete payload; text defaults to UTF-8 |
-| `read_parquet(path, columns=None)` | Return a PyArrow table; optionally project columns using footer and ranged reads |
+| `read_parquet(path, columns=None)` | Return a PyArrow table, with all columns or those named. The object stores also take `size`, the file's size as far as the caller knows it |
 | `read_range(path, offset, length)` | Read exactly a bounded byte range; backends without support raise `NotImplementedError` |
 | `write_parquet(table, path)` | Write a PyArrow table using `pyarrow.parquet.write_table` |
 | `exists(path)` | Filesystem existence locally; exact object existence remotely |
@@ -72,9 +75,15 @@ LOCAL storage resolves relative paths under the application home regardless of t
 
 Projection deliberately intersects requested names with available columns. If that intersection is empty, the implementation reads all columns. Passing `[]` also reads all columns. Callers needing strict schema validation must handle it before this method.
 
-Remote `read_parquet` uses `StorageRangeReader` and each backend's `size()`/`read_range()` methods. PyArrow reads the footer and selected column chunks without downloading the complete object into the adapter. `write_parquet` still constructs an in-memory Parquet buffer. Explicit `read_bytes` remains a complete-payload operation.
+How many requests a remote `read_parquet` sends depends on what is wanted, because each costs a round trip, one after another:
 
-Remote listings remove the configured base prefix before returning paths. Their results are logical paths and can be passed back to `exists()`, read, write, or delete methods, which apply the prefix themselves. `_without_base()` performs this conversion and refuses an object outside the configured prefix. `delete_tree()` reconstructs logical descendant paths from the relative names in `get_directory_structure()`.
+- A file wanted whole is fetched with one GET, and so are some columns of a file whose `size` was given and is at most 2 MiB (`WHOLE_PARQUET_BYTES`). The write path passes the size the snapshot has.
+- Some columns of a file of unknown size take a HEAD, and one GET if the file turns out to be that small.
+- Some columns of a larger file are read by range through `StorageRangeReader` and the backend's `size()`/`read_range()`: the footer, then the columns, those that lie side by side in one request. The rest of the file is not downloaded.
+
+`size` only decides which of these is used. A wrong one costs a request or a larger download, never a wrong result. `write_parquet` still constructs an in-memory Parquet buffer. Explicit `read_bytes` remains a complete-payload operation.
+
+Remote listings remove the configured base prefix before returning paths. Their results are logical paths and can be passed back to `exists()`, read, write, or delete methods, which apply the prefix themselves. `_without_base()` performs this conversion and refuses an object outside the configured prefix. `get_directory_structure()` leaves out folder markers (empty objects whose key ends in `/`), and shows a name that is both an object and the beginning of others as the folder.
 
 Remote `exists("folder")` can be false while objects exist under `folder/`. No object backend creates directory marker objects in `makedirs()`.
 
@@ -135,6 +144,8 @@ The configured prefix is included in these paths. HTTP-style paths are ordinary 
 
 ## Deletion and consistency boundaries
 
-`delete_tree()` removes descendants before an exact root object, including the case where both exist. It ignores `FileNotFoundError` for already-removed entries but propagates other errors. The count describes removals reported by this traversal; it is not a remote transaction result.
+`delete_tree()` removes descendants before an exact root object, including the case where both exist. An entry that is already gone is passed over; other errors propagate. The count describes removals reported by this traversal; it is not a remote transaction result.
+
+On the four object stores `delete_tree()` deletes the keys as the store lists them, one DELETE each, folder markers included. It then lists the prefix again, until a listing names nothing new: MinIO does not list `a/b` while `a` is an object too. It raises `OSError` if an object it deleted is still there, or if something goes on writing under the prefix. A backend of your own that does not define `_list_keys()` is walked through `get_directory_structure()`, as before.
 
 `SuperTable.delete()` marks the namespace as being deleted, removes storage, and then asks Redis to delete the namespace, its root and that mark last (see [catalog deletion scope](05_redis_catalog.md#deletion-scope)). `SimpleTable.delete()` acquires the table lock and storage claim, establishes table-deletion intent, removes its mirrors first, then deletes native table storage and its catalog metadata. Neither operation is a transaction across storage and Redis. A storage failure can leave some objects removed while metadata remains. The storage interface provides no distributed transaction, compare-and-swap object write, or automatic rollback.

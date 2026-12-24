@@ -259,13 +259,15 @@ class TestGetRedisItems:
         assert len(result) == 2
 
     @patch(_P_REDIS_CAT)
-    def test_redis_exception_returns_empty(self, MockCat):
+    def test_redis_exception_is_raised(self, MockCat):
+        # It returned []: "no lakes, no tables" (D-05).
         from supertable.meta_reader import _get_redis_items
         mock_cat = MagicMock()
         mock_cat.r.scan.side_effect = ConnectionError("down")
         MockCat.return_value = mock_cat
 
-        assert _get_redis_items("pattern") == []
+        with pytest.raises(ConnectionError, match="down"):
+            _get_redis_items("pattern")
 
     @patch(_P_REDIS_CAT)
     def test_empty_scan(self, MockCat):
@@ -518,10 +520,12 @@ class TestGetAllTables:
         result = reader._get_all_tables()
         assert set(result) == {"t1", "t2"}
 
-    def test_redis_exception_returns_empty(self):
+    def test_redis_exception_is_raised(self):
+        # It returned []: "the lake has no tables" (D-05).
         reader = _make_reader()
         _wire_catalog_scan(reader.catalog, raise_exc=ConnectionError("down"))
-        assert reader._get_all_tables() == []
+        with pytest.raises(ConnectionError, match="down"):
+            reader._get_all_tables()
 
     def test_empty_scan(self):
         reader = _make_reader()
@@ -718,8 +722,8 @@ class TestGetTableSchema:
 
     @patch(_P_SIMPLE_TABLE)
     @patch(_P_CHECK_META)
-    def test_super_level_mget_exception_returns_empty_schema(self, mock_check, MockST):
-        """mget fails → raws=[] → zip produces no iterations → empty schema."""
+    def test_super_level_mget_exception_asks_each_table(self, mock_check, MockST):
+        """It gave an empty schema, for a lake that has columns (D-05)."""
         reader = _make_reader("sup", "org")
         _wire_catalog_scan(
             reader.catalog,
@@ -735,9 +739,8 @@ class TestGetTableSchema:
         MockST.return_value = mock_st_inst
 
         result = reader.get_table_schema("sup", "admin")
-        # mget exception → raws=[] → zip(tables, []) → 0 iterations → no fallback
-        assert result == [{}]
-        MockST.assert_not_called()
+        assert result == [{"col": "float"}]
+        MockST.assert_called_once()
 
     @patch(_P_CHECK_META)
     def test_schema_result_is_sorted(self, mock_check):

@@ -8,14 +8,17 @@ from datetime import datetime, timedelta, timezone
 
 from supertable.config.defaults import logger
 from supertable.config.settings import settings
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient, ContentSettings
 
-from supertable.storage.storage_interface import StorageInterface, StorageRangeReader, _logical_object_key, json_text
+from supertable.storage.storage_interface import (
+    WHOLE_PARQUET_BYTES, ProcessOwned, StorageInterface, StorageRangeReader, _give_own_pools, _put_in_tree,
+    _session_pool_managers, _storage_prefix, json_text,
+)
 
 
 def _parse_abfss(uri: str) -> Tuple[str, str, str, str]:
@@ -50,11 +53,20 @@ class AzureBlobStorage(StorageInterface):
                     DefaultAzureCredential when no key/sas/connection string is provided.
     """
 
+    svc = ProcessOwned()
+    container = ProcessOwned()
+    parquet_size_hint = True
+    # Builds the service client again; None where the caller built it.
+    _connect: Optional[Callable[[], BlobServiceClient]] = None
+
     def __init__(self, container_name: str, blob_service_client: BlobServiceClient, base_prefix: str = ""):
         self.container_name = container_name
         self.svc = blob_service_client
         self.container = self.svc.get_container_client(container_name)
-        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
+        self.base_prefix = _storage_prefix(base_prefix)
+        # Its own: the one of the class may be held by a thread of the process
+        # this one was forked from.
+        self._delegation_lock = threading.Lock()
 
     # -------------------------
     # Factory
@@ -105,26 +117,39 @@ class AzureBlobStorage(StorageInterface):
             raise RuntimeError("Azure configuration requires AZURE_STORAGE_ACCOUNT, STORAGE_ENDPOINT_URL, AZURE_STORAGE_CONNECTION_STRING, or ABFSS SUPERTABLE_HOME")
 
         # Build BlobServiceClient with the best available credential
-        if conn_str:
-            svc = BlobServiceClient.from_connection_string(conn_str)
-        else:
+        def connect() -> BlobServiceClient:
+            if conn_str:
+                return BlobServiceClient.from_connection_string(conn_str)
             if key:
-                svc = BlobServiceClient(account_url=endpoint, credential=key)
-            elif sas:
-                if not sas.startswith("?"):
-                    sas = "?" + sas
-                svc = BlobServiceClient(account_url=endpoint + sas)
-            else:
-                # Managed Identity / AAD
-                from azure.identity import DefaultAzureCredential
-                svc = BlobServiceClient(account_url=endpoint, credential=DefaultAzureCredential())
+                return BlobServiceClient(account_url=endpoint, credential=key)
+            if sas:
+                return BlobServiceClient(account_url=endpoint + (sas if sas.startswith("?") else "?" + sas))
+            # Managed Identity / AAD
+            from azure.identity import DefaultAzureCredential
+            return BlobServiceClient(account_url=endpoint, credential=DefaultAzureCredential())
 
+        svc = connect()
         if not container:
             raise RuntimeError("Azure configuration requires STORAGE_BUCKET / AZURE_CONTAINER (or abfss container in SUPERTABLE_HOME)")
 
         storage = cls(container_name=container, blob_service_client=svc, base_prefix=base_prefix)
+        storage._connect = connect
         storage._ensure_container_exists()
         return storage
+
+    def _connect_again(self) -> None:
+        """Clients of this process, in a child forked after the storage was built."""
+        # Another thread may have held it when the process forked.
+        self._delegation_lock = threading.Lock()
+        if self._connect is not None:
+            self.svc = self._connect()
+            self.container = self.svc.get_container_client(self.container_name)
+            return
+        # The container client sends through the service client's transport.
+        svc, container = (held.inherited(self) for held in (AzureBlobStorage.svc, AzureBlobStorage.container))
+        if isinstance(svc, BlobServiceClient):
+            _give_own_pools(lambda: _session_pool_managers(svc._pipeline._transport.session))
+        self.svc, self.container = svc, container
 
     def _ensure_container_exists(self) -> None:
         """Create the container if it is missing, as MinioStorage does its bucket.
@@ -399,15 +424,23 @@ class AzureBlobStorage(StorageInterface):
                 continue
             suffix = key[len(path):] if path else key
             parts = [p for p in suffix.split("/") if p]
-            if not parts:
-                continue
-            cursor = root
-            for i, part in enumerate(parts):
-                if i == len(parts) - 1:
-                    cursor[part] = None
-                else:
-                    cursor = cursor.setdefault(part, {})
+            if parts:
+                _put_in_tree(root, parts)
         return root
+
+    _has_key = _blob_exists
+
+    def _list_keys(self, prefix: str) -> Iterator[str]:
+        for blob in self.container.list_blobs(name_starts_with=prefix, include=["metadata"]):
+            if not self._is_folder(blob):
+                yield blob.name
+
+    def _delete_key(self, key: str) -> bool:
+        try:
+            self.container.delete_blob(key)
+            return True
+        except ResourceNotFoundError:
+            return False
 
     # -------------------------
     # Parquet
@@ -424,9 +457,13 @@ class AzureBlobStorage(StorageInterface):
             content_settings=ContentSettings(content_type="application/octet-stream"),
         )
 
-    def read_parquet(self, path: str, columns: Optional[List[str]] = None) -> pa.Table:
+    def read_parquet(self, path: str, columns: Optional[List[str]] = None, size: int = 0) -> pa.Table:
         try:
-            with pq.ParquetFile(StorageRangeReader(self, path)) as parquet:
+            if not columns or 0 < size <= WHOLE_PARQUET_BYTES:
+                source = pa.BufferReader(self.read_bytes(path))
+            else:
+                source = StorageRangeReader(self, path, whole_up_to=WHOLE_PARQUET_BYTES)
+            with pq.ParquetFile(source, pre_buffer=True) as parquet:
                 proj = self._project_columns(parquet.schema_arrow.names, columns)
                 return parquet.read(columns=proj) if proj else parquet.read()
         except ResourceNotFoundError as e:

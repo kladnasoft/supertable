@@ -5,7 +5,7 @@ import fnmatch
 import os
 
 from supertable.config.settings import settings
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from pathlib import Path
 
 import pyarrow as pa
@@ -13,7 +13,10 @@ import pyarrow.parquet as pq
 from google.cloud import storage
 from google.api_core.exceptions import NotFound
 
-from supertable.storage.storage_interface import StorageInterface, StorageRangeReader, _logical_object_key, json_text
+from supertable.storage.storage_interface import (
+    WHOLE_PARQUET_BYTES, ProcessOwned, StorageInterface, StorageRangeReader, _give_own_pools, _put_in_tree,
+    _session_pool_managers, _storage_prefix, json_text,
+)
 
 
 class GCSStorage(StorageInterface):
@@ -27,6 +30,12 @@ class GCSStorage(StorageInterface):
         * blobs (files) directly under the prefix
         * common prefixes (subdirs) reported by the API
     """
+
+    client = ProcessOwned()
+    bucket = ProcessOwned()
+    parquet_size_hint = True
+    # Builds the client again; None where the caller built it.
+    _connect: Optional[Callable[[], storage.Client]] = None
 
     def __init__(
         self,
@@ -52,13 +61,14 @@ class GCSStorage(StorageInterface):
             self.client = client
         else:
             if credentials_path:
-                self.client = storage.Client.from_service_account_json(credentials_path)
+                self._connect = lambda: storage.Client.from_service_account_json(credentials_path)
             else:
-                self.client = storage.Client()
+                self._connect = lambda: storage.Client()
+            self.client = self._connect()
 
         self.bucket_name = bucket
         self.bucket = self.client.bucket(bucket)
-        self.base_prefix = _logical_object_key(base_prefix or "", label="base_prefix")
+        self.base_prefix = _storage_prefix(base_prefix)
 
     # -------------------------
     # Factory
@@ -81,19 +91,36 @@ class GCSStorage(StorageInterface):
         sa_json = settings.GCP_SA_JSON
         project = settings.GCP_PROJECT or None
 
-        if creds_path and Path(creds_path).is_file():
-            client = storage.Client.from_service_account_json(creds_path, project=project)
-        elif sa_json:
-            import json as _json
-            from google.oauth2 import service_account
-            info = _json.loads(sa_json)
-            creds = service_account.Credentials.from_service_account_info(info)
-            client = storage.Client(project=project or creds.project_id, credentials=creds)
-        else:
+        def connect() -> storage.Client:
+            if creds_path and Path(creds_path).is_file():
+                return storage.Client.from_service_account_json(creds_path, project=project)
+            if sa_json:
+                import json as _json
+                from google.oauth2 import service_account
+                info = _json.loads(sa_json)
+                creds = service_account.Credentials.from_service_account_info(info)
+                return storage.Client(project=project or creds.project_id, credentials=creds)
             # Application Default Credentials (ADC)
-            client = storage.Client(project=project)
+            return storage.Client(project=project)
 
-        return cls(bucket=bucket, client=client, base_prefix=base_prefix)
+        backend = cls(bucket=bucket, client=connect(), base_prefix=base_prefix)
+        backend._connect = connect
+        return backend
+
+    def _connect_again(self) -> None:
+        """A client of this process, in a child forked after the storage was built."""
+        if self._connect is not None:
+            self.client = self._connect()
+            self.bucket = self.client.bucket(self.bucket_name)
+            return
+        # The bucket sends through the client it was made from.
+        client, bucket = (held.inherited(self) for held in (GCSStorage.client, GCSStorage.bucket))
+        if isinstance(client, storage.Client):
+            _give_own_pools(lambda: [
+                *_session_pool_managers(client._http_internal),
+                *_session_pool_managers(getattr(client._http_internal, "_auth_request_session", None)),
+            ])
+        self.client, self.bucket = client, bucket
 
     # -------------------------
     # Optional: DuckDB path / presign
@@ -288,16 +315,22 @@ class GCSStorage(StorageInterface):
                 continue
             suffix = key[len(prefix):] if prefix else key
             parts = [p for p in suffix.split("/") if p]
-            if not parts:
-                continue
-
-            cursor = root
-            for i, part in enumerate(parts):
-                if i == len(parts) - 1:
-                    cursor[part] = None
-                else:
-                    cursor = cursor.setdefault(part, {})
+            if parts:
+                _put_in_tree(root, parts)
         return root
+
+    _has_key = _blob_exists
+
+    def _list_keys(self, prefix: str) -> Iterator[str]:
+        for blob in self.client.list_blobs(self.bucket_name, prefix=prefix):
+            yield blob.name
+
+    def _delete_key(self, key: str) -> bool:
+        try:
+            self.bucket.blob(key).delete()
+            return True
+        except NotFound:
+            return False
 
     # -------------------------
     # Parquet
@@ -310,10 +343,14 @@ class GCSStorage(StorageInterface):
         blob = self.bucket.blob(path)
         blob.upload_from_string(data, content_type="application/octet-stream")
 
-    def read_parquet(self, path: str, columns: Optional[List[str]] = None) -> pa.Table:
+    def read_parquet(self, path: str, columns: Optional[List[str]] = None, size: int = 0) -> pa.Table:
         """Read selected Parquet columns with bounded ranged downloads."""
         try:
-            with pq.ParquetFile(StorageRangeReader(self, path)) as parquet:
+            if not columns or 0 < size <= WHOLE_PARQUET_BYTES:
+                source = pa.BufferReader(self.read_bytes(path))
+            else:
+                source = StorageRangeReader(self, path, whole_up_to=WHOLE_PARQUET_BYTES)
+            with pq.ParquetFile(source, pre_buffer=True) as parquet:
                 proj = self._project_columns(parquet.schema_arrow.names, columns)
                 return parquet.read(columns=proj) if proj else parquet.read()
         except FileNotFoundError:
@@ -333,10 +370,11 @@ class GCSStorage(StorageInterface):
 
     def read_bytes(self, path: str) -> bytes:
         path = self._with_base(path)
-        blob = self.bucket.get_blob(path)
-        if blob is None:
-            raise FileNotFoundError(f"File not found: {path}")
-        return blob.download_as_bytes()
+        try:
+            # Not get_blob() first: that is a request more, for the metadata.
+            return self.bucket.blob(path).download_as_bytes()
+        except NotFound as e:
+            raise FileNotFoundError(f"File not found: {path}") from e
 
     def read_range(self, path: str, offset: int, length: int) -> bytes:
         if offset < 0 or length < 0:

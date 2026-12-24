@@ -9,8 +9,10 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 from sqlglot.optimizer.scope import traverse_scope
+from supertable.config.settings import settings
 from supertable.data_classes import PredInterval, TableDefinition
 from supertable.utils import engine_reading as _engine_reading
+from supertable.utils.hidden_names import hidden_name_asked
 from supertable.utils.sql_compat import normalize_and_parse, table_reading_keys, written_table
 
 
@@ -405,7 +407,9 @@ def _intersect_intervals(a: PredInterval, b: PredInterval) -> Optional[PredInter
         return None
     lo, lo_incl = _max_lower(a.lo, a.lo_incl, b.lo, b.lo_incl)
     hi, hi_incl = _min_upper(a.hi, a.hi_incl, b.hi, b.hi_incl)
-    return PredInterval(a.lane, lo, lo_incl, hi, hi_incl)
+    # A list alone still bounds the moments its texts are, whatever the other
+    # condition is; where both have one, either does.
+    return PredInterval(a.lane, lo, lo_incl, hi, hi_incl, a.texts or b.texts)
 
 
 class SQLParser:
@@ -758,6 +762,18 @@ class SQLParser:
         self._reading = reading
 
         same = _engine_reading.name_as_compared
+        if reading.names_of_stored_tables is not None:
+            # A name a PIVOT makes (a value of the column it turns) looks
+            # like a column of the table under it.  Kept are the names asked
+            # of stored tables; where that cannot be told, the table is read
+            # in full.
+            stored, perhaps = reading.names_of_stored_tables
+            for alias, columns in self._alias_to_columns.items():
+                names = [] if any(same(c) in perhaps for c in columns) else \
+                    [c for c in columns if same(c) in stored]
+                self._alias_to_columns[alias] = names
+                if not names:
+                    self._alias_to_optional_columns[alias] = []
         for alias, names in asked.items():
             columns = self._alias_to_columns.get(alias)
             if not columns or alias in self._cte_aliases:
@@ -776,6 +792,21 @@ class SQLParser:
             for name in known_as.get(alias, {alias}):
                 possible |= reading.names_for(name)
             self._alias_to_possible_columns[alias] = sorted(possible - carried)
+
+    def hidden_name_asked(self, columns: Dict[str, tuple]) -> Optional[Tuple[str, str]]:
+        """The (column, table) this query asks for that the role may not see
+        and another table would answer; ``utils.hidden_names`` says when.
+        *columns*: per alias the names shown, and name -> table of those
+        hidden."""
+        if self._reading is None:
+            return None
+        # (Not the tables' ``asks``: those are held against the role before.)
+        if not any(self._reading.names_for(alias or name).intersection(columns[known][1])
+                   for (_, name, alias), (known, _) in self._readings.items() if known in columns):
+            return None
+        return hidden_name_asked(
+            self.original_query,
+            lambda *written: columns.get(self._readings[written][0]) if written in self._readings else None)
 
     def uses_original_relations(self) -> bool:
         return self._reading is not None and self._reading.original_relations
@@ -1486,6 +1517,20 @@ class SQLParser:
                 return False
         return bool(getattr(reading, "distinct_beside_or", True))
 
+    def first_rows_sorted_by(self):
+        """The columns the query sorts by to keep the first rows of
+        something, or None when DuckDB can answer it wrongly whatever their
+        types (``engine_reading``: "The first rows, or the first rows of each
+        group").  A parser that has no reading of the engine's asks for it,
+        as ``distinct_beside_or``."""
+        reading = getattr(self, "_reading", None)
+        if reading is None:
+            try:
+                reading = _engine_reading.engine_reading(self.original_query)
+            except Exception:
+                return frozenset()
+        return getattr(reading, "first_rows_sorted_by", frozenset())
+
     def counts_rows_only(self) -> bool:
         return bool(getattr(getattr(self, "_reading", None), "counts_rows_only", False))
 
@@ -1589,11 +1634,17 @@ class SQLParser:
                 # pruner folds the two ends before it compares them: taken by
                 # code point, the ends of ('B', 'a') are 'B' and 'a', which
                 # fold to an empty range.  Text outside ASCII is not folded
-                # here; the pruner keeps the file for it.
+                # here; the pruner keeps the file for it.  An engine told to
+                # compare text exactly takes the ends by code point.
                 if not all(isinstance(v, str) and v.isascii() for v in values):
                     return None
+                order = str if settings.SUPERTABLE_DUCKDB_TEXT_COLLATION == "binary" else str.lower
+                # As dates or times they are in another order, which only a
+                # text that begins with a digit can be read as.
+                moments = len(values) > 1 and any(v.lstrip()[:1].isdigit() for v in values)
                 return alias, col.name, PredInterval(
-                    lane, min(values, key=str.lower), True, max(values, key=str.lower), True)
+                    lane, min(values, key=order), True, max(values, key=order), True,
+                    tuple(values) if moments else None)
             return alias, col.name, PredInterval(lane, min(values), True, max(values), True)
 
         return None
@@ -1804,6 +1855,8 @@ class SQLParser:
         table_alias = table.args.get("alias")
         if isinstance(table_alias, exp.TableAlias) and table_alias.args.get("columns"):
             return {}                     # FROM t AS x(a, b) gives the columns other names
+        if table.args.get("pivots"):
+            return {}                     # the rows are what a PIVOT makes of the table's
         alias = self._get_alias(table) or table.name
         if alias in self._cte_aliases or alias not in self._alias_to_table:
             return {}

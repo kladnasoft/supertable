@@ -42,6 +42,13 @@ cancellation latency knob.
 A job that dies with its container leaves keys behind; ``reap`` exists for that.
 The job document carries a TTL, while the chunk manifest remains as the durable
 storage inventory until cleanup has deleted every referenced object.
+
+HOW A CONSUMER KNOWS THE RESULT IS WHOLE
+
+The process that runs a job keeps its document alive (``keep``), so a document
+that is gone before the job ended means that the process is gone. How the job
+ended, and with how many chunks, is kept beside the manifest without a TTL: the
+end of a job read later than its document lives is still known.
 """
 
 from __future__ import annotations
@@ -200,9 +207,23 @@ class JobStore:
 
     def get(self, organization: str, job_id: str) -> Optional[JobRecord]:
         raw = self._r.hgetall(RK.query_job_doc(organization, job_id))
-        if not raw:
+        # Without its id it is what an update left of a record that had
+        # expired or been deleted.
+        if not (raw and (raw.get("job_id") or raw.get(b"job_id"))):
             return None
         return JobRecord.from_redis(raw)
+
+    def ended(self, organization: str, job_id: str) -> Optional[Dict[str, Any]]:
+        """How a job ended (``state``, ``error``, ``chunks``, ``rows``), also
+        once its record has expired. None when it has not ended, was deleted, or
+        was run by a release that did not keep this."""
+        raw = self._r.get(RK.query_job_end(organization, job_id))
+        return json.loads(raw) if raw else None
+
+    def keep(self, rec: JobRecord) -> None:
+        """Renew the TTL of a record whose job is still queued or running."""
+        self._r.expire(RK.query_job_doc(rec.organization, rec.job_id),
+                       settings.SUPERTABLE_STREAM_JOB_TTL_SEC)
 
     def update(self, rec: JobRecord, **fields) -> None:
         for k, v in fields.items():
@@ -217,23 +238,32 @@ class JobStore:
         # as an orphan, so it would delete a LIVE export's spilled chunks out
         # from under the consumer reading them.
         #
-        # A job that genuinely stalls still expires, because a stalled job
-        # stops calling update().
+        # Between updates the process that runs the job renews it (``keep``):
+        # a sort can take longer than the TTL before its first chunk.
         pipe = self._r.pipeline()
         pipe.hset(key, mapping=mapping)
         pipe.expire(key, settings.SUPERTABLE_STREAM_JOB_TTL_SEC)
         pipe.execute()
 
     def set_state(self, rec: JobRecord, state: str, error: str = "") -> None:
-        self.update(rec, state=state, error=error[:2000])
-        if state in JobState.TERMINAL:
-            # The document expires; chunk references remain as the reaper's
-            # durable inventory until their objects are deleted successfully.
-            ttl = settings.SUPERTABLE_STREAM_JOB_TTL_SEC
-            try:
-                self._r.expire(RK.query_job_doc(rec.organization, rec.job_id), ttl)
-            except Exception:
-                pass
+        if state not in JobState.TERMINAL:
+            self.update(rec, state=state, error=error[:2000])
+            return
+        rec.state, rec.error = state, error[:2000]
+        end = {"state": rec.state, "error": rec.error, "chunks": rec.chunks,
+               "rows": rec.rows, "bytes": rec.bytes}
+        doc = RK.query_job_doc(rec.organization, rec.job_id)
+        # The document expires; how the job ended and its chunk references
+        # remain, the latter as the reaper's durable inventory until their
+        # objects are deleted successfully.
+        pipe = self._r.pipeline()
+        pipe.hset(doc, mapping={k: str(v) for k, v in end.items()})
+        pipe.expire(doc, settings.SUPERTABLE_STREAM_JOB_TTL_SEC)
+        pipe.set(RK.query_job_end(rec.organization, rec.job_id), json.dumps(end))
+        # Again, for a job deleted while it ran: what it wrote since is found
+        # and removed by ``reap``.
+        pipe.sadd(RK.query_job_index(rec.organization), rec.job_id)
+        pipe.execute()
 
     # -- manifest --------------------------------------------------------
 
@@ -292,6 +322,7 @@ class JobStore:
         pipe = r.pipeline()
         for key in (RK.query_job_doc(organization, job_id),
                     RK.query_job_chunks(organization, job_id),
+                    RK.query_job_end(organization, job_id),
                     RK.query_job_cancel(organization, job_id)):
             pipe.delete(key)
         pipe.srem(RK.query_job_index(organization), job_id)

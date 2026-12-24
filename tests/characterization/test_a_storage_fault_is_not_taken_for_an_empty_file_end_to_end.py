@@ -285,9 +285,10 @@ def test_an_append_is_not_stopped_by_a_vector_part_that_is_gone(lake):
     assert processing.tombstone_parts(lake.snapshot()[1]["tombstone"]) == [part]    # as it was found
 
 
-def test_an_append_that_makes_the_table_compact_needs_the_vector(monkeypatch):
+def test_an_append_that_makes_the_table_compact_merges_nothing_without_the_vector(monkeypatch):
     """The third small file opens the merge, and a merge drains the vector first: this append
-    reads it.  Without it nothing is merged and nothing is committed."""
+    reads it.  Without it nothing is merged.  The append itself needs no vector and is made, as
+    the one above; it used to be refused, and with it every append until the part was back."""
     def three_small_files(remove_the_part):
         lake = Lake(max_memory_chunk_size=64 * 1024, max_overlapping_files=3)
         lake.write(rows(["a", "b"], ["a1", "b1"]), keys=["k"])
@@ -306,10 +307,13 @@ def test_an_append_that_makes_the_table_compact_needs_the_vector(monkeypatch):
     assert lake.vals() == ["b1", "c1", "d1"]
 
     lake = three_small_files(remove_the_part=True)
-    path_before = lake.snapshot()[2]
+    _, before, _ = lake.snapshot()
+    assert lake.write(rows(["d"], ["d1"]))[2] == 1
+    _, snapshot, _ = lake.snapshot()
+    assert snapshot["tombstone"] == before["tombstone"]                              # as it was found
+    assert [r["file"] for r in snapshot["resources"]][:2] == [r["file"] for r in before["resources"]]
     with pytest.raises(processing.SnapshotFileMissing):
-        lake.write(rows(["d"], ["d1"]))
-    assert lake.snapshot()[2] == path_before
+        lake.writer.compact(role_name=ROLE, simple_name=T)
 
 
 @pytest.mark.parametrize("parts_before_a_checkpoint", [1, 100])

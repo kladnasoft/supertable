@@ -3,15 +3,19 @@
 import uuid
 from typing import Dict, List, Optional
 
-from supertable.rbac.row_column_security import EXACT_POLICY_IDENTIFIERS, RowColumnSecurity, uses_exact_policy_identifiers
+from supertable.rbac.row_column_security import (
+    EXACT_POLICY_IDENTIFIERS, RowColumnSecurity, restricts_its_table, uses_exact_policy_identifiers,
+)
 from supertable.config.defaults import logger
 from supertable.redis_catalog import (
     RESERVED_ROLE_TYPE as _RESERVED_ROLE_TYPE,
     RedisCatalog,
+    RoleChangedError,
     SAFE_ROLE_NAME_RE,
     validate_role_name,
 )
 from supertable import redis_keys as RK
+from supertable.utils.helper import fold_column_name
 
 try:
     from supertable.audit import emit as _audit_emit, EventCategory, Actions, Severity, make_detail
@@ -28,6 +32,10 @@ except ImportError:
 # silently discarded (S11 / M12).  Matching is case-insensitive because the
 # name→id index lowercases on write.
 RESERVED_ROLE_NAMES = frozenset({"superadmin"})
+
+#: How often an update of a role is built anew when others change the role
+#: between its read and its write, before the caller is told.
+_UPDATE_ATTEMPTS = 10
 
 
 def _check_reserved_role_name(role_name: Optional[str]) -> None:
@@ -404,6 +412,7 @@ class RoleManager:
                     return existing_id
             raise
         logger.debug(f"Role created: {role_id} ({rcs.role.value})")
+        self._report_tables_not_there(role_name, rcs.tables)
 
         # Creating a role was the only RBAC mutation that emitted nothing,
         # while update and delete both did — so an audit trail could show a
@@ -412,17 +421,54 @@ class RoleManager:
                     role_name=role_name or "", role_type=rcs.role.value)
         return role_id
 
+    def _report_tables_not_there(self, role_name: Optional[str], tables: dict) -> None:
+        """Log which entries of *tables* restrict a table the lake does not have.
+
+        A role may be made before its tables.  But an entry with a misspelt
+        name restricts nothing, and beside a ``"*"`` entry the table it was
+        meant for is then read under that one.
+        """
+        names = [name for name, entry in tables.items() if name != "*" and restricts_its_table(entry)]
+        if not names or "*" not in tables:
+            return
+        try:
+            _, there = self._catalog.root_and_leaves_exist(
+                self.organization, self.super_name, [fold_column_name(name) for name in names])
+            missing = [name for name in names if there[fold_column_name(name)] is False]
+        except Exception as e:
+            logger.debug(f"[rbac] the tables of role '{role_name}' were not looked up: {e}")
+            return
+        if missing:
+            logger.warning(
+                f"[rbac] role '{role_name}' restricts tables that '{self.super_name}' does not have: "
+                f"{', '.join(map(repr, missing))}. If a name is misspelt, the table it was meant "
+                f"for is read under the role's '*' entry."
+            )
+
     def update_role(self, role_id: str, data: dict) -> str:
         """
         Update a role's content in-place.  Returns the new content_hash.
 
-        Only the fields present in ``data`` are changed.
+        Only the fields present in ``data`` are changed, and only they are
+        written: an update that names no ``tables`` leaves the grants to
+        whoever changes them at the same moment.  The hash is made of the type
+        and the grants together, so an update of either is built again when
+        the role changed after it was read.
         ``role_id`` remains stable.  If ``role_name`` is being changed,
         validates format and checks uniqueness.
 
         Requires :attr:`Permission.RBAC`.
         """
         self._require_rbac("update a role")
+        for _ in range(_UPDATE_ATTEMPTS - 1):
+            try:
+                return self._update_role(role_id, data)
+            except RoleChangedError:
+                continue
+        return self._update_role(role_id, data)
+
+    def _update_role(self, role_id: str, data: dict) -> str:
+        """One attempt of :meth:`update_role`, without its authorisation check."""
         org, sup = self.organization, self.super_name
         existing = self._catalog.get_role_details(org, sup, role_id)
         if not existing:
@@ -471,33 +517,48 @@ class RoleManager:
                         "can restore access if others are misconfigured."
                     )
 
+        # Only what the caller named is written.  The stored type and grants
+        # were written back with every update, so a rename that overlapped a
+        # revocation brought the revoked grants back.
+        #
         # A role document with no ``tables`` field has no grant — updating an
         # unrelated field must not invent one.  The old fallback here was the
         # wildcard-everything entry, so any update to a tableless document was
         # a silent promotion to full access (the C4 substitution, second site).
-        merged = {
-            "role": data.get("role", existing.get("role")),
-            "tables": data.get("tables", existing.get("tables", {})),
-        }
-
-        rcs = RowColumnSecurity(**merged)
-        rcs.prepare()
-
-        update_fields = rcs.to_json()
-        if "tables" in data or uses_exact_policy_identifiers(existing):
-            update_fields[EXACT_POLICY_IDENTIFIERS] = rcs.content_hash
-        update_fields["content_hash"] = rcs.content_hash
+        update_fields = {}
+        content_hash = existing.get("content_hash") or ""
+        role_type = data.get("role", existing.get("role"))
+        if "role" in data or "tables" in data:
+            rcs = RowColumnSecurity(role=role_type, tables=data.get("tables", existing.get("tables", {})))
+            if "tables" in data or "tables" not in existing:
+                rcs.prepare()
+                update_fields["tables"] = rcs.tables
+            else:
+                # The stored grants stay as they are: a role of an older
+                # release may hold what prepare() would refuse to store today.
+                rcs.create_content_hash()
+            if "role" in data:
+                update_fields["role"] = rcs.role.value
+            content_hash = rcs.content_hash
+            if "tables" in data or uses_exact_policy_identifiers(existing):
+                update_fields[EXACT_POLICY_IDENTIFIERS] = content_hash
+            update_fields["content_hash"] = content_hash
 
         if new_name is not None and new_name != old_name:
             update_fields["role_name"] = new_name
 
-        self._catalog.rbac_update_role(org, sup, role_id, update_fields)
+        self._catalog.rbac_update_role(
+            org, sup, role_id, update_fields,
+            built_from=existing if "content_hash" in update_fields else None,
+        )
         logger.debug(f"Role updated: {role_id}")
+        if "tables" in data:
+            self._report_tables_not_there(new_name or old_name, rcs.tables)
 
         _audit_rbac(org, sup, Actions.ROLE_UPDATE, role_id,
-                     role_name=new_name or old_name, role_type=merged.get("role", ""))
+                     role_name=new_name or old_name, role_type=role_type or "")
 
-        return rcs.content_hash
+        return content_hash
 
     def delete_role(self, role_id: str) -> bool:
         """
