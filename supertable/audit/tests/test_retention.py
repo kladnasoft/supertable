@@ -278,6 +278,9 @@ class TestEnforceRetention:
             def list_partitions(self, organization: str) -> list[str]:
                 return partitions
 
+            def list_chain_proofs(self, organization: str) -> list[str]:
+                return []
+
         monkeypatch.setattr(wp, "ParquetAuditWriter", FakeWriter, raising=True)
 
         deleted_paths: list[str] = []

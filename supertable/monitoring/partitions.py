@@ -247,6 +247,13 @@ def list_drainable_partitions(
 # ---------------------------------------------------------------------------
 
 
+def _raise_unless_no_such_key(rename_error: Optional[Exception]) -> None:
+    """Raise what kept a day's list from being renamed, when no drain handle
+    has records either. Only a list that is not there is an empty day."""
+    if rename_error is not None and "no such key" not in str(rename_error).lower():
+        raise rename_error
+
+
 def drain_partition(
     catalog: Any,
     *,
@@ -263,9 +270,9 @@ def drain_partition(
     performs the deletion. ``acknowledge=True`` is the legacy read-and-delete
     mode for callers that deliberately accept its crash window.
 
-    Malformed entries raise and leave the handle intact. A transient read error
-    returns an empty list without deleting the handle. Empty renamed handles are
-    removed immediately because they contain nothing to recover.
+    Malformed entries raise and leave the handle intact. So does an error of
+    Redis: an empty list says that the day holds no record. Empty renamed
+    handles are removed immediately because they contain nothing to recover.
     """
     r = _get_redis(catalog)
 
@@ -283,27 +290,22 @@ def drain_partition(
     #   3. src does not exist           →  renamenx raises ResponseError.
     #                                     LRANGE drain still works (it
     #                                     may be empty or hold prior data).
-    renamed = False
+    renamed, rename_error = False, None
     try:
         # redis-py returns True/False or 1/0 depending on encoding mode
         renamed = bool(r.renamenx(src, drain))
-    except Exception:
+    except Exception as e:  # noqa: BLE001
         # ResponseError when src missing, network blip, etc. Either way
         # try the drain key — it may legitimately hold data from a
         # crashed previous run.
-        renamed = False
+        rename_error = e
 
-    try:
-        raw_entries = r.lrange(drain, 0, -1)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "[monitoring.partitions] drain LRANGE failed for %s/%s/%s: %s",
-            organization, monitor_type, date, e,
-        )
-        # Leave the drain key in place so a retry can finish the job.
-        return []
+    # An error of this read is the caller's to see: the drain key is left in
+    # place, and an empty list in its stead would be acknowledged.
+    raw_entries = r.lrange(drain, 0, -1)
 
     if not raw_entries:
+        _raise_unless_no_such_key(rename_error)
         # Nothing in the drain handle. If we did rename, delete the
         # (empty) handle to keep Redis clean.
         if renamed:
@@ -334,20 +336,8 @@ def drain_partition(
 
 
 def _delete_monitoring_drain(r, organization: str, monitor_type: str, date: str) -> bool:
-    pattern = RK.monitor_metric_dedup_pattern(organization, monitor_type, date)
-    pending = 0
-    pipe = None
-    for key in r.scan_iter(match=pattern, count=500):
-        if pipe is None:
-            pipe = r.pipeline()
-        pipe.delete(key)
-        pending += 1
-        if pending == 500:
-            pipe.execute()
-            pipe = None
-            pending = 0
-    if pipe is not None:
-        pipe.execute()
+    # The ids of the day's last pushes are left to expire: a push whose answer
+    # was lost may still be repeated, and would store its record again.
     return bool(r.delete(RK.monitor_partition_drain(organization, monitor_type, date)))
 
 
@@ -358,7 +348,7 @@ def acknowledge_monitoring_drain(
     monitor_type: str,
     date: str,
 ) -> bool:
-    """Delete a persisted drain handle and its now-unneeded dedup markers."""
+    """Delete a persisted drain handle."""
     return _delete_monitoring_drain(_get_redis(catalog), organization, monitor_type, date)
 
 
@@ -401,8 +391,10 @@ def iter_partition_chunks(
 
     Raises:
         ValueError: if ``catalog`` does not expose ``.r`` or an entry is
-            malformed. Other transient Redis errors abort the iteration;
-            the drain handle is left in place for a retry.
+            malformed. An error of Redis is raised as it is. The drain
+            handle is left in place for a retry.
+        RuntimeError: if the drain handle was deleted, or expired, before
+            the last record was read.
     """
     if chunk_size < 1:
         chunk_size = 1
@@ -420,22 +412,17 @@ def iter_partition_chunks(
     # we fall through to LRANGE the existing drain handle, the earlier
     # run's entries are recovered, and the new src is left in place for
     # the next call. Plain RENAME would silently destroy queued data.
+    rename_error = None
     try:
         r.renamenx(src, drain)
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        rename_error = e
 
     # Determine how many entries we have to walk.
-    try:
-        total = int(r.llen(drain) or 0)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "[monitoring.partitions] chunk LLEN failed for %s/%s/%s: %s",
-            organization, monitor_type, date, e,
-        )
-        return
+    total = int(r.llen(drain) or 0)
 
     if total == 0:
+        _raise_unless_no_such_key(rename_error)
         # Either drain didn't exist or the partition was empty. Delete
         # the (possibly empty) handle to keep Redis clean.
         try:
@@ -448,15 +435,13 @@ def iter_partition_chunks(
     try:
         while start < total:
             stop = min(start + chunk_size, total) - 1
-            try:
-                raw = r.lrange(drain, start, stop)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    "[monitoring.partitions] chunk LRANGE [%d..%d] failed for "
-                    "%s/%s/%s: %s — leaving drain handle for retry",
-                    start, stop, organization, monitor_type, date, e,
+            raw = r.lrange(drain, start, stop)
+            if len(raw) <= stop - start:
+                raise RuntimeError(
+                    f"{total - start - len(raw)} of {total} monitoring records of "
+                    f"{organization}/{monitor_type}/{date} are gone: the drain "
+                    "handle expired or was acknowledged while it was read"
                 )
-                return
             chunk = _parse_entries(raw)
             yield chunk
             start = stop + 1

@@ -283,6 +283,23 @@ class TestSimpleTableInit:
         mock_cat.set_leaf_path_cas.assert_called_once()
 
     @patch(_P_REDIS_CAT)
+    def test_a_line_break_at_the_end_makes_no_new_table(self, MockCat):
+        from supertable.simple_table import SimpleTable
+
+        MockCat.return_value.leaf_exists.return_value = False
+        st = _mock_super()
+        with pytest.raises(ValueError, match="line break"):
+            SimpleTable(st, "orders\n")
+        st.storage.makedirs.assert_not_called()
+        st.storage.write_json.assert_not_called()
+        # A drop that stopped half way is finished under the name.
+        assert SimpleTable(st, "orders\n", at_first_commit=True).to_be_created
+
+        # One an older release created under the name is opened as before.
+        MockCat.return_value.leaf_exists.return_value = True
+        assert SimpleTable(st, "orders\n").simple_name == "orders\n"
+
+    @patch(_P_REDIS_CAT)
     def test_directory_layout(self, MockCat):
         from supertable.simple_table import SimpleTable
 

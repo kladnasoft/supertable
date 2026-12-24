@@ -29,7 +29,7 @@ When missing, the logger adds `recorded_at=time.time()` and `instance_id="<hostn
 
 `SUPERTABLE_MONITORING_ENABLED=true` by default. When false, the factory returns `NullMonitoringLogger`, whose `log_metric` only increments `total_received` and does not ship the payload. `SUPERTABLE_MONITOR_CACHE_MAX=256` limits cached loggers, keyed by organization and metric type. Reusing a cache key reuses the first logger and its Redis connector and marks it most recently used. Cache eviction removes the least-recently-used entry, requests a two-second flush, and then signals its worker to stop.
 
-An active logger has a daemon worker and a queue of 10,000 payloads. `log_metric` enqueues without blocking; a full queue drops the new metric. The worker sends batches of up to 200 and gathers additional items for up to 50 ms. It attempts a Redis pipeline first, then attempts individual sends if the pipeline raises. Every enqueue receives a private `_monitor_id`; Redis scripts use its expiring dedup key so ambiguous or partial retries do not append duplicates. The private ID is removed from the JSON payload. Failed individual sends are dropped.
+An active logger has a daemon worker and a queue of 10,000 payloads. `log_metric` enqueues without blocking; a full queue drops the new metric. The worker sends batches of up to 200 and gathers additional items for up to 50 ms. It attempts a Redis pipeline first, then attempts individual sends if the pipeline raises. Every enqueue receives a private `_monitor_id`. The script that appends a record also notes this ID, so ambiguous or partial retries do not append duplicates. The private ID is removed from the JSON payload. Failed individual sends are dropped, and so is what is left of a batch 30 minutes after its first attempt.
 
 If no Redis connector is available, shipping falls back to a debug log and counts the metric as processed. `total_processed` therefore does not always mean Redis persistence. Queue statistics are available through `queue_stats`, guarded by `queue_stats_lock`: `total_received`, `total_processed`, `total_dropped`, and `current_size`. `current_batch` exposes the batch being shipped.
 
@@ -39,7 +39,7 @@ If no Redis connector is available, shipping falls back to a debug log and count
 
 `DataWriter.write` emits a `writes` metric after releasing its table lock. Payloads include table and role identity, overwrite options, incoming rows/columns, inserted/deleted counts, resource changes, lineage, total duration, and detailed timings and counters. `DataWriter.compact` similarly emits `compact` metrics including file counts and removed tombstone rows. Monitoring failures are caught and logged.
 
-Execution-plan extension emits `plans` metrics with query ID/hash, SQL truncated to 500 characters, role, source type, engine, status/message, result shape, timings, profile summary, and query profile. Nested profiles are JSON strings within the metric. The code also removes the temporary local plan JSON after extending the plan. SQL in these monitoring records is not passed through the audit encryption helper.
+Execution-plan extension emits `plans` metrics with query ID/hash, its SQL (at most 64,000 characters, or what `SUPERTABLE_MONITOR_SQL_MAX_CHARS` says; without its literals, unless `SUPERTABLE_MONITOR_SQL_RAW` names the organization; see [configuration](02_configuration.md#environment-variables-outside-the-registry)), role, source type, engine, status/message, result shape, timings, profile summary, and query profile. The engine is the last one tried, also of a read that failed. A stream is recorded when it is closed: as failed when it broke off under way, and otherwise as `ok` with the message `streamed`, or `cancelled` when `cancel()`, or `close()` from another thread, ended a fetch of it. A read that a deadline ends under a fetch has failed. The timings, the profile summary and the query profile are JSON strings within the metric, each of at most 16,000 characters and always valid JSON. What is longer is made shorter before it is written: long lines of a text, long lists and large objects are cut, then the fields of a plan's operators other than name, timing, cardinality and children are left out, then the lowest operators. A text or list that was cut ends with `…<truncated>`, an object has `"truncated": true`, and so has the whole. The values are redacted before that. The code also removes the temporary local plan JSON after extending the plan. SQL in these monitoring records is not passed through the audit encryption helper.
 
 The sink mapping is:
 
@@ -60,7 +60,7 @@ With prefix `supertable`, the list key is:
 supertable:<organization>:monitor:<type>:doc:YYYY-MM-DD
 ```
 
-The date is UTC shipping time, not the event's `recorded_at` field. Each batch appends JSON records through an idempotency script and sets absolute expiration to midnight UTC on the partition date plus seven days. Dedup markers use the same absolute expiration under `monitor:<type>:dedup:<date>:<monitor_id>`, outside partition-listing patterns. Repeated writes do not extend a partition's lifetime beyond that date-based expiration. The seven-day lifetime is a module constant.
+The date is UTC shipping time, not the event's `recorded_at` field. Each batch appends JSON records through an idempotency script and sets absolute expiration to midnight UTC on the partition date plus seven days. The IDs of the last pushes are one sorted set per type and day, `monitor:<type>:dedup:<date>`, outside partition-listing patterns. It is scored with the time of the Redis server and keeps the IDs of one hour, about 120 bytes each, and expires an hour after the last push, so the number of keys does not grow with the number of records. Repeated writes do not extend a partition's lifetime beyond that date-based expiration. The seven-day lifetime is a module constant.
 
 ```python
 from supertable import RedisCatalog
@@ -77,13 +77,17 @@ recent = read_recent(
 closed_days = list_drainable_partitions(catalog, organization="acme")
 ```
 
-`read_recent` is nondestructive and returns newest appended records first, visiting today and then older days. Ordering is based on list position and partition date, not payload timestamps. `limit` is capped at 1,000,000; `max_days_back` is clamped to 1–90. Nonpositive limits return an empty list. Malformed JSON and non-object entries raise `ValueError` rather than silently omitting data.
+`read_recent` is nondestructive and returns newest appended records first, visiting today and then older days. Ordering is based on list position and partition date, not payload timestamps. `limit` is capped at 1,000,000; `max_days_back` is clamped to 1–90. Nonpositive limits return an empty list. Malformed JSON and non-object entries raise `ValueError` rather than silently omitting data. A day Redis does not answer for is passed over with a warning in the log, so the result can lack a day.
 
 `list_drainable_partitions(catalog, *, organization, monitor_type=None)` returns sorted `MonitorPartition(organization, monitor_type, date)` records for existing date partitions strictly older than today. It does not return the current UTC day, future dates, or `:_drain` keys. An empty organization, invalid type, missing Redis client, or scan failure returns an empty list.
 
 ## 5. Drain a completed partition
 
-`drain_partition(catalog, *, organization, monitor_type, date)` attempts `RENAMENX` from the daily list to the same key with `:_drain` appended and reads that drain list in full. By default it retains the handle after returning records. Persist them, then call `acknowledge_monitoring_drain(...)` to delete the handle and that date's dedup markers. `acknowledge=True` selects the legacy immediate-delete mode for callers that explicitly accept its crash window. Read/parse failures leave the handle intact for recovery.
+`drain_partition(catalog, *, organization, monitor_type, date)` attempts `RENAMENX` from the daily list to the same key with `:_drain` appended and reads that drain list in full. By default it retains the handle after returning records. Persist them, then call `acknowledge_monitoring_drain(...)` to delete the handle. The IDs of that date's last pushes stay until they expire, so a push repeated after the drain is still recognized. `acknowledge=True` deletes the handle at once, for callers that accept to lose the records when they stop before storing them. Releases before 4.0.0 always did that: a drain job written for them has to call `acknowledge_monitoring_drain` now, or pass `acknowledge=True`. Without either, each call returns the same records again, and the handle keeps them until the partition's date-based expiration.
+
+A malformed entry raises `ValueError` and leaves the handle; older releases passed over it. When Redis does not answer, the Redis error is raised and the records stay where they are: do not acknowledge then, and call again. Releases before 4.0.0 logged a warning and returned an empty list. An empty list now says that the day holds no record; there is nothing to acknowledge.
+
+When a handle is there from an earlier run, it is what the call reads. The daily list stays where it is and is taken by the call after the acknowledgment.
 
 For a bounded in-memory read, use:
 
@@ -100,7 +104,7 @@ for rows in iter_partition_chunks(
     persist_rows(rows)
 ```
 
-`completed_utc_date` is a selected past `YYYY-MM-DD` date; `persist_rows` is the caller's durable sink. `chunk_size` defaults to 10,000 and is clamped to 1–1,000,000. The iterator reads slices of a renamed list and deletes the handle only after full iteration. Closing it early or encountering a read failure leaves the handle for a retry, which starts at the beginning and can redeliver earlier chunks.
+`completed_utc_date` is a selected past `YYYY-MM-DD` date; `persist_rows` is the caller's durable sink. `chunk_size` defaults to 10,000 and is clamped to 1–1,000,000. The iterator reads slices of a renamed list and deletes the handle only after full iteration. Closing it early or encountering a read failure leaves the handle for a retry, which starts at the beginning and can redeliver earlier chunks. A read failure raises the Redis error, and a handle that expires or is acknowledged by another run in the middle raises `RuntimeError`; before 4.0.0 the loop ended there as if every record had been read.
 
 Neither drain function validates that its supplied date is complete. The whole-list helper's default acknowledgment protocol prevents deletion before durable persistence. The chunk helper deletes after full iteration and can redeliver after partial persistence. Concurrent drainers can read the same handle. Callers must coordinate one drainer, make destination writes idempotent, and include leftover drain handles in recovery: the ordinary partition-listing function does not discover them. No automatic archival scheduler is installed.
 

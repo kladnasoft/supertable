@@ -1,14 +1,14 @@
 """S5/S12: executable proof at every diagnostic trust boundary."""
 
 import json
-from dataclasses import replace
+from dataclasses import fields, replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import polars as pl
 import pytest
 
-from supertable.config.settings import settings
+from supertable.config.settings import Settings, settings
 from supertable.tests.query_stream_double import set_query_result
 from supertable.utils import diagnostic_redaction as redaction
 
@@ -42,6 +42,8 @@ def test_recursive_redaction_preserves_structure_and_nonsecret_diagnostics():
     f"AccountKey={PASSWORD};EndpointSuffix=unit.test",
     f'{{"session_token": "{PASSWORD}"}}',
     f"Authorization: {PASSWORD}",
+    f"SUPERTABLE_AUDIT_PROOF_KEY={PASSWORD}",
+    f'{{"proof-key": "{PASSWORD}"}}',
 ])
 def test_text_redaction_covers_sql_connections_json_and_headers(text):
     cleaned = redaction.redact_text(text)
@@ -59,6 +61,21 @@ def test_redaction_fails_closed_and_bounds_oversized_content():
     cleaned = redaction.redact_text("safe:" + "x" * 20_000)
     assert len(cleaned) < 17_000
     assert cleaned.endswith("<truncated>")
+
+
+def test_the_key_that_signs_the_audit_proofs_is_a_secret_by_its_name():
+    cleaned = redaction.redact_data({"SUPERTABLE_AUDIT_PROOF_KEY": PASSWORD, "proof": "of the day"})
+    assert cleaned == {"SUPERTABLE_AUDIT_PROOF_KEY": "<redacted>", "proof": "of the day"}
+
+
+@pytest.mark.parametrize("name", [
+    field.name for field in fields(Settings)
+    if field.name.endswith(("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDENTIALS", "_JSON", "_WEBHOOK"))
+])
+def test_settings_repr_masks_every_setting_with_the_name_of_a_credential(name):
+    """Of a webhook the path is the secret, so its address is masked whole."""
+    rendered = repr(replace(settings, **{name: f"https://hooks.unit.test/T0/{PASSWORD}"}))
+    assert f"{name}=<redacted>" in rendered.replace("'", "") and PASSWORD not in rendered
 
 
 def test_settings_repr_masks_every_sensitive_field_without_hiding_safe_fields():

@@ -15,7 +15,7 @@ String helpers strip surrounding whitespace. Missing or empty values generally s
 
 `SUPERTABLE_SUPER_META_CACHE_TTL_S` is special: only a positive float is retained; missing, invalid, zero, and negative values become `None`. `NO_COLOR` is true whenever the environment variable exists, including when its value is empty or `0`.
 
-The loader uppercases `STORAGE_TYPE` and `SUPERTABLE_LOG_LEVEL`, and lowercases `SUPERTABLE_AUTH_MODE` and `SUPERTABLE_LOG_FORMAT`. Two aliases are read only when their primary values are empty:
+The loader uppercases `STORAGE_TYPE` and `SUPERTABLE_LOG_LEVEL`, and lowercases `SUPERTABLE_AUTH_MODE`, `SUPERTABLE_LOG_FORMAT` and `SUPERTABLE_DUCKDB_TEXT_COLLATION`. Two aliases are read only when their primary values are empty:
 
 | Primary setting | Alias |
 | --- | --- |
@@ -83,21 +83,50 @@ The direct client refuses a server in cluster mode with `RedisClusterModeError` 
 
 Sentinel hosts are comma-separated `host:port` entries; malformed entries are skipped. Sentinels are sent `SUPERTABLE_REDIS_SENTINEL_PASSWORD`, or the Redis password when it is empty. A Sentinel that answers that it has no password is connected to without one, with a warning in the log. If Sentinel is enabled and only a Sentinel password is supplied, it is also used for the Redis master. `SUPERTABLE_REDIS_USERNAME` is the user of the Redis servers and is not sent to the Sentinels. Enabling Sentinel without any valid hosts raises `redis.ConnectionError`. `SUPERTABLE_REDIS_TIMEOUT=5` sets both connect and socket-read timeouts in seconds for direct clients, Sentinel discovery, and Sentinel master connections; values must be positive.
 
-TLS (`SUPERTABLE_REDIS_SSL=true` or a `rediss://` URL) holds for every connection: to a direct server, to the Sentinels and to the master they name. With Sentinel, all of them need a TLS port, and the Sentinels must announce the master's TLS port. Up to 3.5.9 the setting was ignored with Sentinel on and everything went in clear; an installation that has it on while its Sentinels listen on plain ports only no longer connects, and has to set `SUPERTABLE_REDIS_SSL=false` (or `redis://`) to stay on plain ports. The servers' certificates are checked against the certificate authorities of the system; for an authority of your own, add it there or name its file in the environment variable `SSL_CERT_FILE`.
+TLS (`SUPERTABLE_REDIS_SSL=true` or a `rediss://` URL) holds for every connection: to a direct server, to the Sentinels and to the master they name. With Sentinel, all of them need a TLS port, and the Sentinels must announce the master's TLS port. Releases before 4.0.0 ignored the setting with Sentinel on, and everything went in clear; an installation that has it on while its Sentinels listen on plain ports only no longer connects, and has to set `SUPERTABLE_REDIS_SSL=false` (or `redis://`) to stay on plain ports. The servers' certificates are checked against the certificate authorities of the system; for an authority of your own, add it there or name its file in the environment variable `SSL_CERT_FILE`.
 
-When the Sentinels do not answer for about three seconds, the main connector raises. `redis_infra`, which builds the client of the platform layer and the audit log when it is imported, logs an error and keeps its Sentinel client: calls fail until the Sentinels answer and work from then on. With `SUPERTABLE_REDIS_SENTINEL_STRICT=true` the import raises instead. Neither goes to `SUPERTABLE_REDIS_HOST` in place of the master.
+When the Sentinels do not answer for about three seconds, the main connector raises. `redis_infra`, which builds the client of the platform layer when it is imported, logs an error and keeps its Sentinel client: calls fail until the Sentinels answer and work from then on. With `SUPERTABLE_REDIS_SENTINEL_STRICT=true` the import raises instead. Neither goes to `SUPERTABLE_REDIS_HOST` in place of the master.
+
+Nothing in the library imports `redis_infra`; it is there for the services built on it. Its import raises `RuntimeError` when `SUPERTABLE_ORGANIZATION` or `SUPERTABLE_SUPERUSER_TOKEN` is not set, or when `SUPERTABLE_LOGIN_MASK` is not 1, 2 or 3. The audit log uses the main connector's client.
 
 `SUPERTABLE_REDIS_WAIT_REPLICAS` makes a write wait until that many replicas have its commit. The default is 0. That setting, and how Redis itself has to be configured in production, are described in [what Redis has to keep](05_redis_catalog.md#what-redis-has-to-keep).
 
 ## Runtime overrides
 
-The [engine configuration resolver](../supertable/engine/engine_config.py) resolves stored Redis configuration first, then the current process environment, then built-in defaults. This resolver reads the environment at call time, unlike the central settings instance. It resolves shared routing thresholds plus per-engine DuckDB settings. `resolve_engine_config_provenance()` reports each value's source.
+The [engine configuration resolver](../supertable/engine/engine_config.py) resolves stored Redis configuration first, then the current process environment, then built-in defaults. This resolver reads the environment at call time, unlike the central settings instance. It resolves shared routing thresholds plus per-engine DuckDB settings. `resolve_engine_config_provenance()` reports each value's source. The thresholds, `SUPERTABLE_ENGINE_LITE_MAX_BYTES`, `SUPERTABLE_ENGINE_SPARK_MIN_BYTES` and `SUPERTABLE_ENGINE_FRESHNESS_SEC`, are resolved and reported only: AUTO goes by the byte window (`min_bytes`, `max_bytes`) in each Spark cluster's registration, see [query engine](09_query_engine.md#3-select-an-engine).
 
 Memory strings support positive decimal values with optional `KB`, `MB`, `GB`, `TB`, or their `iB` forms, case-insensitively. Bare positive numbers are interpreted as GB. Invalid values select the caller's fallback. Nonpositive resolved thread counts and HTTP timeouts become `None`.
 
 `DataWriter.configure_table()` stores positive `max_memory_chunk_size`, `max_overlapping_files`, and `max_tombstone_rows` overrides in Redis. Writer objects cache loaded table settings. The mutable `default` object in [config/defaults.py](../supertable/config/defaults.py) contains the core write thresholds, timing, log level, and storage type. Its `update_default(**kwargs)` updates known attributes and ignores unknown names; it does not update the frozen settings instance. Current writer lock calls use explicit 30-second leases and 60-second acquisition timeouts, independently of changes to the similarly named default fields.
 
 See [writer](06_data_writer.md), [query engines](09_query_engine.md), and [reader](10_data_reader.md) for how these values are applied.
+
+## What to check when upgrading to 4.0.0
+
+These defaults differ from 3.5.8, or belong to a check that 3.5.8 did not have. The last column gives the setting that brings the earlier behavior back; the pages it comes from are linked under [consumer-specific details](#consumer-specific-details).
+
+| In 4.0.0 | Earlier behavior |
+| --- | --- |
+| DuckDB reads an S3 or MinIO store over TLS unless the endpoint says `http://` | `STORAGE_USE_SSL=false` |
+| `SUPERTABLE_REDIS_SSL` and `rediss://` hold for the Sentinels and their master too | `SUPERTABLE_REDIS_SSL=false`, or `redis://` |
+| An answer of Redis is waited for 5 seconds. 3.5.8 waited without a limit, and with Sentinel for half a second | a larger `SUPERTABLE_REDIS_TIMEOUT`; the limit cannot be switched off |
+| Sentinel switched on without a valid host is an error; `SUPERTABLE_REDIS_HOST` is not used instead | none; correct `SUPERTABLE_REDIS_SENTINELS`, or switch Sentinel off |
+| A write that would change what a table's stored values are read as, or make the table unreadable, is refused | `SUPERTABLE_WRITE_TYPE_CHECK_ENABLED=false` |
+| A delete keyed on a column the table does not have is refused, and so is an upsert whose NULL key in such a column would replace rows it does not name | `SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS=false` |
+| A linked share cannot be written, compacted, mirrored or exported | `SUPERTABLE_LINKED_SHARE_WRITES=true` |
+| Reads under a role whose row filter has a part that is not understood are refused | `SUPERTABLE_RBAC_STRICT_FILTERS=false` leaves the part out |
+| A query that names a column its role may not see is refused, also when another table has a column of that name | `SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES=false` |
+| Calls that can crash DuckDB are refused | `SUPERTABLE_DUCKDB_ALLOW_CRASHING_CALLS=true` |
+| Reads take their database from a pool | `SUPERTABLE_DUCKDB_POOL_ENABLED=false` |
+| Spark is sent only the SQL that answers there as on DuckDB | `SUPERTABLE_SPARK_PROVEN_SQL_ONLY=false` |
+| Mirrors hold the rows a read returns, without deleted and replaced ones | `SUPERTABLE_MIRROR_LIVE_ROWS=false` |
+| Reading a cancelled, expired or lost query job raises | `SUPERTABLE_STREAM_ALLOW_PARTIAL=true` |
+| Background query jobs share 4 worker threads in a process, and a process takes at most 16 jobs, running and waiting; one more comes back as `failed`. 3.5.8 started a thread for every job | a larger `SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS` runs more at a time; the 16 are fixed |
+| A table with rows without a row ID has no keyed OData feed | `SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID=true` |
+| An audit export that is cut short raises | `SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE=true` |
+| A daily audit proof is signed, and only for a closed day | `SUPERTABLE_AUDIT_PROOF_ALLOW_OPEN_DAY=true` for the day; saving a proof needs `SUPERTABLE_AUDIT_PROOF_KEY` in any case |
+
+`SUPERTABLE_SPARK_BATCH_SIZE` no longer exists; a value still set is ignored. For lakes that older processes read or write as well, see [upgrading mixed-version lakes](17_releases_of_two_ages.md).
 
 ## Complete settings registry
 
@@ -156,7 +185,7 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_DUCKDB_EXTERNAL_CACHE_SIZE` | `str` | `5GB` |
 | `SUPERTABLE_DUCKDB_EXTERNAL_CACHE_DIR` | `str` | `empty` |
 | `SUPERTABLE_DUCKDB_MATERIALIZE` | `str` | `view` |
-| `SUPERTABLE_DUCKDB_PRESIGNED` | `bool` | `false` |
+| `SUPERTABLE_DUCKDB_PRESIGNED` | `bool` | `false`; `true` with `STORAGE_TYPE=AZURE` |
 | `SUPERTABLE_DUCKDB_USE_HTTPFS` | `bool` | `false` |
 | `SUPERTABLE_DUCKDB_ALLOW_EXTENSION_DOWNLOAD` | `bool` | `false` |
 | `SUPERTABLE_DUCKDB_FILE_ACCESS_LOCK` | `bool` | `true` |
@@ -193,6 +222,9 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_SPARK_SESSION_IDLE_SEC` | `int` | `180` |
 | `SUPERTABLE_SPARK_PROVEN_SQL_ONLY` | `bool` | `true` |
 | `SUPERTABLE_SPARK_SEND_S3_OPTIONS` | `bool` | `false` |
+| `SUPERTABLE_SPARK_SESSION_VERSIONS_MAX` | `int` | `5` |
+| `SUPERTABLE_SPARK_SESSION_CACHE_MAX` | `int` | `64` |
+| `SUPERTABLE_SPARK_CACHE_SNAPSHOTS` | `bool` | `false` |
 
 ### Redis
 
@@ -331,13 +363,41 @@ These are declarations, not a guarantee that every field is consumed by every se
 | `SUPERTABLE_AUDIT_SIEM_ENABLED` | `bool` | `true` |
 | `SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS` | `int` | `10` |
 | `SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE` | `bool` | `false` |
+| `SUPERTABLE_AUDIT_PROOF_ALLOW_OPEN_DAY` | `bool` | `false` |
 | `SUPERTABLE_SHARE_PRESIGN_TTL` | `int` | `14400` |
 | `SUPERTABLE_SHARE_REFRESH_BUFFER` | `int` | `600` |
 | `SUPERTABLE_LINKED_SHARE_WRITES` | `bool` | `false` |
 
+### Settings this package does not read
+
+The registry holds them for the services built on the library; setting them changes nothing in the library itself:
+
+- `SUPERTABLE_DEFAULT_ENGINE`, `SUPERTABLE_REFLECTION_REDIS_URL`, `XDG_CONFIG_HOME`;
+- `SUPERTABLE_API_HOST`, `SUPERTABLE_API_PORT`, `UVICORN_RELOAD`, `SUPERTABLE_PROXY_TIMEOUT`, `SUPERTABLE_AUTH_MODE`, `SUPERTABLE_AUTH_HEADER_NAME`, `SUPERTABLE_API_KEY`, `SUPERTABLE_BEARER_TOKEN`, `SUPERTABLE_ROLE`;
+- every row of the section on MCP, limits and tests;
+- `SUPERTABLE_UI_HOST`, `SUPERTABLE_UI_PORT`, `SUPERTABLE_STATIC_DIR`, `SUPERTABLE_ODATA_BASE_URL`, `SUPERTABLE_ODATA_HOST`, `SUPERTABLE_ODATA_PORT`, `SUPERTABLE_REFLECTION_STATE_DIR`;
+- `SUPERTABLE_API_RATE_LIMIT_ENABLED`, `SUPERTABLE_API_RATE_LIMIT_RPM`, `SUPERTABLE_NOTEBOOK_PORT`, `SUPERTABLE_SHARE_PRESIGN_TTL`, `SUPERTABLE_SHARE_REFRESH_BUFFER`.
+
+`DOTENV_PATH`, `SUPERTABLE_SUPERUSER_TOKEN`, `SUPERTABLE_SESSION_SECRET`, `SUPERTABLE_LOGIN_MASK`, `SECURE_COOKIES` and `TEMPLATES_DIR` are read by `redis_infra` alone. `DEFAULT_TIMEOUT_SEC` and `DEFAULT_LOCK_DURATION_SEC` are only copied into the mutable defaults.
+
+### Environment variables outside the registry
+
+These are read from the environment each time they are needed, not from `settings`:
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `SUPERTABLE_MONITOR_SQL_MAX_CHARS` | `64000` | Longest SQL text in a `plans` metric; what is longer is cut there. `0` or a negative number sets no limit; see [monitoring](14_monitoring.md) |
+| `SUPERTABLE_MONITOR_SQL_RAW` | empty | Organizations, separated by commas, whose `plans` metrics hold the SQL with its literal values; `1`, `true`, `yes`, `all` or `*` for every one. For the others placeholders stand in their place. Text that looks like a credential is taken out for all |
+
+The certificate variables `AWS_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `SSL_CERT_FILE` are described with `SUPERTABLE_DUCKDB_CA_CERT_FILE` below, and `SSL_CERT_FILE` also in the Redis section above.
+
 ## Consumer-specific details
 
-- `STORAGE_USE_SSL` decides only how DuckDB reads an S3 or MinIO store. The storage clients, which write, always go by the endpoint. Leave it unset and DuckDB does the same: an `http://` endpoint is read in clear, an `https://` endpoint, one without a scheme, and AWS (no endpoint) over TLS. A value set here wins, and one that contradicts the endpoint is logged as a warning when a connection is configured. `false` with an https store sends the session token and the data over the network in clear. Up to 3.5.9 that was the default.
+Settings with a table of their own on another page: DuckDB sizing, caches and paths in [query engine](09_query_engine.md#configuration), Spark in [query engine](09_query_engine.md#5-spark-execution), `SUPERTABLE_STREAM_*` in [ingestion](07_ingestion.md#4-stream-sql-results-through-stored-jobs), `SUPERTABLE_AUDIT_*` in [audit](12_audit.md#3-configuration-and-live-changes), `SUPERTABLE_MONITOR*` in [monitoring](14_monitoring.md), `SUPERTABLE_TOMBSTONE_MAX_PARTS` in [data writer](06_data_writer.md#tombstones-and-automatic-compaction), and `SUPERTABLE_REDIS_WAIT_REPLICAS*` in [Redis catalog](05_redis_catalog.md#what-redis-has-to-keep).
+
+- `MAX_MEMORY_CHUNK_SIZE`, `MAX_OVERLAPPING_FILES` and `MAX_TOMBSTONE_ROWS` are the process's defaults for when a table is compacted and how large a merged file gets; `DataWriter.configure_table()` sets them for one table. See [per-table settings](06_data_writer.md#per-table-settings).
+- `STORAGE_SESSION_TOKEN` goes with temporary S3 credentials, to the storage client and to DuckDB. `AZURE_SAS_TOKEN` is used when neither a connection string nor an account key is set; tables cannot be queried with it, see [storage](04_storage.md#azure-blob-storage).
+- `STORAGE_USE_SSL` decides only how DuckDB reads an S3 or MinIO store. The storage clients, which write, always go by the endpoint. Leave it unset and DuckDB does the same: an `http://` endpoint is read in clear, an `https://` endpoint, one without a scheme, and AWS (no endpoint) over TLS. A value set here wins, and one that contradicts the endpoint is logged as a warning when a connection is configured. `false` with an https store sends the session token and the data over the network in clear. That was the default before 4.0.0.
 - `SUPERTABLE_DUCKDB_CA_CERT_FILE` names a PEM file of the certificate authorities DuckDB trusts when it reads an https store, in place of the system's. A store whose certificate comes from an authority of your own needs it, for DuckDB reads none of the variables the storage clients do. Left empty, it is the file those variables name: `AWS_CA_BUNDLE`, else `REQUESTS_CA_BUNDLE`, with `STORAGE_TYPE=S3`, and `SSL_CERT_FILE` with `MINIO`. A named file that does not exist is an error on the first read.
 - Azure's effective container selects `STORAGE_BUCKET` before `AZURE_CONTAINER`. The ordinary loader gives `STORAGE_BUCKET` a nonempty `supertable` default. GCS's effective bucket selects `GCS_BUCKET` first.
 - `SUPERTABLE_DUCKDB_ALLOW_EXTENSION_DOWNLOAD=false` prevents the configured HTTPFS loader from installing an extension when loading it fails; it can still load an already installed extension.
@@ -347,23 +407,29 @@ These are declarations, not a guarantee that every field is consumed by every se
 - `SUPERTABLE_DUCKDB_POOL_ENABLED`, `SUPERTABLE_DUCKDB_POOL_MAX` and `SUPERTABLE_DUCKDB_POOL_TTL_SEC` govern the [read pools](09_query_engine.md#the-pool-of-databases). Ordinary reads, guarded DATE reads and guarded first-rows reads use separate pools. A positive maximum N allows up to N databases **in each pool**. With N set to 1, the pools together can hold three databases. Further reads in a full pool share a database. The default is four databases per pool; zero explicitly leaves a pool uncapped. Idle expiry keeps the first database of each pool. With pooling disabled, databases belong to reader threads.
 - `SUPERTABLE_DUCKDB_MEMORY_LIMIT` and `SUPERTABLE_DUCKDB_THREADS` apply per database. Budget for up to 3N sets of these resources with all pools active, plus private databases, such as the one of a query that has to run with a DuckDB optimizer switched off. The pool setting gives no process-wide memory bound.
 - `SUPERTABLE_DUCKDB_TEXT_COLLATION` is how DuckDB compares text in queries, `nocase` or `binary`; [Query engine](09_query_engine.md) says what differs. The row filters of roles and shares compare text exactly under both.
-- `SUPERTABLE_RBAC_STRICT_FILTERS=false` applies a role's row filter without the parts that are not understood, and `SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES=false` lets another table answer the bare name of a column the role may not see, both as releases before did; see [Roles](11_rbac.md).
+- `SUPERTABLE_DUCKDB_PRESIGNED` hands DuckDB signed URLs instead of `s3://` paths. With `STORAGE_TYPE=AZURE` it is on unless set to `false`: DuckDB is given no credentials for a private container and cannot read it any other way.
+- `SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_MAX_PER_TABLE` is how many versions of a table's deletion vector each DuckDB database keeps ready, the most recently used ones, and `SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC` how long one may go unread. `0` versions switches the cache off, and every query reads the vector from its files.
+- `SUPERTABLE_RBAC_STRICT_FILTERS=false` applies a role's row filter without the parts that are not understood, and `SUPERTABLE_RBAC_REFUSE_HIDDEN_NAMES=false` lets another table answer the bare name of a column the role may not see, both as releases before 4.0.0 did; see [Roles](11_rbac.md).
 - `SUPERTABLE_DUCKDB_MEMORY_LIMIT` does not count the text and the lists a function makes while a query runs: `repeat('x', 300000000)` over a few rows takes the process past the limit by gigabytes, and nothing in DuckDB stops it. Give a server that runs SQL of people you do not trust a memory limit of its own (a container limit) and a restart policy.
 - `SUPERTABLE_DUCKDB_ALLOW_CRASHING_CALLS` admits the calls DuckDB can crash on, which the [read gate](09_query_engine.md) refuses. A crash ends the whole server process, so leave it false where users write their own SQL.
 - `SUPERTABLE_DUCKDB_WRITE_PROBE` enables DuckDB pushdown for overwrite/delete candidate matching: it reads key/version/row-ID columns and uses Parquet bounds where the comparison is sound. Its default is false, which selects the projected Polars fallback.
 - `SUPERTABLE_MIRROR_LIVE_ROWS` decides what the mirrors of a table with a deletion vector are copied from; see [Mirroring](13_mirroring.md). On, a mirror holds the rows a read of the table returns: every data file a delete or an upsert took rows out of is written once more without them, by that write and under the table's lock, which is what a mirror then costs a table whose rows are replaced. Off, the mirrors are copies of the table's files as they are and show every deleted and replaced row until a compaction drains the vector.
-- `SUPERTABLE_WRITE_TYPE_CHECK_ENABLED` compares the columns of a write with the types the table's files hold: a column is stored in the table's type where every value fits it, and a write that would change what stored values are read as, or make the table unreadable, is refused; see [Column types](06_data_writer.md#column-types). `false` takes every frame as it is, as releases before did.
+- `SUPERTABLE_WRITE_TYPE_CHECK_ENABLED` compares the columns of a write with the types the table's files hold: a column is stored in the table's type where every value fits it, and a write that would change what stored values are read as, or make the table unreadable, is refused; see [Column types](06_data_writer.md#column-types). `false` takes every frame as it is, as releases before 4.0.0 did.
 - `SUPERTABLE_MIRROR_CAST_MAX_BYTES` is how many bytes of data files one mirror step may write again to give a column one type in a Delta or an Iceberg mirror; see [the columns of a mirror](13_mirroring.md#the-columns-of-a-delta-or-iceberg-mirror). It is done under the table's lock, once for a file and a mirror. A file counts as at least 1 MiB, for a small one takes nearly as long to write again. A column that would take more is left out of that mirror, and the write's output status names it. `0` switches it off.
 - `SUPERTABLE_RAISE_ON_OUTPUT_FAILURE` decides what `write()` and `compact()` do when the rows are committed and the schema record or a mirror could not be brought up to date. Off, they return and `DataWriter.last_output_status` says so. On, they raise `SecondaryOutputError` after the metric, the audit event and the quality trigger. A caller that answers an error by writing again stores the rows twice, so switch it on only where the caller asks `commit_outcome(error)` first.
 - `SUPERTABLE_KEY_VALUES_CACHE_MAX_BYTES` bounds the key values of small data files that a writing process keeps so that an upsert or delete need not read a small file holding none of its keys; see [Data writer](06_data_writer.md). The least recently used files are dropped first. `0` keeps nothing and switches the test off.
-- `SUPERTABLE_WRITE_READ_AHEAD_THREADS` is how many of the data files an upsert or delete could not rule out are read at a time; see [Data writer](06_data_writer.md). `0` chooses by the storage: 2 on `LOCAL`, and one file after another on an object store. `1` reads one file after another, as releases before it did. Larger values are taken up to 8, the number of reading threads a process keeps. A value that is not a whole number reads one file after another. Whatever the value, a write reads ahead only while no other write of the process is reading its own candidate files. On an object store several files at a time is where the time is, and it is not chosen for you: a write then asks the store for that many files at once, so set it where the store has the room. A candidate file named by the current snapshot that cannot be read aborts the write; it is not treated as empty or absent.
+- `SUPERTABLE_WRITE_READ_AHEAD_THREADS` is how many of the data files an upsert or delete could not rule out are read at a time; see [Data writer](06_data_writer.md). `0` chooses by the storage: 2 on `LOCAL`, and one file after another on an object store. `1` reads one file after another. Larger values are taken up to 8, the number of reading threads a process keeps. A value that is not a whole number reads one file after another. Whatever the value, a write reads ahead only while no other write of the process is reading its own candidate files. On an object store several files at a time is where the time is, and it is not chosen for you: a write then asks the store for that many files at once, so set it where the store has the room. A candidate file named by the current snapshot that cannot be read aborts the write; it is not treated as empty or absent.
 - `SUPERTABLE_REFUSE_UNKNOWN_KEY_COLUMNS` refuses a delete keyed on a column the table does not have, and an upsert whose NULL key in such a column would replace rows it does not name; see [Data writer](06_data_writer.md). It also refuses a delete whose `newer_than` column the table does not have. `false` lets them through: such a key matches no row, and without the version column the rows the keys name are deleted.
+- `SUPERTABLE_STATS_CACHE_MAX_TABLES` and `SUPERTABLE_TOMBSTONE_CACHE_MAX_TABLES` are for how many tables a process keeps the newest statistics and the newest deletion vector in memory, so that a write or a read need not fetch them again. The table that was not used for the longest time is dropped first; `0` keeps none.
+- `SUPERTABLE_LINKED_SHARE_WRITES=true` lets a linked share be written, compacted, mirrored and exported, which copies rows and columns the share hides into the consumer's lake; see [Roles](11_rbac.md#7-boundaries-to-account-for-in-applications).
 - `SUPERTABLE_SUPER_META_CACHE_TTL_S=None` resolves to a one-second metadata cache TTL in `MetaReader`. A cached result is reused only while both its root version matches and its expiry has not passed. The ordinary environment loader maps zero and negative values back to `None`, so those values also select the one-second fallback.
 - `SUPERTABLE_STREAM_MAX_AHEAD_CHUNKS=0` and `SUPERTABLE_STREAM_MAX_SPILL_BYTES=0` disable their respective producer limits in the streaming runner. `SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS=4` sets the shared worker count; at most 16 running/queued jobs are admitted, and saturation returns a job in the `failed` state with a capacity error.
-- `SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID=true` keys a table for OData although it has rows without a row ID, as before: its feed is served, and leaves those rows out; see the [Python SDK guide](15_python_sdk.md#inspect-metadata-and-snapshots).
-- `SUPERTABLE_STREAM_ALLOW_PARTIAL=true` lets `iter_job_batches` end without an error on a job that was cancelled, expired or lost its record, as it did before; see [ingestion](07_ingestion.md#4-stream-sql-results-through-stored-jobs). By default such a job raises `JobIncomplete`.
-- `SUPERTABLE_AUDIT_REDIS_STREAM_TTL_HOURS` controls age-based stream trimming; it is not a Redis key expiry attached to the entire stream. Audit configuration can also be overridden per organization in Redis.
+- `SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID=true` keys a table for OData although it has rows without a row ID, as releases before 4.0.0 did: its feed is served, and leaves those rows out; see the [Python SDK guide](15_python_sdk.md#inspect-metadata-and-snapshots).
+- `SUPERTABLE_STREAM_ALLOW_PARTIAL=true` lets `iter_job_batches` end without an error on a job that was cancelled, expired or lost its record, as releases before 4.0.0 did; see [ingestion](07_ingestion.md#4-stream-sql-results-through-stored-jobs). By default such a job raises `JobIncomplete`.
+- `SUPERTABLE_AUDIT_REDIS_STREAM_TTL_HOURS` is how long Redis recognizes a repeated delivery of the same audit event. It neither trims the stream nor lets it expire; see [audit](12_audit.md). Audit configuration can also be overridden per organization in Redis.
 - `SUPERTABLE_LOG_LEVEL` is validated against `DEBUG`, `INFO`, `WARNING`, `ERROR`, and `CRITICAL` when constructing the mutable defaults; invalid values fall back to `INFO`.
+- `SUPERTABLE_LOG_FORMAT` (`json` or `text`), `SUPERTABLE_LOG_FILE` and `SUPERTABLE_LOG_COLOR` are read by `supertable.logging.configure_logging()`, which a service calls when it starts. The file is `{SUPERTABLE_HOME}/log/st.log` when nothing is set, `none` or `off` writes no file, and it is always JSON. Text output is colored unless `SUPERTABLE_LOG_COLOR` is `0`, `false`, `no` or `off`, or `NO_COLOR` is set. `SUPERTABLE_CORRELATION_HEADER` names the HTTP header from which the logging middleware takes the correlation ID of a request, and in which it returns it.
+- `IS_SHOW_TIMING` is the default of the helper `supertable.utils.timer.Timer`: used as a decorator or a context manager, it prints what it measured. `SUPERTABLE_DEBUG_TIMINGS=true` logs how long the parts of `MetaReader.get_super_meta()` took.
 - The production JSON formatter, text formatter, and default color formatter apply the central diagnostic redactor to messages and exception text. This covers credential-shaped fields, signatures, bearer tokens, URL userinfo, and bounded diagnostic output; application code should still avoid logging secrets deliberately.
 
 See [audit](12_audit.md), [monitoring](14_monitoring.md), and [Redis layout](16_redis_layout.md) for the persisted runtime settings and state associated with these controls.

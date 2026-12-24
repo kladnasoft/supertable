@@ -173,7 +173,7 @@ def _session(answers=True, close_returns=None):
 
 
 def test_closing_an_evicted_session_holds_up_no_other_read(monkeypatch):
-    monkeypatch.setenv("SUPERTABLE_SPARK_SESSION_CACHE_MAX", "1")
+    monkeypatch.setattr(spark, "settings", dataclasses.replace(spark.settings, SUPERTABLE_SPARK_SESSION_CACHE_MAX=1))
     returns = threading.Event()
     dead, kept, other = _session(close_returns=returns), _session(), _session()
     spark._offer_spark_session((b"dead", b"g1"), dead)

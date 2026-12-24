@@ -19,7 +19,7 @@ _FAILED = "<redaction failed>"
 _SENSITIVE_NAME = (
     r"(?:secret|password|passwd|access[._-]?key|account[._-]?key|"
     r"session[._-]?token|api[._-]?key|authorization|credential|signature|"
-    r"bearer|private[._-]?key|fernet[._-]?key|sas[._-]?token|token)"
+    r"bearer|private[._-]?key|fernet[._-]?key|proof[._-]?key|sas[._-]?token|token)"
 )
 # Every pattern below is applied in one pass over the text: a name is matched
 # once, from its first character, and judged afterwards. A pattern that looks
@@ -120,8 +120,9 @@ def _is_sensitive_json_name(text: str, start: int, end: int) -> bool:
     return _SENSITIVE_WORD.search(text, start, end) is not None
 
 
-def redact_text(value) -> str:
-    """Return bounded text without credentials, signatures, or bearer tokens.
+def redact_text(value, *, bounded: bool = True) -> str:
+    """Return text without credentials, signatures, or bearer tokens, cut
+    unless *bounded* is false: that is for a caller with a limit of its own.
 
     Parser or conversion failures return a fixed placeholder rather than the
     original payload. Ordinary words such as ``secret_orders`` are unchanged
@@ -140,7 +141,7 @@ def redact_text(value) -> str:
         )
         text = _HEADER_FIELD.sub(lambda match: match.group(1) + _REDACTED, text)
         text = _BEARER.sub(lambda match: match.group(1) + _REDACTED, text)
-        return _bounded(text)
+        return _bounded(text) if bounded else text
     except Exception:  # noqa: BLE001 - diagnostics must fail closed
         return _FAILED
 
@@ -210,7 +211,7 @@ def is_sensitive_name(name) -> bool:
         markers = (
             "secret", "password", "passwd", "token", "credential",
             "authorization", "apikey", "accesskey", "accountkey",
-            "privatekey", "fernetkey", "signature", "storagekey",
+            "privatekey", "fernetkey", "proofkey", "signature", "storagekey", "bearer",
         )
         return any(marker in normalized for marker in markers)
     except Exception:  # noqa: BLE001

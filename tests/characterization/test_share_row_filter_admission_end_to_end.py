@@ -217,6 +217,7 @@ def test_a_filter_cannot_close_the_parenthesis_it_is_merged_in(share):
     "region = 'eu' -- and nothing after this",
     "WHERE region = 'eu'",
     "region = 'eu",
+    "-1",                                    # not 0, so true for every row
     "   ",
 ])
 def test_text_that_is_not_one_expression_over_the_row_refuses_the_read(share, row_filter):

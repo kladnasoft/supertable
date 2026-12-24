@@ -1,8 +1,8 @@
 # SuperTable documentation
 
-These pages describe the active Python source tree at revision `b17e850`, reviewed on 2026-12-20. Each chapter is checked against executable code and configuration declarations, using the existing documentation filenames as the chapter structure. Source links provide the implementation reference for each behavioral statement.
+These pages describe the active Python source tree, reviewed on 2026-12-24. Each chapter is checked against executable code and configuration declarations, using the existing documentation filenames as the chapter structure. Source links provide the implementation reference for each behavioral statement.
 
-`pyproject.toml`, `setup.py` and the package version identify this tree as `3.5.9`.
+`pyproject.toml`, `setup.py` and the package version identify this tree as `4.0.0`.
 
 ## Start here
 
@@ -32,7 +32,8 @@ These pages describe the active Python source tree at revision `b17e850`, review
 | [14 — Monitoring](14_monitoring.md) | Metrics, queues, partitions and quality scheduling. |
 | [15 — Python SDK](15_python_sdk.md) | Installation, complete write/read example and API usage. |
 | [16 — Redis layout](16_redis_layout.md) | Key namespaces, data types and key builders. |
-| [17 — Upgrading mixed-version lakes](17_releases_of_two_ages.md) | Upgrade order, older file formats, and recovery after partial publication. |
+| [17 — Upgrading mixed-version lakes](17_releases_of_two_ages.md) | What to do before, during and after an upgrade from 3.5.8, going back, older file formats, and recovery after partial publication. |
+| [18 — Release 4.0.0](18_release_4.0.0.md) | What changed since 3.5.8: what is refused, what answers differently, what is new, and the measured speed. |
 | [TODO — Implementation gaps](TODO.md) | Code-supported limitations and concrete areas requiring follow-up. |
 
 ## Reading conventions

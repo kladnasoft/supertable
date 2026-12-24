@@ -191,6 +191,17 @@ class TestCatalogReadsPropagateRedisErrors:
         assert _catalog(client)._resolve_replica_info("org", "sup") is None
 
 
+class TestARegistrationThatWasNotStoredRaises:
+
+    @pytest.mark.parametrize("method", ["register_spark_cluster", "register_spark_plug"])
+    def test_it_does_not_return_as_if_it_was_stored(self, method):
+        client = MagicMock(name="redis")
+        client.hset.side_effect = redis.exceptions.ConnectionError("gone")
+
+        with pytest.raises(redis.exceptions.ConnectionError):
+            getattr(_catalog(client), method)("org", "main", {"name": "main"})
+
+
 class TestReadControlsSeeTheError:
     """What the swallowed error cost the read path: its controls."""
 

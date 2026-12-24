@@ -25,7 +25,7 @@ from polars import DataFrame
 
 from supertable.config.defaults import logger
 from supertable.config.settings import settings
-from supertable.column_types import fit_to_the_table
+from supertable.column_types import _kind_of, _named, fit_to_the_table
 from supertable.errors import (
     CommitNotReplicatedError,
     CommitOutcome,
@@ -81,6 +81,7 @@ from supertable.processing import (
     empty_delete_pairs,
     find_overlapping_files,
     resolve_overwrite_writes,
+    KeyOfAnotherType,
     _is_text_version,
     VersionNotComparable,
     identify_all_rowids,
@@ -1054,6 +1055,20 @@ def _footer_alone(storage, file: str):
     except Exception as error:  # noqa: BLE001 - the caller takes it as not known
         logger.warning(f"[write] the footer of {file} could not be read: {error}")
         return None
+
+
+def _resolved_or_refused(table_name: str, *, overwrite_columns, **options):
+    """``resolve_overwrite_writes``, with a key column whose type is not
+    compared with the table's refused in words that name it."""
+    try:
+        return resolve_overwrite_writes(overwrite_columns=overwrite_columns, **options)
+    except KeyOfAnotherType as refused:
+        raise ValueError(
+            f"Column {overwrite_columns[refused.position]!r} of table {table_name!r} cannot be matched as a key. "
+            f"The frame holds it as {_named(_kind_of(refused.own))}, the table's files as "
+            f"{_named(_kind_of(refused.held))}, and the two are not compared. Nothing was written. "
+            "Convert the column to the table's type."
+        ) from refused
 
 
 def _refuse_types_left_beside(conflicts, snapshot: dict, new_pairs, dead) -> None:
@@ -3079,7 +3094,8 @@ class DataWriter:
                 # still in the table, and an upsert left the old row beside
                 # the new one.
                 rows_without_rowid: list = []
-                dataframe, resolved_delete_pairs = resolve_overwrite_writes(
+                dataframe, resolved_delete_pairs = _resolved_or_refused(
+                    simple_name,
                     incoming_df=dataframe,
                     overlapping_files=overlapping_files,
                     overwrite_columns=overwrite_columns,
@@ -4928,6 +4944,11 @@ class DataWriter:
 
     def validation(self, dataframe: DataFrame, simple_name: str, overwrite_columns: list, newer_than: str = None, delete_only: bool = False):
         _validate_table_name(simple_name, self.super_table.super_name)
+        # The pattern lets one line break at the end through. A table that an
+        # older release created under such a name can still be written to.
+        if simple_name.endswith("\n") and not self.catalog.leaf_exists(
+                self.super_table.organization, self.super_table.super_name, simple_name):
+            raise ValueError(f"Invalid table name: {simple_name!r}. It ends with a line break.")
         if isinstance(overwrite_columns, str):
             raise ValueError("overwrite columns must be list")
         self._refuse_columns_a_read_takes_for_one(dataframe.columns)

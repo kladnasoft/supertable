@@ -172,6 +172,14 @@ class AuditEvent:
         d = self.to_dict()
         d.pop("chain_hash", None)
         d.pop("instance_id", None)
+        # As the archive stores them (writer_parquet), or nobody could make
+        # the same hash of the stored event.
+        for name, value in d.items():
+            if name == "timestamp_ms":
+                d[name] = int(value) if value else 0
+            elif type(value) is not str:
+                value = value.value if isinstance(value, Enum) else value
+                d[name] = "" if value is None else str(value)
         canonical = json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

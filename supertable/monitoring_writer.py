@@ -128,19 +128,32 @@ def _today_utc_date() -> str:
 # this many days rather than accumulating in Redis forever.
 _MONITOR_TTL_DAYS: int = 7
 
+# How long Redis remembers the id of a stored record, and how long a batch
+# whose answer was lost is repeated. The second is well below the first, so a
+# record is never pushed again after its id has been forgotten.
+_MONITOR_DEDUP_WINDOW_S: int = 3600
+_MONITOR_RETRY_S: int = 1800
+
+# The ids of one day's last pushes are one sorted set, scored with the clock of
+# the server. Every push drops up to 100 ids older than the window, so the set
+# keeps to the pushes of one window and no push has a long clean-up to do. The
+# id goes in before the record: it is what can be taken back.
 _LUA_MONITOR_RPUSH_DEDUP = """
 local partition = KEYS[1]
 local dedup = KEYS[2]
 local payload = ARGV[1]
-local expire_at = tonumber(ARGV[2])
-if redis.call('EXISTS', dedup) == 1 then return 0 end
-local reserved = redis.call('SET', dedup, '1', 'NX', 'EXAT', expire_at)
-if not reserved then return 0 end
+local id = ARGV[2]
+local window = tonumber(ARGV[3])
+local now = tonumber(redis.call('TIME')[1])
+if redis.call('ZADD', dedup, 'NX', now, id) == 0 then return 0 end
 local ok, result = pcall(redis.call, 'RPUSH', partition, payload)
 if not ok then
-    redis.call('DEL', dedup)
+    redis.call('ZREM', dedup, id)
     error(result)
 end
+redis.call('EXPIRE', dedup, window)
+local old = redis.call('ZCOUNT', dedup, '-inf', '(' .. (now - window))
+if old > 0 then redis.call('ZREMRANGEBYRANK', dedup, 0, math.min(old, 100) - 1) end
 return 1
 """
 
@@ -200,11 +213,9 @@ class _MonitorKey:
         key = RK.monitor_partition(self.organization, self.monitor_type, date)
         return key, _partition_expire_at(date)
 
-    def dedup_key(self, partition_key: str, monitor_id: str) -> str:
+    def dedup_key(self, partition_key: str) -> str:
         date = partition_key.rsplit(":", 1)[-1]
-        return RK.monitor_metric_dedup(
-            self.organization, self.monitor_type, date, monitor_id,
-        )
+        return RK.monitor_metric_dedup(self.organization, self.monitor_type, date)
 
 
 class _AsyncMonitoringLogger:
@@ -465,15 +476,18 @@ class _AsyncMonitoringLogger:
         public = {key: value for key, value in payload.items() if key != "_monitor_id"}
         return json.dumps(public, ensure_ascii=False, separators=(",", ":"))
 
-    def _push_metric_script(self, client, partition_key: str, expire_at: int, payload: Dict[str, Any]):
+    def _push_metric_script(self, client, partition_key: str, payload: Dict[str, Any]):
         script = getattr(self, "_dedup_script", None)
         if script is None:
             script = self._redis.r.register_script(_LUA_MONITOR_RPUSH_DEDUP)
             self._dedup_script = script
-        monitor_id = str(payload["_monitor_id"])
         return script(
-            keys=[partition_key, self._key.dedup_key(partition_key, monitor_id)],
-            args=[self._serialize_metric(payload), str(expire_at)],
+            keys=[partition_key, self._key.dedup_key(partition_key)],
+            args=[
+                self._serialize_metric(payload),
+                str(payload["_monitor_id"]),
+                str(_MONITOR_DEDUP_WINDOW_S),
+            ],
             client=client,
         )
 
@@ -499,18 +513,22 @@ class _AsyncMonitoringLogger:
         shipped = 0
         if self._ship_to_redis and self._redis is not None:
             partition = None
+            retry_until = time.monotonic() + _MONITOR_RETRY_S
             try:
                 target_key, expire_at = self._key.redis_partition_today()
                 partition = (target_key, expire_at)
                 pipe = self._redis.r.pipeline()
                 for payload in batch:
-                    self._push_metric_script(pipe, target_key, expire_at, payload)
+                    self._push_metric_script(pipe, target_key, payload)
                 pipe.expireat(target_key, expire_at)
                 pipe.execute()
                 shipped = len(batch)
             except Exception:
-                # The same idempotency keys make ambiguous and partial retries safe.
+                # The ids of the first attempt make ambiguous and partial retries
+                # safe, as long as Redis remembers them.
                 for payload in batch:
+                    if time.monotonic() > retry_until:
+                        break
                     try:
                         self._ship_one(payload, partition=partition)
                         shipped += 1
@@ -543,7 +561,7 @@ class _AsyncMonitoringLogger:
             return
 
         target_key, expire_at = partition or self._key.redis_partition_today()
-        self._push_metric_script(self._redis.r, target_key, expire_at, payload)
+        self._push_metric_script(self._redis.r, target_key, payload)
         self._redis.r.expireat(target_key, expire_at)
 
 

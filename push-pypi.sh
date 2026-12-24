@@ -2,7 +2,7 @@
 # publish.sh — bump version, build, test, and upload to (Test)PyPI
 # Usage:
 #   ./publish.sh                 # auto-bump patch from current pyproject.toml version
-#   ./publish.sh 1.2.3           # set explicit version, uploads to PyPI
+#   ./publish.sh 1.2.3           # set explicit version (the current one, too), uploads to PyPI
 #   ./publish.sh patch|minor|major  # bump that segment from current version
 #   ./publish.sh --testpypi      # upload to TestPyPI (default bump = patch)
 #   ./publish.sh 1.2.3 --no-tests
@@ -85,11 +85,6 @@ fi
 echo "==> Current version: ${CURRENT_VERSION}"
 echo "==> Target  version: ${VERSION}"
 echo "==> Target repository: ${REPO}"
-
-if [[ "${VERSION}" == "${CURRENT_VERSION}" ]]; then
-  echo "ERROR: Target version equals current version (${VERSION}). Aborting." >&2
-  exit 7
-fi
 
 # ---- load TOKEN file if present ----
 # The TOKEN file may export either or both of:
@@ -339,8 +334,16 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
   if git rev-parse "${TAG}" >/dev/null 2>&1; then
     echo "Tag ${TAG} already exists; skipping."
   else
+    # The files were changed above and nothing here commits them: a tag on
+    # HEAD would name a commit that says another version.
+    if ! git diff --quiet HEAD -- pyproject.toml setup.py supertable/__init__.py; then
+      echo "ERROR: The version files differ from HEAD; ${TAG} was not created." >&2
+      echo "The upload is done. Commit the files, then run:" >&2
+      echo "  git tag ${TAG} && git push origin ${TAG}" >&2
+      exit 9
+    fi
     git tag "${TAG}"
-    git push --tags
+    git push origin "refs/tags/${TAG}"
   fi
 else
   echo "WARN: Not a git repository; skipping tag/push."

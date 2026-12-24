@@ -22,9 +22,11 @@ safe is to parse everything. Neither is acceptable alone.
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from supertable import plan_extender
 from supertable.plan_extender import _sql_shape
 from supertable.utils.sql_compat import redact_literals
 
@@ -129,3 +131,59 @@ class TestRawSqlRemainsOptIn:
         monkeypatch.setenv("SUPERTABLE_MONITOR_SQL_RAW", "trusted,other")
         assert _monitor_sql_raw_allowed("trusted") is True
         assert _monitor_sql_raw_allowed("untrusted") is False
+
+
+@pytest.fixture
+def recorded_sql(monkeypatch):
+    """The ``sql`` of the monitoring row of a read with this text."""
+    rows = []
+
+    class Monitor:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def log_metric(self, row):
+            rows.append(row)
+
+    monkeypatch.setattr(plan_extender, "MonitoringWriter", Monitor)
+    monkeypatch.delenv("SUPERTABLE_MONITOR_SQL_RAW", raising=False)
+    monkeypatch.delenv("SUPERTABLE_MONITOR_SQL_MAX_CHARS", raising=False)
+
+    def record(sql):
+        manager = SimpleNamespace(query_plan_path=None, query_id="q", organization="org", super_name="lake",
+                                  original_table="orders", query=sql)
+        plan_extender.extend_execution_plan(manager, "reader", {}, SimpleNamespace(stats=[]), "ok", "", (1, 1))
+        return rows[-1]["sql"]
+    return record
+
+
+class TestTheSettingAloneLimitsTheText:
+    """The row went through the redaction of texts as a whole, which cuts each
+    at 16,000 characters: the setting could only make the SQL shorter."""
+
+    #: Some 126,000 characters without a literal.
+    LONG = "SELECT " + ", ".join(f"column_{number:05d}" for number in range(9000)) + " FROM orders"
+
+    @pytest.mark.parametrize("said, length", [
+        (None, 64_000), ("", 64_000), ("0", len(LONG)), ("20000", 20_000), ("100", 100), ("1000000", len(LONG)),
+    ])
+    def test_the_text_is_as_long_as_the_setting_says(self, recorded_sql, monkeypatch, said, length):
+        if said is not None:
+            monkeypatch.setenv("SUPERTABLE_MONITOR_SQL_MAX_CHARS", said)
+        assert recorded_sql(self.LONG) == self.LONG[:length]
+
+    @pytest.mark.parametrize("secret", [
+        "SECRET_NAME = password='hunter2'", "'{\"passwd\": \"hunter2\"}'", "'https://host/file?sig=hunter2'",
+        "'x-api-key: hunter2'", "'Bearer hunter2'", "'s3://user:hunter2@host/file'",
+    ])
+    @pytest.mark.parametrize("raw", ["", "org"])
+    def test_a_credential_behind_the_old_cut_is_taken_out(self, recorded_sql, monkeypatch, raw, secret):
+        monkeypatch.setenv("SUPERTABLE_MONITOR_SQL_RAW", raw)
+        recorded = recorded_sql(f"SELECT {'a, ' * 6000} 1 FROM orders WHERE {secret}")
+        assert "hunter2" not in recorded and " FROM orders WHERE " in recorded

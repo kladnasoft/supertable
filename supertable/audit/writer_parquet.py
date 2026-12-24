@@ -25,6 +25,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -198,6 +199,8 @@ class ParquetAuditWriter:
                 if field_name == "timestamp_ms":
                     columns[field_name].append(int(val) if val else 0)
                 else:
+                    # The value of an Enum, as Redis and the hash chain take it.
+                    val = val.value if isinstance(val, Enum) else val
                     columns[field_name].append(str(val) if val is not None else "")
 
         table = pa.table(columns, schema=schema)
@@ -241,11 +244,26 @@ class ParquetAuditWriter:
     # ── Chain proof ────────────────────────────────────────
 
     def save_chain_proof(self, org: str, proof: MerkleProof) -> bool:
-        """Save the daily Merkle proof as a JSON file in storage."""
+        """Save the daily Merkle proof as a JSON file in storage.
+
+        Refused (False, and an error in the log) for a day that is not closed:
+        batches that still come are not covered by the proof, and nobody can
+        tell all of them from ones that were put in.
+        """
         if not proof.date:
             return False
         try:
+            from supertable.audit.reader import _day_closed_ms
             from supertable.config.settings import settings
+            closed_ms = _day_closed_ms(datetime.strptime(proof.date.replace("-", ""), "%Y%m%d"))
+            made_ms = min(time.time() * 1000, proof.created_ms)
+            if made_ms < closed_ms and not settings.SUPERTABLE_AUDIT_PROOF_ALLOW_OPEN_DAY:
+                closed_at = datetime.fromtimestamp(closed_ms / 1000, tz=timezone.utc).isoformat()
+                raise ValueError(
+                    f"{proof.date} can be signed from {closed_at} on, when its last batch is "
+                    "stored, with a proof made then (SUPERTABLE_AUDIT_PROOF_ALLOW_OPEN_DAY=true "
+                    "signs it earlier)"
+                )
             sign_merkle_proof(proof, settings.SUPERTABLE_AUDIT_PROOF_KEY)
             storage = self._get_storage()
             path = _chain_proof_path(org, proof.date.replace("-", ""))
@@ -257,15 +275,25 @@ class ParquetAuditWriter:
             return False
 
     def load_chain_proof(self, org: str, date_str: str) -> Optional[MerkleProof]:
-        """Load a daily chain proof. date_str format: YYYYMMDD or YYYY-MM-DD."""
+        """Load a daily chain proof. date_str format: YYYYMMDD or YYYY-MM-DD.
+
+        None where there is none, ValueError where the file holds no proof."""
         clean = date_str.replace("-", "")
         try:
             storage = self._get_storage()
             path = _chain_proof_path(org, clean)
-            data = storage.read_json(path)
-            return MerkleProof.from_dict(data) if data else None
+            return MerkleProof.from_dict(storage.read_json(path))
         except FileNotFoundError:
             return None
+        except RecursionError as e:
+            raise ValueError(f"{type(e).__name__}: {e}") from e
+
+    def list_chain_proofs(self, org: str) -> List[str]:
+        """List the paths of all daily chain proofs of an organization."""
+        try:
+            return self._get_storage().list_files(f"{_audit_base(org)}/_chain", "chain_*.json")
+        except FileNotFoundError:
+            return []
 
     # ── Listing (for verification and export) ──────────────
 
@@ -334,7 +362,8 @@ class ParquetAuditWriter:
         """Yield one fully checked batch at a time; never skip unreadable files.
 
         ``written_from_ms`` and ``written_to_ms`` leave out the files whose
-        names say that they were written before or after.
+        names say that they were written before or after.  A file whose name
+        has no time is never left out; with *reverse* such files come first.
         """
         if pa is None or pq is None:
             raise ImportError("pyarrow is required to read audit Parquet files")
@@ -344,7 +373,7 @@ class ParquetAuditWriter:
             return
         storage = self._get_storage()
 
-        for file_path in sorted(files, reverse=reverse):
+        for file_path in sorted(files, key=lambda path: (written_at_ms(path) is None, path), reverse=reverse):
             written = written_at_ms(file_path)
             if written is not None and (
                 (written_from_ms is not None and written + 999 < written_from_ms)

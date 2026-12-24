@@ -1068,7 +1068,9 @@ def test_switched_off_every_read_makes_its_view_and_drops_it(lake, changes):
         assert len(_read(engine, lake, IDS, vector=lake.parts, cache_key="k")) == 7
         assert len(_read(engine, lake, IDS, role=role)) == 6
         assert _views(con) == [] and _held(engine) == {}
-    assert len(con.created()) == 6 and len(con.sent("DROP VIEW")) == 6
+    # One view a read, and over the rows of the role's table one more.
+    assert len(con.created()) == 6 and len(con.sent("CREATE VIEW rbac_")) == 3
+    assert len(con.sent("DROP VIEW")) == 9
     assert len(con.sent("CREATE TABLE rbac_")) == len(con.sent("DROP TABLE IF EXISTS rbac_")) == 3
     assert [entry["ref_count"] for entry in engine._tombstone_cache.snapshot()] == [0]
 

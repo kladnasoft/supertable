@@ -20,6 +20,8 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
+from supertable.audit.events import AuditEvent
+
 logger = logging.getLogger(__name__)
 
 # Most events one query of an export returns.
@@ -89,9 +91,13 @@ def _to_csv(events: List[Dict[str, Any]]) -> bytes:
     if not events:
         return b""
     buf = io.StringIO()
-    fieldnames = list(events[0].keys())
-    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
-    writer.writeheader()
+    # A column for every field that any event has: the fields of the audit log
+    # in their order, then the others as they come.
+    present = dict.fromkeys(key for event in events for key in event)
+    known = [name for name in AuditEvent.__dataclass_fields__ if name in present]
+    fieldnames = list(dict.fromkeys([*known, *present]))
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writerow({name: _spreadsheet_safe(name) for name in fieldnames})
     for event in events:
         writer.writerow({key: _spreadsheet_safe(value) for key, value in event.items()})
     return buf.getvalue().encode("utf-8")

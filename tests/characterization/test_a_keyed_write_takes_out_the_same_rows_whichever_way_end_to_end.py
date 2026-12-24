@@ -233,7 +233,7 @@ def test_a_key_with_a_zone_against_one_without_is_refused_wherever_its_values_li
     before = lake.rows("v")
 
     for moment in (day, dt.datetime(2031, 5, 5)):                    # in the file's range, and far outside it
-        with pytest.raises(pl.exceptions.SchemaError):
+        with pytest.raises(ValueError, match="cannot be matched as a key"):
             lake.write(pl.DataFrame({"k": pl.Series([moment], dtype=pl.Datetime("us")).cast(incoming), "v": ["new"]}),
                        keys=["k"])
     assert lake.rows("v") == before, "nothing was written"

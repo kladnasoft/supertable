@@ -166,10 +166,14 @@ class TombstoneDef:
       vector short of the parts added since: the cache builds the new table
       from it and reads only those (``TombstoneCache.acquire``).  ``None``:
       every part is read.
+    - with_id_only: hide the rows that have no row id as well (they were
+      written before row ids existed).  For an OData feed, which keys each row
+      on its id (``DataReader.stream``).
     """
     tombstone_path: Optional[object] = None   # str | list[str] (parts)
     cache_key: Optional[str] = None
     parts_key: Optional[tuple] = None
+    with_id_only: bool = False
 
 
 @dataclass

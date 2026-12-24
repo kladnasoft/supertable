@@ -125,7 +125,7 @@ def _kind_of_declared(declared: str) -> Column:
         return Kind("decimal", int(decimal.group(1)), int(decimal.group(2)))
     return {
         "DOUBLE": DOUBLE, "FLOAT": FLOAT, "BOOLEAN": BOOL, "VARCHAR": TEXT, "BLOB": BINARY, "DATE": DATE,
-        "TIMESTAMP": TIMESTAMP, "TIMESTAMP_NS": TIMESTAMP_NS,
+        '"NULL"': NULL, "TIMESTAMP": TIMESTAMP, "TIMESTAMP_NS": TIMESTAMP_NS,
         "TIMESTAMPTZ": "holds timestamps with a time zone",
     }.get(text, f"is declared as {declared}")
 

@@ -47,6 +47,7 @@ from supertable.engine.engine_common import (
     create_tombstone_view,
     reflection_view_select,
     tombstone_select,
+    rows_with_id_only,
     source_has_no_rowid,
     vector_parts,
     widen_projection_for_row_filter,
@@ -89,18 +90,19 @@ from supertable.engine.engine_common import shown_as_read
 #      as they always did;
 #   2. else the first database no read is open on;
 #   3. else a new one, while the pool is under SUPERTABLE_DUCKDB_POOL_MAX
-#      (0, the default: no bound);
+#      (4 by default; 0: no bound);
 #   4. else, at the bound, the database with the fewest reads open on it.
 #
 # A process therefore holds as many databases as it has had reads open at
-# once, not as many as it has threads.  A database nothing has read on for
-# SUPERTABLE_DUCKDB_POOL_TTL_SEC is closed when the next read starts or ends
-# (never the first one, and not by a timer: a process that stops reading
-# keeps what it has).  With no bound, no read shares a database with another
-# thread's read, so each has the memory limit and the engine threads to
-# itself, as when the database was the thread's.  A bound trades that for a
-# ceiling: the reads on one database share its limit and its threads, and
-# their set-up (creating a view opens every file of a table) takes turns.
+# once, up to the bound, not as many as it has threads.  A database nothing
+# has read on for SUPERTABLE_DUCKDB_POOL_TTL_SEC is closed when the next read
+# starts or ends (never the first one, and not by a timer: a process that
+# stops reading keeps what it has).  With no bound, no read shares a database
+# with another thread's read, so each has the memory limit and the engine
+# threads to itself, as when the database was the thread's.  A bound trades
+# that for a ceiling: the reads on one database share its limit and its
+# threads, and their set-up (creating a view opens every file of a table)
+# takes turns.
 #
 # A DuckDB connection is not to be used by two threads at once, and a pooled
 # database's connection is used by whichever thread reads on it, or closes a
@@ -1052,6 +1054,16 @@ _NOT_OF_THE_FILES = (
 )
 
 
+#: How the texts begin in which DuckDB's Parquet reader names a file, with its
+#: whole path: one that was replaced or damaged under a read, for instance.
+_BEGINS_WITH_A_FILE = (
+    "Failed to read file ", "Failed to read Parquet file ", "No magic bytes found at end of file ",
+    "No files found that match ", "Prefetch registered for bytes outside file", "Footer length error in file ",
+    "Invalid footer length provided for file ", "Malformed Parquet schema in file ",
+    "Invalid string encoding found in Parquet file ", "The parquet file ", "Parquet file '", "File '",
+)
+
+
 def _told_of_files(error: BaseException, alias: Optional[str], reflection) -> BaseException:
     """Keep paths and hidden values out of errors while preparing the source.
 
@@ -1072,8 +1084,8 @@ def _told_of_files(error: BaseException, alias: Optional[str], reflection) -> Ba
                     or getattr(error, "filename", None)
                     or message.startswith(("IO Error:", "HTTP Error:"))
                     or (message.startswith("[Errno ") and re.search(r"(?<!\w)[/\\]", message))
-                    or message.removeprefix("Invalid Input Error: ").startswith((
-                        "Failed to read file ", "No magic bytes found at end of file ", "No files found that match "))):
+                    or message.removeprefix("Invalid Input Error: ").removeprefix("Invalid Error: ").startswith(
+                        _BEGINS_WITH_A_FILE)):
                 if isinstance(error, TimeoutError):
                     return TimeoutError("Reading the data files timed out. Check the storage connection.")
                 if isinstance(error, ConnectionError):
@@ -1132,6 +1144,63 @@ def _materialize_row_policy(cursor, database, connection, table, source, alias, 
                 _let_go_if_invalidated(database, connection, source_error)
                 raise duckdb.IOException(f"Could not read the data files for table alias {alias!r}.") from None
         raise PermissionError(f"Could not apply the row filter for table alias {alias!r}.") from None
+
+
+def _show_row_policy(cursor, database, connection, view, table, source, alias, as_read) -> None:
+    """A view over the rows ``_materialize_row_policy`` copied to *table*, for
+    the query to read them through; with *as_read* it shows every column
+    through an expression of its own value.
+
+    A table of DuckDB has no column of the type NULL: one without any value
+    becomes an INTEGER in it, and so does a list, struct or map of nothing but
+    NULL inside.  A query that takes such a column as text, a list or a date
+    is answered over the files, and would be refused over the table.  The view
+    gives the column the type back that *source*, the SELECT the rows were
+    copied with, shows (``None``: the copy holds no column of the table)."""
+    typed = []
+    if source is not None:
+        held = cursor.table(table)
+        columns = [(quote_identifier(name), str(kind)) for name, kind in zip(held.columns, held.types)]
+        if _may_hold_a_column_without_a_type(cursor, table, columns):
+            typed = [f"CAST({name} AS {kind}) AS {name}"
+                     for (name, _held), kind in zip(columns, _types_shown(cursor, database, connection, source, alias))
+                     if '"NULL"' in kind]
+    shown = f"* REPLACE ({', '.join(typed)})" if typed else "*"
+    relation = shown_as_read(table, (EVERY_COLUMN,)) if as_read else table
+    cursor.execute(f"CREATE VIEW {view} AS SELECT {shown} FROM {relation}")
+
+
+def _may_hold_a_column_without_a_type(cursor, table, columns) -> bool:
+    """Whether one of *columns*, ``(name, type)`` of *table*, may have been
+    copied from a column of the type NULL.  The table is asked, which costs no
+    file: the types the snapshot names do not decide it, because the file that
+    gave a column its type may have left the table since.  A UINTEGER is none:
+    NULL becomes an INTEGER."""
+    if any(kind != "INTEGER" and re.search(r"\bINTEGER\b", kind) for _name, kind in columns):
+        return True
+    whole_numbers = [name for name, kind in columns if kind == "INTEGER"]
+    if not whole_numbers:
+        return False
+    values = cursor.execute(
+        f"SELECT {', '.join(f'count({name})' for name in whole_numbers)} FROM {table}").fetchone()
+    return 0 in values
+
+
+def _types_shown(cursor, database, connection, source, alias) -> tuple:
+    """The type of each column of *source*, a SELECT over the data files, as
+    SQL.  None where the files cannot be asked again: the rows are here
+    already, and a column without a value is then the INTEGER of the copy."""
+    try:
+        # One row of types, whatever the source holds: none of it is read.
+        return cursor.execute(
+            "SELECT typeof(COLUMNS(shown.*)) FROM (SELECT 1) AS one "
+            f"LEFT JOIN (SELECT * FROM ({source}) LIMIT 0) AS shown ON TRUE").fetchone()
+    except duckdb.Error as error:
+        _let_go_if_invalidated(database, connection, error)
+        if _invalidated(error) or isinstance(error, duckdb.InterruptException):
+            raise
+        logger.warning(f"[duckdb.files] the column types of table alias {alias!r} could not be read: {error}")
+        return ()
 
 
 def _names_a_table_with_its_lake(parser) -> bool:
@@ -1370,7 +1439,7 @@ class DuckDBEngine:
             row_policies: Optional[List[Tuple[str, str, str, str]]] = None,
             original_relations: Optional[dict] = None,
             local_quantifiers: tuple = (),
-            policy_views: Optional[List[str]] = None,
+            policy_views: Optional[List[tuple]] = None,
     ):
         """Build reflection -> tombstone -> RBAC views and rewrite the query.
 
@@ -1406,7 +1475,7 @@ class DuckDBEngine:
         ``created_tables`` tracks materialised reflections and isolated row
         policy relations so the caller can drop them when the read closes.
 
-        ``policy_views`` takes the statements that make a view over each of
+        ``policy_views`` takes what makes the view over each of
         those row policy relations, for a query that reads them through an
         expression (``_query_decides_distinct_as_read``): the caller
         runs them once the relations are there.  Where the relations are
@@ -1621,11 +1690,12 @@ class DuckDBEngine:
                 if dv_table:
                     acquired_dv_keys.append(cache_key)
                 parts = [] if dv_table else vector_parts(tomb_def)
+                only_ids = rows_with_id_only(tomb_def)
 
-                def over(select, _name=table_name, _dv=dv_table, _parts=parts):
+                def over(select, _name=table_name, _dv=dv_table, _parts=parts, _ids=only_ids):
                     return tombstone_select(
                         f"({select}) AS {_name}", _name,
-                        dv_table=_dv, parts=_parts, expose_rowid=expose_rowid,
+                        dv_table=_dv, parts=_parts, expose_rowid=expose_rowid, **_ids,
                     )
 
                 # A view over local files that the connection already holds,
@@ -1661,16 +1731,19 @@ class DuckDBEngine:
                         **shown_where_held(alias),
                     )
                 except duckdb.BinderException as e:
-                    if not (dv_table or parts) or not source_has_no_rowid(e, table_name):
+                    if not (dv_table or parts or only_ids) or not source_has_no_rowid(e, table_name):
                         raise
                     # None of the files this read was given has row ids, so
                     # none of their rows is named by the vector: the view is
                     # made without it (``source_has_no_rowid``).  It is this
                     # query's own and is not kept.
 
-                    def over(select, _name=table_name):
+                    if only_ids:
+                        only_ids = {**only_ids, "no_rowid": True}
+
+                    def over(select, _name=table_name, _ids=only_ids):
                         return tombstone_select(
-                            f"({select}) AS {_name}", _name, expose_rowid=expose_rowid)
+                            f"({select}) AS {_name}", _name, expose_rowid=expose_rowid, **_ids)
 
                     used_presign = create_reflection_view_with_presign_retry(
                         con, self.storage, name, files, cols, log_prefix,
@@ -1807,8 +1880,11 @@ class DuckDBEngine:
             # the table through a view that shows every column through an
             # expression of its own value, as the reflection is shown to it.
             # So does a query whose DATE columns the reflection shows that way.
+            # Every other query reads the table through a plain view: it shows
+            # a column without any value as the files do, and not DuckDB's own
+            # number of a table's row (_show_row_policy).
             as_read = _query_decides_distinct_as_read(parser)
-            shown_policies: dict[str, str] = {}
+            shown_policies: dict[tuple, str] = {}
             for alias in list(query_alias_to_name.keys()):
                 view_def = rbac_views.get(alias)
                 if view_def:
@@ -1840,29 +1916,27 @@ class DuckDBEngine:
                             else:
                                 row_policies.append((held, body, alias, source))
                             policy_tables[body] = held
-                        query_alias_to_name[alias] = held
-                        if as_read or (dated and dated.get(alias)):
-                            shown = shown_policies.get(held)
-                            if shown is None:
-                                # Named as the table is named, so that what
-                                # an error quotes of the query names what it
-                                # named before.
-                                shown = shown_policies[held] = free_name(
-                                    f"rbac_{source}_{_uuid.uuid4().hex}",
-                                    lambda suffix: f"rbac_{source}_{suffix}")
-                                # This read's own: dropped when it closes,
-                                # before the table (views go first).
-                                created_views.append(shown)
-                                create = (f"CREATE VIEW {shown} AS SELECT * FROM "
-                                          f"{shown_as_read(held, (EVERY_COLUMN,))}")
-                                if row_policies is None:
-                                    con.execute(create)
-                                elif policy_views is not None:
-                                    policy_views.append(create)
-                                else:
-                                    raise RuntimeError(
-                                        "Cannot establish a view over a query-owned row filter table.")
-                            query_alias_to_name[alias] = shown
+                        through = bool(as_read or (dated and dated.get(alias)))
+                        shown = shown_policies.get((held, through))
+                        if shown is None:
+                            # Named as the table is named, so that what an
+                            # error quotes of the query names what it named
+                            # before.
+                            shown = shown_policies[held, through] = free_name(
+                                f"rbac_{source}_{_uuid.uuid4().hex}",
+                                lambda suffix: f"rbac_{source}_{suffix}")
+                            # This read's own: dropped when it closes, before
+                            # the table (views go first).
+                            created_views.append(shown)
+                            policy_view = (shown, held, None if counts_rows_only else body, alias, through)
+                            if row_policies is None:
+                                _show_row_policy(con, _current_database(), con, *policy_view)
+                            elif policy_views is not None:
+                                policy_views.append(policy_view)
+                            else:
+                                raise RuntimeError(
+                                    "Cannot establish a view over a query-owned row filter table.")
+                        query_alias_to_name[alias] = shown
                         continue
 
                     # Over a kept view the role's view is kept too, found by
@@ -2029,7 +2103,7 @@ class DuckDBEngine:
         created_views: List[str] = []
         created_tables: List[str] = []
         row_policies: List[Tuple[str, str, str, str]] = []
-        policy_views: List[str] = []
+        policy_views: List[tuple] = []
         original_relations = {} if preserve_names else None
         acquired_dv_keys: List[str] = []
         # Views this query reads through that stay on the connection for the
@@ -2084,8 +2158,8 @@ class DuckDBEngine:
             with _statement_optimizers(con, disabled):
                 for table, source, alias, base_view in row_policies:
                     _materialize_row_policy(cursor, database, con, table, source, alias, base_view)
-                for create in policy_views:
-                    cursor.execute(create)
+                for policy_view in policy_views:
+                    _show_row_policy(cursor, database, con, *policy_view)
                 if original_relations:
                     _bind_original_relations(cursor, original_relations, own_database)
                 if _quantified_casts_to_check(
@@ -2636,6 +2710,14 @@ class StreamHandle:
         self.rows_streamed = 0
         #: Called once with (rows, columns) when the stream is closed.
         self.on_close = None
+        #: What the read failed with under way, once it has.  The text alone:
+        #: the exception would keep the fetching frame, and its connection.
+        self.error = None
+        #: Whether it was stopped under way on request, by ``cancel`` or by a
+        #: ``close`` under a fetch.  That is no failure.
+        self.cancelled = False
+        #: What ``cancel`` was called for, once it has been ("" for no reason).
+        self._cancelled_for = None
         #: What ``close`` has to undo on the connection.  The lease is told,
         #: so that it is undone for a stream that never closes as well.
         self._leftovers = _Leftovers(
@@ -2657,7 +2739,11 @@ class StreamHandle:
         """
         if self.reader is None:
             return None
-        return self._prepare()[0]
+        try:
+            return self._prepare()[0]
+        except Exception as e:
+            self._note(e)
+            raise
 
     @property
     def schema_as_read(self):
@@ -2695,13 +2781,26 @@ class StreamHandle:
                     "The stream was interrupted: it was closed before its last batch was read.")
             try:
                 return next(iter(self.reader), None)
-            except Exception:
+            except Exception as e:
                 # The kept views it went through are given up, also when it is
                 # another thread that closes the stream (see ``_read``).
                 self._kept_broken = True
                 if self._closed:
                     self._failed_on = self._con
+                self._note(e)
                 raise
+
+    def _note(self, error: BaseException) -> None:
+        """Keep what the read ended with, before ``close`` has it recorded."""
+        if self.error is not None or self.cancelled:
+            return
+        if (self._closed or self._cancelled_for is not None) and (
+                isinstance(error, duckdb.InterruptException)
+                or str(error).startswith(("INTERRUPT Error:", "The stream was interrupted:"))):
+            self.error = self._cancelled_for or None
+            self.cancelled = self.error is None
+        else:
+            self.error = str(_told_of_files(error, None, None)) or type(error).__name__
 
     def _prepare(self):
         """Settle the declared schema, from the first batch. ``(schema, cast)``.
@@ -2847,6 +2946,7 @@ class StreamHandle:
             # before its first batch.
             self._kept_broken = True
             failed = e
+            self._note(e)
             told = _told_of_files(e, None, None)
             if told is not e:
                 raise told from None
@@ -2876,8 +2976,12 @@ class StreamHandle:
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
             return None
 
-    def cancel(self) -> None:
+    def cancel(self, failed: str = "") -> None:
         """Interrupt the in-flight read. Safe to call from another thread.
+
+        A read this ends is recorded as cancelled, which is no failure.
+        *failed* is for a caller that gives the read up, as at a deadline: the
+        text it is recorded as failed with.
 
         A no-op once closed: interrupting a cursor that has been torn down
         reaches freed C++ state rather than a live query.
@@ -2885,6 +2989,7 @@ class StreamHandle:
         with self._teardown_lock:
             if self._closed or self._cursor is None:
                 return
+            self._cancelled_for = self._cancelled_for or failed
             try:
                 self._cursor.interrupt()
             except Exception:

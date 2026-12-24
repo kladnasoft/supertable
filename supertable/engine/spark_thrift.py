@@ -262,7 +262,11 @@ def _spark_empty_projection(column_types: Dict[str, str]) -> str:
         try:
             duckdb_type = duckdb_type_for_polars(str(declared), strict=True)
             cast = sqlglot.parse_one(f"CAST(NULL AS {duckdb_type})", read="duckdb")
-            spark_type = cast.to.sql(dialect="spark")
+            # A column of no values: Spark has no cast to DuckDB's name for it.
+            spark_type = cast.to.transform(
+                lambda node: exp.DataType.build("INT") if isinstance(node, exp.DataType)
+                and node.this is exp.DataType.Type.NULL else node
+            ).sql(dialect="spark")
         except Exception as error:
             raise RuntimeError(
                 f"Cannot create empty Spark column {name!r} with declared type "
@@ -633,6 +637,9 @@ def _spark_create_tombstone_view(
 
     tomb_path = getattr(tombstone_def, "tombstone_path", None) if tombstone_def else None
     has_rowid = "__rowid__" in src_cols
+    having_id = ""
+    if getattr(tombstone_def, "with_id_only", False) is True:
+        having_id = " WHERE src.`__rowid__` IS NOT NULL" if has_rowid else " WHERE false"
 
     # A reflection without __rowid__ is read without the vector, and that is
     # the whole answer: it holds no row the vector names. Name-aligned unions
@@ -666,13 +673,13 @@ def _spark_create_tombstone_view(
             f"CREATE OR REPLACE TEMPORARY VIEW {view_name} AS "
             f"SELECT {select_cols} FROM {source_table} AS src "
             f"LEFT ANTI JOIN (SELECT DISTINCT `__rowid__` FROM {vector}) AS __dv__ "
-            f"ON src.`__rowid__` = __dv__.`__rowid__`"
+            f"ON src.`__rowid__` = __dv__.`__rowid__`{having_id}"
         )
     else:
         views = []
         sql = (
             f"CREATE OR REPLACE TEMPORARY VIEW {view_name} AS "
-            f"SELECT {select_cols} FROM {source_table} AS src"
+            f"SELECT {select_cols} FROM {source_table} AS src{having_id}"
         )
     cursor.execute(sql)
     return views
@@ -1147,6 +1154,7 @@ def _spark_session_key(cluster, organization, reflection, parser):
             # A legacy vector without a stable key must not be reused across
             # changing paths.  A keyed vector's parts are immutable.
             None if getattr(definition, "cache_key", None) else repr(getattr(definition, "tombstone_path", None)),
+            getattr(definition, "with_id_only", False) is True,
         ))
     policies = []
     for alias, definition in (getattr(reflection, "rbac_views", None) or {}).items():
@@ -1266,7 +1274,7 @@ def _offer_spark_session(key, session):
             cached for cached_key, sessions in _SPARK_SESSIONS.items()
             if cached_key[1] == key[1] for cached in sessions
         ]
-        while len(same_group) > int(os.environ.get("SUPERTABLE_SPARK_SESSION_VERSIONS_MAX", "5")):
+        while len(same_group) > max(0, settings.SUPERTABLE_SPARK_SESSION_VERSIONS_MAX):
             evict_oldest(same_group)
             same_group = [
                 cached for cached_key, sessions in _SPARK_SESSIONS.items()
@@ -1274,7 +1282,7 @@ def _offer_spark_session(key, session):
             ]
         # Also bound total idle memory across all tables and organizations.
         idle = [cached for sessions in _SPARK_SESSIONS.values() for cached in sessions]
-        while len(idle) > int(os.environ.get("SUPERTABLE_SPARK_SESSION_CACHE_MAX", "64")):
+        while len(idle) > max(0, settings.SUPERTABLE_SPARK_SESSION_CACHE_MAX):
             evict_oldest(idle)
             idle = [cached for sessions in _SPARK_SESSIONS.values() for cached in sessions]
     for unlinked in evicted:
@@ -1635,7 +1643,7 @@ class SparkThriftExecutor:
                     column_types=getattr(sup, "column_types", {}),
                     schema_cache=parquet_schema_cache,
                 )
-                if os.environ.get("SUPERTABLE_SPARK_CACHE_SNAPSHOTS", "").lower() in ("1", "true", "yes"):
+                if settings.SUPERTABLE_SPARK_CACHE_SNAPSHOTS:
                     # Cache only the immutable base snapshot. Deletion and RBAC
                     # layers remain keyed by the complete session identity.
                     cursor.execute(f"CACHE TABLE {table_name}")
@@ -2440,6 +2448,14 @@ class SparkStreamHandle:
         self._fetching_in = None
         self.rows_streamed = 0
         self.on_close = None
+        #: What the read failed with under way, once it has.  The text alone:
+        #: the exception would keep the fetching frame, and its connection.
+        self.error = None
+        #: Whether it was stopped under way on request, by ``cancel`` or by a
+        #: ``close`` under a fetch.  That is no failure.
+        self.cancelled = False
+        #: What a read that was stopped is recorded as failed with, if it is.
+        self._stopped_for = ""
         self._release = release
         self.schema = (schema if schema is not None else _spark_arrow_schema(
             _spark_description(cursor, connection), preserve_names=preserve_names))
@@ -2461,6 +2477,13 @@ class SparkStreamHandle:
                     break
                 self.rows_streamed += len(rows)
                 yield self._to_batch(rows)
+        except SparkQueryStopped:
+            self.error = self._stopped_for or None
+            self.cancelled = self.error is None
+            raise
+        except Exception as e:
+            self.error = str(e) or type(e).__name__
+            raise
         finally:
             self.close()
 
@@ -2469,8 +2492,8 @@ class SparkStreamHandle:
             if self._stopped or self._closed:
                 raise SparkQueryStopped(self._stopped or "Spark stream was interrupted: it is closed")
             self._fetching_in = threading.get_ident()
-        timer = threading.Timer(self._fetch_timeout, self._stop, args=(
-            f"Spark fetch timed out after {self._fetch_timeout}s",))
+        overrun = f"Spark fetch timed out after {self._fetch_timeout}s"
+        timer = threading.Timer(self._fetch_timeout, self._stop, args=(overrun, overrun))
         timer.daemon = True
         timer.start()
         try:
@@ -2484,17 +2507,21 @@ class SparkStreamHandle:
             self._fetching_in = None
             timer.cancel()
 
-    def _stop(self, reason: str) -> None:
+    def _stop(self, reason: str, failed: str) -> None:
         """Fail the fetch in flight, and every later one; from any thread."""
         with self._teardown_lock:
             if self._closed or self._stopped:
                 return
-            self._stopped = reason
+            self._stopped, self._stopped_for = reason, failed
             _shutdown_socket(self._socket)
         logger.debug(f"{self._log_prefix}[spark.stream] {reason}")
 
-    def cancel(self) -> None:
+    def cancel(self, failed: str = "") -> None:
         """Stop the stream. Safe from another thread; that is the point.
+
+        A read this ends is recorded as cancelled, which is no failure.
+        *failed* is for a caller that gives the read up, as at a deadline: the
+        text it is recorded as failed with.
 
         Nothing is sent to the server: a CancelOperation from a second thread
         would wait behind the FetchResults ``batches()`` is blocked in, with
@@ -2507,7 +2534,7 @@ class SparkStreamHandle:
         how the stream-job runner tells a cancelled or expired job from a
         failed one, as it does with DuckDB's interrupt.
         """
-        self._stop("Spark stream was interrupted by cancel()")
+        self._stop("Spark stream was interrupted by cancel()", failed)
 
     def close(self) -> None:
         with self._teardown_lock:
@@ -2518,6 +2545,7 @@ class SparkStreamHandle:
                 # Another thread waits for its rows on this socket: a call made
                 # now would take its answer, or wait behind it. See cancel().
                 self._stopped = "Spark stream was interrupted by close()"
+                self.cancelled = True
                 _shutdown_socket(self._socket)
         # After a stop the socket is shut down and no call would arrive, so
         # none is made: the server drops the views with the session when it

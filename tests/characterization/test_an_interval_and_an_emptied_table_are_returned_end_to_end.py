@@ -134,8 +134,9 @@ def test_an_emptied_table_has_the_types_it_had(name):
 def test_a_query_binds_over_an_emptied_table_as_it_did_before():
     """Not only the types of a bare column: what is done with them."""
     sup, writer = new_lake("one", pl.DataFrame({
-        "k": [1, 2], "lst": COLUMNS["lst"], "st": COLUMNS["st"], "dur_us": COLUMNS["dur_us"]}), keys=["k"])
-    sql = "SELECT len(lst) AS n, lst[1] + 1 AS first, st.a * 2 AS twice, dur_us // 1000 AS ms FROM one"
+        "k": [1, 2], **{name: COLUMNS[name] for name in ("lst", "st", "dur_us", "tm", "nul")}}), keys=["k"])
+    sql = ("SELECT len(lst) AS n, lst[1] + 1 AS first, st.a * 2 AS twice, dur_us // 1000 AS ms, "
+           "(SELECT avg(tm) FROM one) AS at, lower(nul) AS low, nul > DATE '2024-01-01' AS later FROM one")
     before = read(sup, sql)
     writer.write(role_name=ROLE, simple_name="one", data=pl.DataFrame({"k": [0]}),
                  overwrite_columns=[], delete_only=True)

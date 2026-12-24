@@ -16,6 +16,10 @@ rows are put together (``engine_common.files_scanned``):
     an error where that would cut a value;
   * a column without a single value in the files of one type to no type.
 
+One type is cast wherever it is, in a table of a single file too: a time of
+day that its file marks as one in UTC.  DuckDB reads it as TIME WITH TIME
+ZONE, and a time of day is stored without an offset (``_Leaf.marked``).
+
 ``row_filter_scan`` puts the row filter of a role or a share into the same
 scans where a comparison with the common type would let other rows through.
 """
@@ -32,7 +36,7 @@ from threading import Lock
 import duckdb
 
 from supertable.engine.engine_common import quote_identifier, read_vector_parts_with_presign_retry
-from supertable.processing import KIND_EMPTY, KIND_FAR, KIND_NOTE, KIND_WIDE
+from supertable.processing import KIND_EMPTY, KIND_FAR, KIND_NOTE, KIND_WIDE, is_time_marked_utc
 from supertable.utils.helper import fold_column_name
 
 
@@ -83,6 +87,12 @@ class _Leaf:
         if text.startswith("BYTE_ARRAY"):
             return "bytes" if text == "BYTE_ARRAY" else "text"
         return _NAMED_KINDS.get(text.casefold(), text)
+
+    @property
+    def marked(self) -> bool:
+        """Whether it is a time of day that is read with an offset for the mark
+        ``isAdjustedToUTC`` alone (``processing.is_time_marked_utc``)."""
+        return self.type_name.upper() == "TIME WITH TIME ZONE" or is_time_marked_utc(self.type_name)
 
 
 class _Layout(tuple):
@@ -266,10 +276,12 @@ _NOT_OURS = frozenset({"text", "bytes"})
 
 def _target_kinds(layouts, columns) -> dict:
     """What the leaves are cast to where no scale of a decimal is at stake:
-    the steps to a leaf -> ``DOUBLE``, ``UTC``, ``MICROSECONDS`` or
-    ``NO TYPE`` (for its files without a value alone)."""
+    the steps to a leaf -> ``DOUBLE``, ``UTC``, ``MICROSECONDS``, ``NO TYPE``
+    (for its files without a value alone) or ``TIME`` (for its files that
+    mark a time of day alone, which are cast beside every other type too)."""
     holders = defaultdict(set)
     far = set()
+    marked = set()
     for fields in set(layouts):
         for leaf in fields:
             path = _canonical(leaf.path)
@@ -277,7 +289,9 @@ def _target_kinds(layouts, columns) -> dict:
                 holders[path].add(leaf.kind)
                 if leaf.note == KIND_FAR:
                     far.add(path)
-    result = {}
+                if leaf.marked:
+                    marked.add(path)
+    result = dict.fromkeys(marked, "TIME")
     for path, found in holders.items():
         kinds = found - {"empty"}
         if len(found) > 1 and "empty" in found:
@@ -297,6 +311,10 @@ def _cast(value: str, leaf: _Leaf, target) -> str | None:
     """*value*, of a file that holds it as *leaf*, as *target*; ``None``
     where it is read as it is."""
     kind = leaf.kind
+    if leaf.marked and (kind != "empty" or target == "TIME"):
+        return f"CAST({value} AS TIME)"
+    if target == "TIME":
+        return None
     if kind == "empty":
         # Of the type the files with a value make it.  (Whatever the column
         # is in this file: it has no value there.)
@@ -397,10 +415,10 @@ def _held_as_several(layouts, wanted) -> bool:
             if wanted is not None and not any(
                     folded == column or folded.startswith(column + ".") for column in wanted):
                 continue
-            if not exact.partition(KIND_NOTE)[0] and (
-                    logical == "DECIMAL" or physical == "FIXED_LEN_BYTE_ARRAY"
+            if is_time_marked_utc(exact) or not exact.partition(KIND_NOTE)[0] and (
+                    logical in ("DECIMAL", "TIME") or physical == "FIXED_LEN_BYTE_ARRAY"
                     or logical == "TIMESTAMP" and name != "__timestamp__"):
-                return True                 # which decimal, or which timestamp: its footer says
+                return True                 # which decimal, time or timestamp: its footer says
             if seen.setdefault(folded, (physical, logical, exact)) != (physical, logical, exact):
                 return True
     return False

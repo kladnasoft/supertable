@@ -68,3 +68,22 @@ def test_csv_preserves_ordinary_text():
     payload = export_events([{"actor_username": "alice", "detail": "normal"}], "csv")
     row = next(csv.DictReader(io.StringIO(payload.decode("utf-8"))))
     assert row == {"actor_username": "alice", "detail": "normal"}
+
+
+def test_csv_has_a_column_for_every_field_of_every_event():
+    """The first event alone gave the columns: a record with fewer fields in
+    front took the detail of all others out of the file."""
+    events = [
+        {"audit_source": "core", "event_id": "1", "=formula": "x"},
+        {"event_id": "2", "detail": "what happened", "timestamp_ms": 5, "instance_id": "host-1"},
+        {"event_id": "3", "signature": "s"},
+    ]
+    payload = export_events(events, "csv").decode("utf-8")
+
+    rows = list(csv.DictReader(io.StringIO(payload)))
+    # The fields of the audit log first, in their order.
+    assert list(rows[0]) == [
+        "event_id", "timestamp_ms", "detail", "instance_id", "audit_source", "'=formula", "signature",
+    ]
+    assert [row["detail"] for row in rows] == ["", "what happened", ""]
+    assert [(row["audit_source"], row["signature"]) for row in rows] == [("core", ""), ("", ""), ("", "s")]

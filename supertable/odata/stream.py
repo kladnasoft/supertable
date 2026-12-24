@@ -405,7 +405,7 @@ class ODataStream:
         # engine starts on the batch is lost.
         while self._fetching and not self._closed:
             try:
-                self._handle.cancel()
+                self._handle.cancel("the OData page was not read within timeout_sec")
             except Exception:
                 return
             time.sleep(0.05)
@@ -465,6 +465,11 @@ def query_odata_sql_stream(
     term of ``continuation_boundary`` names one of its columns. Where NULLs of
     that column come is read from the ORDER BY, unless the term says so itself
     (``"nulls": "first"`` or ``"last"``).
+
+    Rows without a row id (written before row ids existed) are not there for
+    the ``sql`` of a feed (``source`` "odata"): no page holds one, and no count
+    or sum includes one. A reader that keys no row on its id names a ``source``
+    of its own, as Core's MCP server does ("mcp"), and has every row.
     """
     from supertable.data_reader import DataReader
     from supertable.odata.policy import query_sql_policy_fingerprint
@@ -485,8 +490,11 @@ def query_odata_sql_stream(
     paged_sql = _bounded_sql(sql, continuation_boundary, max_total_rows)
     reader = DataReader(super_name=super_name, organization=organization,
                         query=paged_sql, source=source)
+    # Rows without a row id have no key and no place after a boundary: a feed
+    # leaves them out where the table is read, and so of every page, bound and
+    # count. A query or an export of another service must not lose them.
     handle = reader.stream(role_name=role_name, engine=engine,
-                           expose_rowid=True)
+                           expose_rowid=True, with_id_only=source == "odata")
 
     if out is not None:
         # The last entry is the actual execution; an earlier entry can be AUTO's

@@ -104,7 +104,7 @@ WAS = [("2024-01-02 00:00:00", "a"), ("2024-01-03 00:00:00", "b"), ("2024-01-04 
 def test_a_key_with_a_zone_is_refused_wherever_it_lies(without_a_zone, where):
     lake = without_a_zone
 
-    with pytest.raises(pl.exceptions.SchemaError):
+    with pytest.raises(ValueError, match="cannot be matched as a key"):
         lake.write(pl.DataFrame({"k": stamps(where, zone="UTC"), "v": ["new"]}), keys=["k"])   # outside: (.., 1, 0)
 
     assert lake.rows() == WAS, "every key read as one with a zone, and the new row beside them"
@@ -115,7 +115,7 @@ def test_a_truth_value_sent_to_whole_numbers_is_refused(lake, value):
     with lake.as_described_before():
         lake.write(pl.DataFrame({"k": [5, 6, 7], "v": ["a", "b", "c"]}))
 
-    with pytest.raises(pl.exceptions.SchemaError):
+    with pytest.raises(ValueError, match="cannot be matched as a key"):
         lake.write(pl.DataFrame({"k": [value], "v": ["new"]}), keys=["k"])                      # went through
 
     assert lake.rows() == [("5", "a"), ("6", "b"), ("7", "c")]

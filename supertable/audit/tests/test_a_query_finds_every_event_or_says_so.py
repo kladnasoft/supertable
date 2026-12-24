@@ -143,6 +143,17 @@ def test_an_event_that_was_written_after_midnight_belongs_to_its_day(lake, sourc
 
 
 @pytest.mark.parametrize("source", ["auto", "all", "parquet"])
+def test_an_event_that_a_clock_set_back_put_into_the_day_before_belongs_to_its_day(lake, source):
+    midnight = NOW - 12 * HOUR - 3 * DAY
+    lake.record(midnight - 4 * 60_000, "of the day before", written_ms=midnight - 3 * 60_000, redis=False)
+    lake.record(midnight + 2 * 60_000, "just after midnight", written_ms=midnight - 2 * 60_000, redis=False)
+
+    events = reader.query_audit_log("acme", start_ms=midnight, end_ms=midnight + DAY - 1, source=source)
+
+    assert _names(events) == ["just after midnight"]
+
+
+@pytest.mark.parametrize("source", ["auto", "all", "parquet"])
 def test_the_newest_events_are_returned_even_if_they_were_recorded_first(lake, source):
     lake.record(NOW - 60_000, "newest", written_ms=NOW - 59_900)
     lake.record(NOW - 62_000, "late", written_ms=NOW - 58_000)
@@ -151,6 +162,34 @@ def test_the_newest_events_are_returned_even_if_they_were_recorded_first(lake, s
 
     assert _names(events) == ["newest"]
     assert events.truncated and "limit=1" in events.reasons[0]
+
+
+def _pages(limit, **query):
+    end, names = NOW, []
+    while True:
+        events = reader.query_audit_log("acme", end_ms=end, limit=limit, source="parquet", **query)
+        names += _names(events)
+        if not events.truncated:
+            return names
+        end = events[-1]["timestamp_ms"] - 1
+
+
+@pytest.mark.parametrize("named", ["four minutes back", "audit.parquet", "zzz.parquet"])
+@pytest.mark.parametrize("limit", [1, 3])
+def test_no_page_leaves_out_an_event_because_of_the_name_of_its_file(lake, named, limit):
+    """A page ends where no unread file can hold a newer event, by their names.
+    The clock of a host can be set back between an event and its batch, and a
+    file can be renamed: the page left the event out, and so did the next one."""
+    for minute in range(10):
+        at_ms = NOW - HOUR + minute * 60_000
+        back = 4 * 60_000 if (minute, named) == (7, "four minutes back") else 0
+        lake.record(at_ms, f"e{minute}", written_ms=at_ms - back, redis=False)
+    if named.endswith(".parquet"):
+        [old] = ParquetAuditWriter().list_partition_files("acme", 2026, 5, 20)[7:8]
+        lake.store.write_bytes(f"{old.rpartition('/')[0]}/{named}", lake.store.read_bytes(old))
+        lake.store.delete(old)
+
+    assert _pages(limit, start_ms=NOW - HOUR) == [f"e{minute}" for minute in reversed(range(10))]
 
 
 def test_an_event_that_redis_never_got_is_found_by_the_source_all(lake):

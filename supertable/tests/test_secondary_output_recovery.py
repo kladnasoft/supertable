@@ -36,7 +36,7 @@ def _cleanup(catalog, org):
 
 
 @pytest.mark.parametrize("failed", ["schema", "DELTA", "ICEBERG", "PARQUET"])
-def test_output_failure_is_explicit_published_and_leaves_a_durable_marker(catalog, failed):
+def test_output_failure_is_explicit_published_and_leaves_a_durable_marker(catalog, failed, monkeypatch):
     org, lake, table = "output-" + uuid.uuid4().hex[:10], "lake", "events"
     operation = "operation-" + uuid.uuid4().hex[:8]
     path = f"{org}/{lake}/snapshots/one.json"
@@ -51,7 +51,7 @@ def test_output_failure_is_explicit_published_and_leaves_a_durable_marker(catalo
         catalog.store_schema_and_read_mirrors = lambda *_args, **_kwargs: [failed]
         def mirror(*_args, **_kwargs):
             raise RuntimeError(f"{failed} output failed")
-        MirrorFormats.mirror_if_enabled = staticmethod(mirror)
+        monkeypatch.setattr(MirrorFormats, "mirror_if_enabled", staticmethod(mirror))
 
     try:
         error_type = getattr(errors, "SecondaryOutputError", RuntimeError)
@@ -74,7 +74,7 @@ def test_output_failure_is_explicit_published_and_leaves_a_durable_marker(catalo
         _cleanup(catalog, org)
 
 
-def test_locked_output_recovery_is_idempotent_and_never_repeats_the_append(catalog):
+def test_locked_output_recovery_is_idempotent_and_never_repeats_the_append(catalog, monkeypatch):
     org, lake, table = "recover-" + uuid.uuid4().hex[:10], "lake", "events"
     operation = "operation-recovery"
     path = f"{org}/{lake}/snapshots/committed.json"
@@ -92,9 +92,9 @@ def test_locked_output_recovery_is_idempotent_and_never_repeats_the_append(catal
         }))
         calls = []
         catalog.store_schema_and_read_mirrors = lambda *_args, **_kwargs: []
-        MirrorFormats.mirror_if_enabled = staticmethod(
+        monkeypatch.setattr(MirrorFormats, "mirror_if_enabled", staticmethod(
             lambda *args, **kwargs: calls.append((args, kwargs))
-        )
+        ))
         before = storage.keys()
 
         writer._recover_snapshot_outputs(

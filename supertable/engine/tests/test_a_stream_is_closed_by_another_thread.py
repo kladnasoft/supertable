@@ -94,6 +94,35 @@ def test_a_fetch_is_ended_before_the_result_is_freed(cancel_first):
     assert "INTERRUPT" in str(ended[0]), "a stream closed half way is no whole result"
 
 
+def _ends_as(stop):
+    """What is known of a stream when it is recorded, that *stop* ended."""
+    result = _Result()
+    handle = StreamHandle(reader=result, cursor=result, connection=object(),
+                          views=[], dv_keys=[], cache=None)
+    known = []
+    handle.on_close = lambda _rows, _cols: known.append((handle.error, handle.cancelled))
+    reader, ended = _read_in_a_thread(handle)
+    assert result.fetching.wait(5)
+    while reader.is_alive():
+        stop(handle, result)
+        reader.join(0.05)
+    assert "INTERRUPT" in str(ended[0])
+    [ends] = known
+    return ends
+
+
+def test_a_read_that_is_stopped_on_request_has_not_failed():
+    """Both were recorded as errors, "INTERRUPT Error: Interrupted!"."""
+    assert _ends_as(lambda handle, _: handle.cancel()) == (None, True)
+    assert _ends_as(lambda handle, _: handle.close()) == (None, True)
+
+
+def test_a_read_that_is_given_up_or_that_nobody_stopped_has_failed():
+    assert _ends_as(lambda handle, _: handle.cancel("it took too long")) == ("it took too long", False)
+    # DuckDB says so as well when another of its threads failed first.
+    assert _ends_as(lambda _, result: result.interrupt()) == ("INTERRUPT Error: Interrupted!", False)
+
+
 def test_no_fetch_starts_on_a_closed_stream():
     result = _Result()
     handle = StreamHandle(reader=result, cursor=result, connection=object(),

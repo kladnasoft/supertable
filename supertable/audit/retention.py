@@ -3,7 +3,8 @@
 Audit log retention policy enforcement and legal hold management.
 
 Retention deletes Parquet partitions older than AUDIT_RETENTION_DAYS
-(default: 2555 ≈ 7 years, DORA Art. 12 minimum).  Legal hold is a
+(default: 2555 ≈ 7 years, DORA Art. 12 minimum), and with each day its
+chain proof.  Legal hold is a
 global kill switch that prevents ALL audit deletions.
 
 Legal hold state is persisted in Redis (not in the frozen Settings
@@ -63,6 +64,20 @@ def _parse_partition_date(partition_path: str) -> Optional[datetime]:
             tzinfo=timezone.utc,
         )
     except (ValueError, OverflowError):
+        return None
+
+
+_PROOF_RE = re.compile(r"chain_(\d{8})\.json$")
+
+
+def _parse_proof_date(proof_path: str) -> Optional[datetime]:
+    """The day (UTC midnight) a ``…/_chain/chain_YYYYMMDD.json`` is about."""
+    m = _PROOF_RE.search(proof_path)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y%m%d").replace(tzinfo=timezone.utc)
+    except ValueError:
         return None
 
 
@@ -177,7 +192,10 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
 
     Scans the storage partition tree, identifies day-level partitions
     whose date is older than ``now - AUDIT_RETENTION_DAYS``, and deletes
-    them.  Each run is recorded as an audit event (meta-event).
+    them, each after its chain proof: a proof without its day reads as
+    tampering, a day without its proof only as not proven, until the next run.
+    Proofs whose day an earlier release deleted alone go as well.  Each run
+    is recorded as an audit event (meta-event).
 
     Skips all deletions if legal hold is active.
 
@@ -190,6 +208,7 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
             "cutoff_date": str,          # ISO date
             "errors": [...],             # partition paths that failed
             "deleted_paths": [...],      # paths that were deleted
+            "deleted_proofs": int,       # chain proofs that were deleted
         }
     """
     result: Dict[str, Any] = {
@@ -200,6 +219,7 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
         "cutoff_date": "",
         "errors": [],
         "deleted_paths": [],
+        "deleted_proofs": 0,
         "organization": organization,
     }
 
@@ -239,12 +259,14 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
         from supertable.audit.writer_parquet import ParquetAuditWriter
         writer = ParquetAuditWriter()
         partitions = writer.list_partitions(organization)
+        proofs = {_parse_proof_date(path): path for path in writer.list_chain_proofs(organization)}
     except Exception as e:
         logger.error("[audit-retention] Failed to enumerate partitions: %s", e)
         result["errors"].append(f"partition enumeration failed: {e}")
         return result
 
-    if not partitions:
+    old_proofs = {day: path for day, path in proofs.items() if day is not None and day < cutoff}
+    if not partitions and not old_proofs:
         logger.debug("[audit-retention] No partitions found for %s", organization)
         return result
 
@@ -259,6 +281,20 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
 
     deleted_count = 0
 
+    def delete_proof(proof_path: str) -> bool:
+        """Whether the proof is gone."""
+        try:
+            storage.delete(proof_path)
+            result["deleted_proofs"] += 1
+            logger.info("[audit-retention] Deleted chain proof %s", proof_path)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.error("[audit-retention] Failed to delete %s: %s", proof_path, e)
+            result["errors"].append(f"{proof_path}: {e}")
+            return False
+        return True
+
     for partition_path in partitions:
         partition_date = _parse_partition_date(partition_path)
         if partition_date is None:
@@ -269,6 +305,10 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
             # This partition is within retention — and since the list is
             # sorted, all subsequent partitions will also be within retention.
             break
+
+        proof_path = old_proofs.pop(partition_date, None)
+        if proof_path is not None and not delete_proof(proof_path):
+            continue  # The next run tries both again.
 
         # Delete the partition directory
         try:
@@ -286,6 +326,9 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
             logger.error("[audit-retention] Failed to delete %s: %s", partition_path, e)
             result["errors"].append(f"{partition_path}: {e}")
 
+    for proof_path in old_proofs.values():
+        delete_proof(proof_path)
+
     result["deleted_partitions"] = deleted_count
 
     # ── Audit the retention run itself (meta-event) ──
@@ -297,11 +340,12 @@ def enforce_retention(organization: str) -> Dict[str, Any]:
             organization=organization,
             resource_type="audit_retention",
             resource_id=organization,
-            severity=Severity.WARNING if deleted_count > 0 else Severity.INFO,
+            severity=Severity.WARNING if deleted_count or result["deleted_proofs"] else Severity.INFO,
             detail=make_detail(
                 retention_days=retention_days,
                 cutoff_date=result["cutoff_date"],
                 deleted_partitions=deleted_count,
+                deleted_proofs=result["deleted_proofs"],
                 error_count=len(result["errors"]),
             ),
         )

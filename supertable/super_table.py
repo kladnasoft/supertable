@@ -89,6 +89,11 @@ class SuperTable:
         if not create_if_missing:
             raise SuperTableNotFoundError(organization, super_name)
 
+        # The key patterns let one line break at the end through. A lake that
+        # an older release created under such a name is still opened above.
+        if super_name.endswith("\n"):
+            raise ValueError(f"Invalid SuperTable name {super_name!r}: it ends with a line break.")
+
         self.init_super_table()
 
         # Initialize RBAC scaffolding

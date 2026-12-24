@@ -51,7 +51,14 @@ Shared constants live in `supertable.demo.quickstart.defaults`; fixtures in
 
 A larger end-to-end demo: synthesise a realistic webshop dataset
 (categories, products, customers, sessions, orders, inventory) and load it
-into SuperTable. Three console-script entry points:
+into SuperTable. `generate` and `topup` show their progress with `tqdm`, which
+the package does not install by itself:
+
+```bash
+pip install "supertable[demo]"
+```
+
+Three console-script entry points:
 
 | Console script | Module | Purpose |
 |---|---|---|

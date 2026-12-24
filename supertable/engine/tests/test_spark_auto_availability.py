@@ -214,10 +214,25 @@ def test_what_spark_fails_to_answer_under_auto_duckdb_answers(monkeypatch, engin
     if answered_by is None:
         with pytest.raises(type(error)):
             getattr(executor, how)(**ask)
-        assert used == []
+        # A read that fails says on which engine it did.
+        assert used == [{"ENGINE": "spark_sql"}]
     else:
         getattr(executor, how)(**ask)
         assert used == [{"ENGINE": answered_by}]
+
+
+@pytest.mark.parametrize("chosen_by", [Engine.AUTO, Engine.DUCKDB])
+@pytest.mark.parametrize("how", ["execute", "stream"])
+def test_a_read_that_fails_on_both_engines_names_the_last_one(monkeypatch, chosen_by, how):
+    executor = _executor(monkeypatch, _FailingSpark(RuntimeError("Spark found 3 of the 4 files")))
+    executor.duck_exec = SimpleNamespace(stream=_raise)
+    monkeypatch.setattr(executor, "_get_catalog", lambda: None)
+    monkeypatch.setattr(executor_module, "resolve_engine_configs", lambda *_args: {"lite": None})
+    used = []
+    with pytest.raises(RuntimeError, match="connection refused"):
+        getattr(executor, how)(engine=chosen_by, reflection=_reflection(), parser=_parser(), query_manager=None,
+                               timer=None, plan_stats=SimpleNamespace(add_stat=used.append), log_prefix="")
+    assert used == [{"ENGINE": "duckdb"}]
 
 
 def test_the_log_says_why_and_not_the_statement(monkeypatch):

@@ -17,7 +17,8 @@ Covers:
      - source missing, drain missing → []
      - source missing, drain has data → resumes (no rename, returns drain data)
      - rename succeeds, lrange empty → still deletes drain key
-     - lrange fails → leaves drain key for retry, returns []
+     - lrange fails → raises, leaves drain key for retry
+     - rename fails for another reason than a missing list, no drain → raises
      - del fails after successful read → returns parsed data, warns
      - malformed entries raise and preserve the drain handle
      - catalog without .r → ValueError
@@ -25,7 +26,9 @@ Covers:
      - happy path: yields chunks, deletes drain at end
      - chunk_size clamped to [1, 1_000_000]
      - empty partition → no yields, deletes drain
-     - lrange in mid-iteration fails → stops, leaves drain
+     - llen, or lrange in mid-iteration, fails → raises, leaves drain
+     - rename fails for another reason than a missing list, no drain → raises
+     - drain gone in mid-iteration → raises
      - caller bails early via break → drain not deleted
   6. monitoring_writer integration
      - _today_utc_date returns valid ISO date
@@ -37,9 +40,12 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import redis
+from fakeredis import FakeRedis
 
 os.environ.setdefault("SUPERTABLE_ORGANIZATION", "test_org")
 os.environ.setdefault("SUPERTABLE_SUPERUSER_TOKEN", "test_token")
@@ -328,15 +334,35 @@ class TestDrainPartition:
     def test_lrange_failure_leaves_drain_for_retry(self):
         cat = _mock_catalog()
         cat.r.renamenx.return_value = 1
-        cat.r.lrange.side_effect = RuntimeError("transient")
+        cat.r.lrange.side_effect = redis.ConnectionError("transient")
 
-        out = drain_partition(
-            cat, organization=ORG, monitor_type="writes", date="2026-06-09",
-            acknowledge=True,
-        )
-        # Return empty, don't DEL — next call will retry the read.
-        assert out == []
+        # Not an empty list: a caller would acknowledge it, which deletes the
+        # records nobody has read. No DEL — next call will retry the read.
+        for acknowledge in (False, True):
+            with pytest.raises(redis.ConnectionError, match="transient"):
+                drain_partition(
+                    cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+                    acknowledge=acknowledge,
+                )
         cat.r.delete.assert_not_called()
+
+    @pytest.mark.parametrize("error", [
+        redis.TimeoutError("Timeout reading from socket"),
+        redis.ReadOnlyError("You can't write against a read only replica."),
+    ])
+    def test_a_day_that_could_not_be_taken_over_is_no_empty_day(self, error):
+        cat = _mock_catalog()
+        cat.r.renamenx.side_effect = error
+        cat.r.lrange.return_value = []
+
+        with pytest.raises(type(error)):
+            drain_partition(cat, organization=ORG, monitor_type="writes", date="2026-06-09")
+
+        # The records of an earlier run are handed out all the same.
+        cat.r.lrange.return_value = [json.dumps({"resumed": True}).encode()]
+        assert drain_partition(
+            cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+        ) == [{"resumed": True}]
 
     def test_del_failure_after_read_returns_parsed_data(self):
         cat = _mock_catalog()
@@ -456,7 +482,34 @@ class TestIterPartitionChunks:
         ]
         cat.r.delete.assert_called_once()
 
-    def test_lrange_failure_mid_iteration_stops_leaves_drain(self):
+    def test_llen_failure_is_no_empty_day(self):
+        cat = _mock_catalog()
+        cat.r.renamenx.return_value = 1
+        cat.r.llen.side_effect = redis.ConnectionError("gone")
+
+        with pytest.raises(redis.ConnectionError, match="gone"):
+            list(iter_partition_chunks(
+                cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            ))
+        cat.r.delete.assert_not_called()
+
+    def test_a_day_that_could_not_be_taken_over_is_no_empty_day(self):
+        cat = _mock_catalog()
+        cat.r.renamenx.side_effect = redis.TimeoutError("Timeout reading from socket")
+        cat.r.llen.return_value = 0
+
+        with pytest.raises(redis.TimeoutError):
+            list(iter_partition_chunks(
+                cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+            ))
+        cat.r.delete.assert_not_called()
+
+        cat.r.renamenx.side_effect = redis.ResponseError("no such key")
+        assert list(iter_partition_chunks(
+            cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+        )) == []
+
+    def test_lrange_failure_mid_iteration_raises_leaves_drain(self):
         cat = _mock_catalog()
         cat.r.renamenx.return_value = 1
         cat.r.llen.return_value = 10
@@ -466,20 +519,37 @@ class TestIterPartitionChunks:
         def _lrange(_key, start, stop):
             call_count["n"] += 1
             if call_count["n"] >= 2:
-                raise RuntimeError("redis hiccup")
+                raise redis.ConnectionError("redis hiccup")
             return [json.dumps({"i": i}).encode() for i in range(start, stop + 1)]
 
         cat.r.lrange.side_effect = _lrange
 
-        chunks = list(iter_partition_chunks(
-            cat, organization=ORG, monitor_type="writes", date="2026-06-09",
-            chunk_size=2,
-        ))
-        # First chunk OK; second raises → iterator stops, drain not deleted
+        chunks = []
+        with pytest.raises(redis.ConnectionError, match="redis hiccup"):
+            for chunk in iter_partition_chunks(
+                cat, organization=ORG, monitor_type="writes", date="2026-06-09",
+                chunk_size=2,
+            ):
+                chunks.append(chunk)
+        # First chunk OK; second raises: the loop does not end as if the
+        # partition had been read to its end. The drain is not deleted.
         assert chunks == [
             [{"i": 0}, {"i": 1}],
         ]
         cat.r.delete.assert_not_called()
+
+    def test_a_drain_that_is_gone_in_the_middle_is_not_the_end(self):
+        client = FakeRedis()
+        cat = SimpleNamespace(r=client)
+        where = dict(organization=ORG, monitor_type="writes", date="2026-06-09")
+        for i in range(5):
+            client.rpush(RK.monitor_partition(*where.values()), json.dumps({"i": i}))
+
+        chunks = iter_partition_chunks(cat, chunk_size=2, **where)
+        assert next(chunks) == [{"i": 0}, {"i": 1}]
+        client.delete(RK.monitor_partition_drain(*where.values()))
+        with pytest.raises(RuntimeError, match="3 of 5 monitoring records"):
+            next(chunks)
 
     def test_caller_bails_early_drain_not_deleted(self):
         """When the orchestrator breaks out of the iterator early, the

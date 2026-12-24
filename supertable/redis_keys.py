@@ -365,9 +365,9 @@ def audit_stream(org: str) -> str:
     return f"{SUPERTABLE_PREFIX}:{_safe('org', org)}:{SYSTEM_SCOPE}:audit:stream"
 
 
-def audit_event_dedup(org: str, event_hash: str) -> str:
-    """Short-lived idempotency record for one audit event ID hash (STRING)."""
-    return f"{audit_stream(org)}:dedup:{_safe('event_hash', event_hash)}"
+def audit_event_dedup(org: str) -> str:
+    """Hashes of the audit event IDs delivered last, by delivery time (ZSET)."""
+    return f"{audit_stream(org)}:dedup"
 
 
 def audit_chain_head(org: str, instance_id: str) -> str:
@@ -384,12 +384,12 @@ def audit_config(org: str) -> str:
 
 
 def audit_legal_hold(org: str) -> str:
-    """Per-org audit legal-hold scopes (HASH).
+    """Per-org audit legal hold (STRING, ``1`` or ``0``).
 
     Lives under the ``system:audit:`` namespace alongside the audit
-    stream, chain head, and runtime config. The legal-hold record
-    pins one or more (org, table, date-range) scopes whose audit
-    partitions must not be deleted by the retention sweeper.
+    stream, chain head, and runtime config. While it is on, retention
+    deletes nothing of the organization's audit archive. Without the key
+    ``SUPERTABLE_AUDIT_LEGAL_HOLD`` decides.
     """
     return f"{SUPERTABLE_PREFIX}:{_safe('org', org)}:{SYSTEM_SCOPE}:audit:legal_hold"
 
@@ -1048,6 +1048,7 @@ def quality_prefix(org: str, sup: str) -> str:
 #     supertable:{org}:monitor:{monitor_type}:doc:{YYYY-MM-DD}    LIST  partition
 #     supertable:{org}:monitor:{monitor_type}:doc:{YYYY-MM-DD}:_drain
 #                                                                LIST  in-progress drain handle
+#     supertable:{org}:monitor:{monitor_type}:dedup:{YYYY-MM-DD}  ZSET  ids of the last pushes
 #
 # The ``:_drain`` suffix is the rename target used by chunked iteration
 # to take an atomic snapshot of a partition before reading it in pieces.
@@ -1059,7 +1060,7 @@ _VALID_MONITOR_TYPES: FrozenSet[str] = frozenset(
 # ISO 8601 calendar date (``YYYY-MM-DD``). Anything else is rejected — the
 # date is part of the key, so a malformed value would land in storage as
 # a key we can't parse back.
-_DATE_RE: re.Pattern[str] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_RE: re.Pattern[str] = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 
 
 def _safe_monitor_type(monitor_type: str) -> str:
@@ -1094,21 +1095,16 @@ def monitor_partition(org: str, monitor_type: str, date: str) -> str:
     )
 
 
-def monitor_metric_dedup(org: str, monitor_type: str, date: str, monitor_id: str) -> str:
-    """Expiring idempotency record for one monitoring metric (STRING)."""
+def monitor_metric_dedup(org: str, monitor_type: str, date: str) -> str:
+    """Ids of the last records pushed to one partition, by push time (ZSET).
+
+    Lives beside the partition, outside the partition scan patterns, and
+    expires an hour after the last push.
+    """
     return (
         f"{SUPERTABLE_PREFIX}:{_safe('org', org)}"
         f":{MONITOR_SCOPE}:{_safe_monitor_type(monitor_type)}"
-        f":dedup:{_safe_date(date)}:{_safe('monitor_id', monitor_id)}"
-    )
-
-
-def monitor_metric_dedup_pattern(org: str, monitor_type: str, date: str) -> str:
-    """SCAN pattern for one date's monitoring idempotency markers."""
-    return (
-        f"{SUPERTABLE_PREFIX}:{_safe('org', org)}"
-        f":{MONITOR_SCOPE}:{_safe_monitor_type(monitor_type)}"
-        f":dedup:{_safe_date(date)}:*"
+        f":dedup:{_safe_date(date)}"
     )
 
 

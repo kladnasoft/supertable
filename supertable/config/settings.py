@@ -128,20 +128,6 @@ class Settings:
     mismatch bugs.
     """
 
-    def __repr__(self) -> str:
-        sensitive = (
-            "SECRET", "TOKEN", "PASSWORD", "ACCESS_KEY", "STORAGE_KEY",
-            "CONNECTION_STRING", "SA_JSON", "REDIS_URL", "APPLICATION_CREDENTIALS",
-        )
-        parts = []
-        for item in self.__dataclass_fields__.values():
-            value = getattr(self, item.name)
-            rendered = "'<redacted>'" if any(
-                marker in item.name.upper() for marker in sensitive
-            ) else repr(value)
-            parts.append(f"{item.name}={rendered}")
-        return f"{type(self).__name__}({', '.join(parts)})"
-
     # ── Core ─────────────────────────────────────────────────────────
     SUPERTABLE_HOME: str = "~/supertable"         # SUPERTABLE_HOME
     SUPERTABLE_ORGANIZATION: str = ""            # SUPERTABLE_ORGANIZATION
@@ -290,7 +276,7 @@ class Settings:
     # Applies to every entry (a table's latest included), so an abandoned table
     # reclaims its cache instead of lingering until the connection resets.
     # <= 0 keeps an entry only while a query references it (no persistence).
-    # Defaults to SUPERTABLE_ENGINE_FRESHNESS_SEC (300 s / 5 min).
+    # Default 300 s / 5 min.
     SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC: int = 300  # SUPERTABLE_DUCKDB_TOMBSTONE_CACHE_TTL_SEC
     # A delete adds a part to a table's deletion vector, and the next read
     # needs the vector as a table again.  True: when the connection still
@@ -362,8 +348,11 @@ class Settings:
     SUPERTABLE_DUCKDB_TEXT_COLLATION: str = "nocase"  # SUPERTABLE_DUCKDB_TEXT_COLLATION (nocase | binary)
 
     # ── Engine Routing / Executor ────────────────────────────────────
+    # The first three are kept for compatibility: they are read, stored and
+    # reported, and decide nothing.  AUTO goes by the byte window (min_bytes,
+    # max_bytes) in the registration of each Spark cluster.
     SUPERTABLE_ENGINE_LITE_MAX_BYTES: int = 100 * 1024 * 1024    # SUPERTABLE_ENGINE_LITE_MAX_BYTES (100 MB)
-    SUPERTABLE_ENGINE_SPARK_MIN_BYTES: int = 0  # fallback only; 0 = active fleet's min_bytes drives Spark routing
+    SUPERTABLE_ENGINE_SPARK_MIN_BYTES: int = 0     # SUPERTABLE_ENGINE_SPARK_MIN_BYTES
     SUPERTABLE_ENGINE_FRESHNESS_SEC: int = 300     # SUPERTABLE_ENGINE_FRESHNESS_SEC
     SUPERTABLE_DEFAULT_ENGINE: str = "AUTO"        # SUPERTABLE_DEFAULT_ENGINE
     # A role's row filter with a part that is not understood is refused, when
@@ -400,6 +389,12 @@ class Settings:
     # Open each session with the s3_* options of the cluster's registration.
     # False: the server reads with its own configuration, as it always did.
     SUPERTABLE_SPARK_SEND_S3_OPTIONS: bool = False  # SUPERTABLE_SPARK_SEND_S3_OPTIONS
+    # Idle sessions kept for the versions of the same tables, and in all.
+    SUPERTABLE_SPARK_SESSION_VERSIONS_MAX: int = 5  # SUPERTABLE_SPARK_SESSION_VERSIONS_MAX
+    SUPERTABLE_SPARK_SESSION_CACHE_MAX: int = 64    # SUPERTABLE_SPARK_SESSION_CACHE_MAX
+    # Spark keeps the rows of a table's snapshot in its memory (CACHE TABLE)
+    # for as long as the session is kept.
+    SUPERTABLE_SPARK_CACHE_SNAPSHOTS: bool = False  # SUPERTABLE_SPARK_CACHE_SNAPSHOTS
 
     # ── Redis ────────────────────────────────────────────────────────
     SUPERTABLE_REDIS_URL: str = ""               # SUPERTABLE_REDIS_URL
@@ -516,9 +511,9 @@ class Settings:
     # in use are read ahead by threads the process keeps.  0 chooses by the
     # storage: 2 on LOCAL, and one file after another on an object store,
     # where several at a time is faster and is the operator's to set (a store
-    # that limits requests refuses sooner, and a refused read of a file is
-    # taken for a file that is not there).  1 reads one file after another, as
-    # before; at most 8.  A value that is not a whole number reads one file
+    # that limits requests refuses sooner, and a file that is refused again
+    # when it is read alone ends the write).  1 reads one file after another,
+    # as before; at most 8.  A value that is not a whole number reads one file
     # after another.
     SUPERTABLE_WRITE_READ_AHEAD_THREADS: int = 0   # SUPERTABLE_WRITE_READ_AHEAD_THREADS
 
@@ -629,6 +624,7 @@ class Settings:
     SUPERTABLE_AUDIT_SIEM_ENABLED: bool = True               # SUPERTABLE_AUDIT_SIEM_ENABLED
     SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS: int = 10            # SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS
     SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE: bool = False   # SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE
+    SUPERTABLE_AUDIT_PROOF_ALLOW_OPEN_DAY: bool = False      # SUPERTABLE_AUDIT_PROOF_ALLOW_OPEN_DAY
 
     # ── Data Sharing ────────────────────────────────────────────────
     SUPERTABLE_SHARE_PRESIGN_TTL: int = 14400                # SUPERTABLE_SHARE_PRESIGN_TTL (seconds, default 4h)
@@ -648,7 +644,9 @@ class Settings:
         values = []
         for item in fields(self):
             value = getattr(self, item.name)
-            safe = "<redacted>" if is_sensitive_name(item.name) else redact_data(value)
+            # The path of a webhook URL is what lets a caller in.
+            secret = is_sensitive_name(item.name) or item.name.endswith("_WEBHOOK")
+            safe = "<redacted>" if secret else redact_data(value)
             values.append(f"{item.name}={safe!r}")
         return redact_text(f"Settings({', '.join(values)})")
 
@@ -818,6 +816,9 @@ def _build_settings() -> Settings:
         SUPERTABLE_SPARK_SESSION_IDLE_SEC=_env_int("SUPERTABLE_SPARK_SESSION_IDLE_SEC", 180),
         SUPERTABLE_SPARK_PROVEN_SQL_ONLY=_env_bool("SUPERTABLE_SPARK_PROVEN_SQL_ONLY", True),
         SUPERTABLE_SPARK_SEND_S3_OPTIONS=_env_bool("SUPERTABLE_SPARK_SEND_S3_OPTIONS", False),
+        SUPERTABLE_SPARK_SESSION_VERSIONS_MAX=_env_int("SUPERTABLE_SPARK_SESSION_VERSIONS_MAX", 5),
+        SUPERTABLE_SPARK_SESSION_CACHE_MAX=_env_int("SUPERTABLE_SPARK_SESSION_CACHE_MAX", 64),
+        SUPERTABLE_SPARK_CACHE_SNAPSHOTS=_env_bool("SUPERTABLE_SPARK_CACHE_SNAPSHOTS", False),
 
         # ── Redis ────────────────────────────────────────────────────
         SUPERTABLE_REDIS_URL=_env_str("SUPERTABLE_REDIS_URL"),
@@ -948,6 +949,7 @@ def _build_settings() -> Settings:
         SUPERTABLE_AUDIT_SIEM_ENABLED=_env_bool("SUPERTABLE_AUDIT_SIEM_ENABLED", True),
         SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS=_env_int("SUPERTABLE_AUDIT_SIEM_MAX_CONSUMERS", 10),
         SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE=_env_bool("SUPERTABLE_AUDIT_EXPORT_ALLOW_INCOMPLETE", False),
+        SUPERTABLE_AUDIT_PROOF_ALLOW_OPEN_DAY=_env_bool("SUPERTABLE_AUDIT_PROOF_ALLOW_OPEN_DAY", False),
         # Data Sharing
         SUPERTABLE_SHARE_PRESIGN_TTL=_env_int("SUPERTABLE_SHARE_PRESIGN_TTL", 14400),
         SUPERTABLE_SHARE_REFRESH_BUFFER=_env_int("SUPERTABLE_SHARE_REFRESH_BUFFER", 600),

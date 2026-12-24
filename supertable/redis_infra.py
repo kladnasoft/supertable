@@ -67,14 +67,12 @@ if settings.SUPERTABLE_LOGIN_MASK not in (1, 2, 3):
     )
 
 def _require_runtime_env() -> None:
-    """Validate the env vars needed to actually talk to Redis.
+    """Validate the env vars a service of the platform needs.
 
-    Called lazily by code paths that open a real Redis connection or
-    otherwise need the deployment's organization / superuser token.
-    Importing the SDK no longer fails when these are unset — only
-    running against Redis does. This keeps the module importable in
-    test, build, and inspection contexts where the runtime
-    credentials aren't (and shouldn't be) present.
+    Called when this module is imported, since its last line builds the
+    catalog: without the organization and the superuser token the import
+    raises ``RuntimeError``. ``import supertable`` does not need them and
+    does not import this module.
     """
     missing: List[str] = []
     if not settings.SUPERTABLE_ORGANIZATION:
@@ -321,10 +319,6 @@ def _build_redis_client() -> redis.Redis:
       is returned all the same and finds the master once the Sentinels answer.
       The direct host is never used in its place.
     """
-    # Gate runtime-credential validation here so that simply importing the
-    # module (e.g. to inspect ``redis_keys`` helpers or run unit tests
-    # against the public API) does not require an organization + token to
-    # be set. Anything that actually opens a connection still fails fast.
     _require_runtime_env()
     settings = Settings()
     timeout = float(settings.SUPERTABLE_REDIS_TIMEOUT)

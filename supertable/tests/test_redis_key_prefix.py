@@ -69,7 +69,7 @@ def _all_helpers() -> list[tuple[str, str, str]]:
         ("system_scope_pattern",         RK.system_scope_pattern(ORG),         f"supertable:{ORG}:system:*"),
         ("auth_tokens",                  RK.auth_tokens(ORG),                  f"{sys_pre}:auth:tokens"),
         ("audit_stream",                 RK.audit_stream(ORG),                 f"{sys_pre}:audit:stream"),
-        ("audit_event_dedup",            RK.audit_event_dedup(ORG, "ab" * 32),  f"{sys_pre}:audit:stream:dedup:{'ab' * 32}"),
+        ("audit_event_dedup",            RK.audit_event_dedup(ORG),            f"{sys_pre}:audit:stream:dedup"),
         ("audit_chain_head",             RK.audit_chain_head(ORG, INSTANCE),   f"{sys_pre}:audit:chain_head:doc:{INSTANCE}"),
         ("audit_config",                 RK.audit_config(ORG),                 f"{sys_pre}:audit:config"),
         ("audit_legal_hold",             RK.audit_legal_hold(ORG),             f"{sys_pre}:audit:legal_hold"),
@@ -165,8 +165,8 @@ def _all_helpers() -> list[tuple[str, str, str]]:
                                                                                f"supertable:{ORG}:monitor:compact:doc:2026-06-09"),
         ("monitor_partition_drain",      RK.monitor_partition_drain(ORG, "writes", "2026-06-09"),
                                                                                f"supertable:{ORG}:monitor:writes:doc:2026-06-09:_drain"),
-        ("monitor_metric_dedup",         RK.monitor_metric_dedup(ORG, "writes", "2026-06-09", "cd" * 16),
-                                                                               f"supertable:{ORG}:monitor:writes:dedup:2026-06-09:{'cd' * 16}"),
+        ("monitor_metric_dedup",         RK.monitor_metric_dedup(ORG, "writes", "2026-06-09"),
+                                                                               f"supertable:{ORG}:monitor:writes:dedup:2026-06-09"),
         ("monitor_partition_pattern",    RK.monitor_partition_pattern(ORG, "writes"),
                                                                                f"supertable:{ORG}:monitor:writes:doc:*"),
         ("monitor_partition_pattern_for_org", RK.monitor_partition_pattern_for_org(ORG),
@@ -492,6 +492,12 @@ def test_monitor_partition_rejects_invalid_date():
         RK.monitor_partition("acme", "writes", "2026/06/09")
     with pytest.raises(ValueError):
         RK.monitor_partition("acme", "writes", "")
+    # ``$`` lets a line break at the end through.
+    with pytest.raises(ValueError):
+        RK.monitor_partition("acme", "writes", "2026-06-09\n")
+    assert RK.parse_monitor_partition_key(
+        RK.monitor_partition("acme", "writes", "2026-06-09") + "\n"
+    ) is None
 
 
 # ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@ long_description = readme.read_text(encoding="utf-8") if readme.exists() else ""
 
 setup(
     name="supertable",
-    version="3.5.9",
+    version="4.0.0",
     description="SuperTable — versioned data lake library for SQL analytics on Parquet + Redis.",
     long_description=long_description,
     long_description_content_type="text/markdown",
@@ -61,6 +61,7 @@ setup(
             "azure-identity>=1.17",
             "google-cloud-storage>=3.1.0",
         ],
+        "demo": ["tqdm>=4.60,<5.0"],
     },
     entry_points={
         "console_scripts": [

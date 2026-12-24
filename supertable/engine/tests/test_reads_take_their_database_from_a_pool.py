@@ -1012,7 +1012,8 @@ def test_everything_sent_on_a_databases_connection_is_sent_under_its_lock(lake):
     # database under a statement
     assert seen["held"] and all(seen["held"])
     assert _views(database.state["con"]._con) == []
-    assert seen["query locked"] == [False, False, False]  # policy creation and both reads
+    # the role's table, the view over it, and both reads
+    assert seen["query locked"] == [False] * 4
 
 
 def test_n10_row_filter_setup_does_not_hold_up_an_unfiltered_read(lake):
@@ -1234,12 +1235,13 @@ def test_what_a_stream_that_was_collected_unclosed_left_is_undone_by_the_next_re
     con, vectors, views = (database.state["con"], database.state["tombstone_cache"],
                            database.state["kept_views"])
     (role_table,) = handle._tables
-    assert len(_views(con)) == 1 and role_table in _tables(con)
+    # the table's view, and the one over the role's rows
+    assert len(_views(con)) == 2 and role_table in _tables(con)
     assert [entry["ref_count"] for entry in vectors.snapshot()] == ([2] if kept else [1])
     del handle
     gc.collect()
     # nothing is done where the collector runs: the views are still there
-    assert len(_views(con)) == 1 and role_table in _tables(con)
+    assert len(_views(con)) == 2 and role_table in _tables(con)
     assert engine_duckdb.pool_snapshot()[0]["reads"] == 0
 
     assert _in_thread(_read, lake, "SELECT count(*) AS n FROM emp") == [{"n": 10}]

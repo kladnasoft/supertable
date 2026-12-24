@@ -42,18 +42,16 @@ The sentinel pattern `^_[a-z0-9][a-z0-9_-]*_$` is reserved. `is_reserved_org_nam
 | `meta_storage_workers` | `L:meta:deletion-intent:workers` | Hash of active storage claims by table name, with `*` for the whole lake: `<owner token>:<end of the claim, Redis time in ms>`. A claim past its end does not count. The key expires with its last claim, at most 30 seconds after the last renewal. |
 | `meta_parquet_manifest` | `L:meta:mirrors:parquet:<simple>` | Current verified manifest pointer |
 | `meta_parquet_generation` | `L:meta:mirrors:parquet:<simple>:generation:<generation>` | Publication acknowledgement retained for 24 hours |
-| `meta_parquet_generation_index` | `L:meta:mirrors:parquet:<simple>:generation_index` | Sorted set of acknowledgement keys scored by expiry. Table drop removes indexed acknowledgements in batches. |
+| `meta_parquet_generation_index` | `L:meta:mirrors:parquet:<simple>:generation_index` | Sorted set of acknowledgement keys scored by expiry; the set itself expires 24 hours after the last publication. Table drop removes indexed acknowledgements in batches. |
 | `meta_operation_generation` | `L:meta:root:operations:<simple>:generation` | Table incarnation for prepared operation IDs |
 | `meta_operation_receipt` | `L:meta:root:operations:<simple>:receipt:<operation_id>` | Expiring record of the role, request, attempt and result |
 | `meta_output_repair_prefix` | `L:meta:root:operations:<simple>:output-repair:` | Prefix for secondary-output repair state |
-| `meta_output_repair_current`, `meta_output_repair` | `L:meta:root:operations:<simple>:output-repair:current` | JSON string recording the current published snapshot's failed secondary outputs. Both builders return this same current-record key |
+| `meta_output_repair_current`, `meta_output_repair` | `L:meta:root:operations:<simple>:output-repair:current` | JSON string recording the current published snapshot's failed secondary outputs: `operation_id`, `snapshot_path`, `failed_outputs`, `recorded_at_ms`. No TTL; the next write or compaction that brings the outputs up to date deletes it. Both builders return this same current-record key |
 | `meta_table_names` | `L:meta:table_names` | Set of simple-table names, populated by writer acceleration updates |
 | `meta_leaf` | `L:meta:leaf:doc:<simple>` | JSON string: version, timestamp, snapshot path, optional inline payload |
 | `meta_rowid_seq` | `L:meta:rowid_seq:doc:<simple>` | Integer string incremented with `INCRBY` |
 | `meta_table_config` | `L:meta:table_config:doc:<simple>` | JSON string: per-table configuration and `modified_ms` |
 | `schema` | `L:schema:doc:<simple>` | JSON string: schema acceleration data |
-
-Unindexed acknowledgements expire at their original TTL when one was set. Lake drop removes the remaining catalog keys, including acknowledgements that `e02b658` wrote without a TTL.
 
 Root and leaf versions are independent. Snapshot history is linked by `previous_snapshot` inside storage JSON documents; there is no Redis history-list key for table versions. See [catalog](05_redis_catalog.md).
 
@@ -99,7 +97,7 @@ The stage's data-file index is a storage JSON file, `<org>/<sup>/staging/<stage>
 | --- | --- | --- |
 | `auth_tokens` | `S:auth:tokens` | Hash: SHA-256 token ID → JSON token metadata |
 | `audit_stream` | `S:audit:stream` | Redis stream of audit event field maps |
-| `audit_event_dedup` | `S:audit:stream:dedup:<sha256(event_id)>` | Expiring idempotency marker for one audit event |
+| `audit_event_dedup` | `S:audit:stream:dedup` | Expiring sorted set: first 32 hex digits of `sha256(event_id)` → server time of the delivery, for the events of the last `SUPERTABLE_AUDIT_REDIS_STREAM_TTL_HOURS` |
 | `audit_chain_head` | `S:audit:chain_head:doc:<instance_id>` | Hash: `head`, `batch_count`, `updated_ms` |
 | `audit_config` | `S:audit:config` | Hash: audit setting overrides |
 | `audit_legal_hold` | `S:audit:legal_hold` | String `1` or `0` |
@@ -154,7 +152,8 @@ The current quality subsystem writes these shapes:
 | `L:quality:latest:<table>` | JSON string: latest table result |
 | `L:quality:latest:<table>:<column>` | JSON string: latest column result |
 | `L:quality:anomalies:<table>` | JSON string: anomaly results |
-| `L:quality:history` | List: newest history rows pushed to the head |
+| `L:quality:history` | List: history rows that could not be written to the history table, newest at the head, at most 1,000 |
+| `L:quality:history_replay` | List: the rows of `L:quality:history` that `replay_history_fallback()` is writing to the history table; deleted when all of them are in |
 | `L:quality:pending:<table>` | Expiring timestamp string; pending work, default 600 seconds |
 | `L:quality:running:<table>` | Expiring owner-token string; active work, default 300 seconds |
 | `L:quality:cooldown:<table>` | Expiring timestamp string; cooldown, default 300 seconds |
@@ -166,7 +165,7 @@ These names come from [quality configuration](../supertable/quality/config.py), 
 | Builder | Key | Redis type / contents |
 | --- | --- | --- |
 | `monitor_partition` | `M:<type>:doc:<YYYY-MM-DD>` | List of JSON monitoring entries |
-| `monitor_metric_dedup` | `M:<type>:dedup:<YYYY-MM-DD>:<monitor_id>` | Expiring idempotency marker, outside partition scan patterns |
+| `monitor_metric_dedup` | `M:<type>:dedup:<YYYY-MM-DD>` | Expiring sorted set: ID of a record → server time of its push, for the pushes of the last hour; outside partition scan patterns |
 | `monitor_partition_drain` | `M:<type>:doc:<YYYY-MM-DD>:_drain` | Temporary list used while draining a partition |
 
 Accepted types are `plans`, `writes`, `mcp`, `odata`, `errors`, `locks`, and `compact`. The date validator checks the shape `YYYY-MM-DD`; it does not validate calendar correctness. `parse_monitor_partition_key()` accepts the six-part primary partition key and rejects a drain key with its additional suffix. Partition processing and retention are described in [monitoring](14_monitoring.md).
@@ -208,4 +207,4 @@ These builders do not choose a Redis type, expiry, heartbeat interval, or payloa
 
 `system_scope()` and `lakes_scope()` return scope prefixes without a trailing wildcard. Query-job patterns cover job keys but not `Q:jobs:index`. Monitoring patterns can match drain keys; the parser is used to identify primary partitions.
 
-Deleting a lake namespace with `L:*` covers its metadata, locks, RBAC, staging/pipe metadata, linked shares, and quality state. It leaves organization system, query, monitor, service registry, and application keys. Simple-table deletion removes the leaf, lock, deletion intent, active manifest pointer, and operation incarnation. See [catalog deletion](05_redis_catalog.md) for related indexes and configuration.
+Deleting a lake namespace with `L:*` covers its metadata, locks, RBAC, staging/pipe metadata, linked shares, and quality state. It leaves organization system, query, monitor, service registry, and application keys. Simple-table deletion removes the leaf, lock, deletion intent, active manifest pointer, manifest acknowledgements with their index, operation incarnation, schema key, the table's entry in `L:meta:table_names`, and its storage claim. It leaves a `retired_leaf` marker for five minutes. The row-ID sequence, table configuration, quality records, operation receipts, and output-repair record stay. See [catalog deletion](05_redis_catalog.md#deletion-scope).

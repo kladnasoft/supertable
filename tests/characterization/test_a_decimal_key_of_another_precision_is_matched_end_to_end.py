@@ -163,7 +163,7 @@ def test_a_composite_key_of_a_whole_number_and_a_decimal(lake):
 def test_two_scales_stay_refused_and_leave_the_table_as_it_was(lake):
     _filled(lake, 38)
 
-    with pytest.raises(pl.exceptions.SchemaError):
+    with pytest.raises(ValueError, match="cannot be matched as a key"):
         lake.write(pl.DataFrame([dec("k", ["2.20"], 38, 4), pl.Series("v", ["B"])]), keys=["k"])
 
     assert lake.rows() == [(Decimal("1.10"), "a"), (Decimal("2.20"), "b"), (Decimal("3.30"), "c")]

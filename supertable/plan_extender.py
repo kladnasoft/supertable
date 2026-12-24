@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Dict, Any, Tuple
 
@@ -95,7 +96,7 @@ def _monitor_sql(query_plan_manager: QueryPlanManager) -> str:
     organization = getattr(query_plan_manager, "organization", "") or ""
     if not _monitor_sql_raw_allowed(organization):
         sql = _sql_shape(sql)
-    sql = redact_diagnostic(sql)
+    sql = redact_text(redact_diagnostic(sql), bounded=False)
     limit = _monitor_sql_max_chars()
     if limit > 0 and len(sql) > limit:
         return sql[:limit]
@@ -119,10 +120,77 @@ def _query_targets_sink_table(original_table: str) -> bool:
     return False
 
 
+#: The longest JSON text of one field of a monitoring row, in characters.
+_MAX_JSON_CHARS = 16_000
+_CUT = "…<truncated>"
+#: How a value is made shorter, one step after the other, until its JSON fits:
+#: the longest line of a text, and the most lines, entries or fields kept.
+_SHORTER = tuple((int(4000 * 0.7 ** step), int(1000 * 0.7 ** step)) for step in range(12))
+#: Then the fields of a plan's operators are left out, but for those that name
+#: and measure it and hold the operators below, and then the lowest operators.
+_KEPT_LONGEST = re.compile(r"(?i)name|timing|cardinality|latency|engine|children|truncated")
+_DEPTHS = (32, 20, 12, 8, 4, 2)
+
+
+def _shortened(value: Any, width: int, count: int, depth: int = 100, brief: bool = False) -> Any:
+    """A copy of *value* with its long texts, lists and objects cut and marked.
+
+    A text is cut line by line: a line of a Spark plan is an operator and
+    begins with its name.
+    """
+    if isinstance(value, str):
+        text = value.removesuffix(_CUT)
+        lines = text.split("\n")
+        if len(lines) <= count and all(len(line) <= width for line in lines):
+            return value
+        text = "\n".join(line if len(line) <= width else line[:width] + "…" for line in lines[:count])
+        return text.removesuffix("…") + _CUT
+    if isinstance(value, (dict, list, tuple)) and depth <= 0:
+        return _CUT
+    if isinstance(value, dict):
+        kept = [(key, item) for key, item in value.items()
+                if not brief or _KEPT_LONGEST.search(str(key))]
+        short = {key[:width] if isinstance(key, str) else key: _shortened(item, width, count, depth - 1, brief)
+                 for key, item in kept[:count]}
+        if len(short) < len(value):
+            short["truncated"] = True
+        return short
+    if isinstance(value, (list, tuple)):
+        short = [_shortened(item, width, count, depth - 1, brief) for item in value[:count]]
+        return short + [_CUT] if len(short) < len(value) else short
+    return value
+
+
 def _safe_json(obj: Any) -> str:
-    """Serialize redacted diagnostics without a raw-string fallback."""
+    """Redacted diagnostics as valid JSON of at most ``_MAX_JSON_CHARS``.
+
+    What is too long is made shorter before it is written, never the written
+    text, which would be no JSON any more. An object then says
+    ``"truncated": true``, a list ends with a mark. Without a raw-string
+    fallback.
+    """
     try:
-        return json.dumps(redact_data(obj), ensure_ascii=False)
+        value = redact_data(obj)
+        try:
+            text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            # NaN and the infinities have no JSON: their names are written.
+            value = json.loads(json.dumps(value, ensure_ascii=False), parse_constant=str)
+            text = json.dumps(value, ensure_ascii=False)
+        steps = [(*step, 100, False) for step in _SHORTER]
+        steps += [(*_SHORTER[-1], depth, True) for depth in _DEPTHS]
+        for number, step in enumerate(steps):
+            if len(text) <= _MAX_JSON_CHARS:
+                return text
+            if number % 2 and len(text) > 2 * _MAX_JSON_CHARS and step != steps[-1]:
+                continue        # far from it: two steps at once
+            value = _shortened(value, *step)
+            if isinstance(value, dict):
+                value["truncated"] = True
+            elif isinstance(value, list) and value[-1:] != [_CUT]:
+                value.append(_CUT)
+            text = json.dumps(value, ensure_ascii=False)
+        return text if len(text) <= _MAX_JSON_CHARS else json.dumps({"truncated": True})
     except Exception:  # noqa: BLE001 - never fall back to the raw value
         return "{}"
 
@@ -212,13 +280,18 @@ def extend_execution_plan(
             "source_type": getattr(query_plan_manager, "source_type", "api"),
             "recorded_at": datetime.now(timezone.utc).isoformat(),
             "table_name": getattr(query_plan_manager, "original_table", ""),
-            "sql": _monitor_sql(query_plan_manager),
             "engine": _engine_used,
             "status": status,
             "message": message,
             "result_rows": int(result_shape[0]),
             "result_columns": int(result_shape[1]),
-            # Store complex parts as JSON strings to keep row schema flat
+        }
+        # The SQL is redacted and cut to its own limit already. Store complex
+        # parts as JSON strings to keep row schema flat. Each is redacted
+        # before it is written: the redaction of a text would cut the JSON,
+        # and take its quote for the end of a secret.
+        profiles = {
+            "sql": _monitor_sql(query_plan_manager),
             "execution_timings": _safe_json(extended_plan["execution_timings"]),
             "profile_overview": _safe_json(extended_plan["profile_overview"]),
             "query_profile": _safe_json(extended_plan["query_profile"]),
@@ -228,7 +301,7 @@ def extend_execution_plan(
         return  # nothing else to do safely
 
     clean_stats = redact_data(stats)
-    stats = clean_stats if isinstance(clean_stats, dict) else {
+    stats = {**clean_stats, **profiles} if isinstance(clean_stats, dict) else {
         "status": status, "message": "<redaction failed>",
     }
 

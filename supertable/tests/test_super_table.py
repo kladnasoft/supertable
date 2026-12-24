@@ -131,6 +131,25 @@ class TestSuperTableInit:
     @patch(_P_ROLE_MGR)
     @patch(_P_REDIS_CAT)
     @patch(_P_GET_STORAGE)
+    def test_a_line_break_at_the_end_makes_no_new_lake(
+        self, mock_storage, MockCat, MockRole, MockUser,
+    ):
+        from supertable.super_table import SuperTable
+
+        MockCat.return_value.root_exists.return_value = False
+        with pytest.raises(ValueError, match="line break"):
+            SuperTable("sup\n", "org")
+        MockCat.return_value.ensure_root.assert_not_called()
+        mock_storage.return_value.makedirs.assert_not_called()
+
+        # One an older release created under the name is opened as before.
+        MockCat.return_value.root_exists.return_value = True
+        assert SuperTable("sup\n", "org").super_name == "sup\n"
+
+    @patch(_P_USER_MGR)
+    @patch(_P_ROLE_MGR)
+    @patch(_P_REDIS_CAT)
+    @patch(_P_GET_STORAGE)
     def test_slow_path_makedirs_exception_swallowed(
         self, mock_storage, MockCat, MockRole, MockUser,
     ):

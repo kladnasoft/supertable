@@ -83,6 +83,12 @@ def _extract_org(request: Request) -> str:
         return ""
 
 
+def _report_lost(event: str, status: int, error: Exception) -> None:
+    """The request goes on without its audit event, and the log says so, in
+    the words ``emit`` uses for an event it could not take."""
+    logger.error("[audit] event not recorded: %s — event: %s of an HTTP %s answer", error, event, status)
+
+
 class AuditMiddleware(BaseHTTPMiddleware):
     """Automatic audit logging for HTTP request/response pairs.
 
@@ -189,7 +195,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 server=self._server,
             )
         except Exception as e:
-            logger.debug("[audit-middleware] auth event emit failed: %s", e)
+            _report_lost("authentication/token_auth_failure", status, e)
 
     def _emit_authz_event(self, request: Request, status: int, start_ms: int) -> None:
         """Emit authorization denial event."""
@@ -222,7 +228,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 server=self._server,
             )
         except Exception as e:
-            logger.debug("[audit-middleware] authz event emit failed: %s", e)
+            _report_lost("authorization/access_denied", status, e)
 
     def _emit_error_event(self, request: Request, status: int, error_msg: str, start_ms: int) -> None:
         """Emit server error event."""
@@ -258,4 +264,4 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 server=self._server,
             )
         except Exception as e:
-            logger.debug("[audit-middleware] error event emit failed: %s", e)
+            _report_lost("system/health_check_failure", status, e)

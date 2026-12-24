@@ -39,6 +39,7 @@ from functools import lru_cache
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import polars
+import pyarrow as pa
 
 from supertable.config.defaults import logger
 from supertable.legacy_columns import SYSTEM_COLUMNS
@@ -290,10 +291,21 @@ def _greatest_of_a_footer(footer, at: int) -> Optional[Decimal]:
         told = chunk.statistics
         if told is not None and told.has_null_count and told.null_count == chunk.num_values:
             continue
-        if told is None or not told.has_min_max or not isinstance(told.max, Decimal):
+        if told is None or not told.has_min_max:
             return None
-        greatest = max(greatest, abs(told.min), abs(told.max))
+        try:
+            ends = told.min, told.max
+        except pa.ArrowNotImplementedError:
+            return None                       # an older pyarrow cannot read the bounds of a DECIMAL
+        if not isinstance(ends[1], Decimal):
+            return None
+        greatest = max(greatest, abs(ends[0]), abs(ends[1]))
     return greatest
+
+
+#: Rows of statistics up to which the kinds of leaves are counted in Python:
+#: 3,000 rows take 2.5 ms there and 7 ms in polars, 10,000 about 7 ms in both.
+_KINDS_COUNTED_HERE = 4_000
 
 
 class _Held:
@@ -337,6 +349,23 @@ class _Held:
 
     @staticmethod
     def _kinds_recorded(stats):
+        """How many files *stats* describes, and its kinds of leaves:
+        ``(column_name, physical_type, logical_type, exact_type, whether a row
+        has bounds as whole numbers)``, in no order.
+
+        Every write asks this of a frame nobody has asked yet, the statistics
+        the write before it left.  A ``group_by`` costs polars some
+        milliseconds however few the rows are, so a small frame is counted
+        here."""
+        if stats.height <= _KINDS_COUNTED_HERE:
+            nothing = [None] * stats.height
+            text = (stats.get_column(name).to_list() if name in stats.columns else nothing
+                    for name in ("physical_type", "logical_type", "exact_type"))
+            whole = stats.get_column("min_bigint").to_list() if "min_bigint" in stats.columns else nothing
+            kinds: Dict[tuple, bool] = {}
+            for leaf, bound in zip(zip(stats.get_column("column_name").to_list(), *text), whole):
+                kinds[leaf] = bound is not None or kinds.get(leaf, False)
+            return stats.get_column("file_path").n_unique(), [(*leaf, has) for leaf, has in kinds.items()]
         text = [polars.col(name) if name in stats.columns else polars.lit(None, dtype=polars.String).alias(name)
                 for name in ("physical_type", "logical_type", "exact_type")]
         whole = polars.col("min_bigint").is_not_null().any() if "min_bigint" in stats.columns else polars.lit(False)

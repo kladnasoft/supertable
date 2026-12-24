@@ -429,10 +429,12 @@ def test_a_caller_that_makes_the_roles_rows_itself_is_handed_the_views(lake, mon
 
     monkeypatch.setattr(DuckDBEngine, "_build_view_chain", without_the_list)
     role = RbacViewDef(allowed_columns=["*"], where_clause="k <= 2")
-    with pytest.raises(RuntimeError, match="Cannot establish a view over a query-owned row filter table"):
-        read(lake, "SELECT k FROM t WHERE (c IS DISTINCT FROM 5) OR (c > 6)", role)
-    # a query that holds no such comparison needs no view
-    assert keys(lake, "SELECT k FROM t WHERE c >= 5 ORDER BY k", role) == [2]
+    for query in ("SELECT k FROM t WHERE (c IS DISTINCT FROM 5) OR (c > 6)", "SELECT k FROM t WHERE c >= 5"):
+        with pytest.raises(RuntimeError, match="Cannot establish a view over a query-owned row filter table"):
+            read(lake, query, role)
+    # a role without a row filter has no such table
+    assert keys(lake, "SELECT k FROM t WHERE c >= 5 ORDER BY k",
+                RbacViewDef(allowed_columns=["*"], where_clause="")) == [2, 4]
 
 
 def test_a_roles_filter_that_is_such_a_condition(lake):

@@ -131,6 +131,21 @@ _COUNTED_MAX = 65_536
 _COUNTED_LOCK = threading.Lock()
 
 
+def may_hold_rows_without_id(snapshot: Dict[str, Any]) -> bool:
+    """Whether a file of the snapshot has rows without an id, or is not known
+    to have none. Asks the entries and what this process counted before, and
+    reads nothing."""
+    for resource in snapshot.get("resources") or []:
+        if not isinstance(resource, dict):
+            continue
+        held = resource.get(WITHOUT_ID_KEY)
+        if held is None:
+            held = _COUNTED.get(_file_of(resource))
+        if held is None or int(held):
+            return True
+    return False
+
+
 def _count_in_file(storage: Any, path: str) -> int:
     footer = storage.read_parquet_metadata(path)
     rows = 0

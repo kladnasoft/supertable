@@ -510,7 +510,7 @@ def test_b49_probe_does_not_accept_fractional_row_id_type(lake, monkeypatch):
         processing.settings, SUPERTABLE_DUCKDB_WRITE_PROBE=True,
     ))
     _write(lake, pl.DataFrame({"k": [1, 2]}))
-    with pytest.raises(pl.exceptions.SchemaError):
+    with pytest.raises(ValueError, match="cannot be matched as a key"):
         _write(lake, pl.DataFrame({"__rowid__": [1.0]}), ["__rowid__"], delete_only=True)
     assert _read(lake, "SELECT k FROM facts ORDER BY k").rows() == [(1,), (2,)]
 

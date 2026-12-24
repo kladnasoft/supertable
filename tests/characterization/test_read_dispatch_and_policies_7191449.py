@@ -181,6 +181,27 @@ def test_stream_returns_an_explanation(lake, command):
         assert rows and [row["explain_key"] for row in rows] == expected["explain_key"].to_list()
 
 
+def test_streamed_statistics_are_used_like_any_other_stream(lake):
+    """Their handle could not be used in a ``with`` statement or cancelled, as
+    the handle of a SELECT can and a stored job does."""
+    def statistics():
+        return DataReader(lake, ORG, "SHOW STATS numbers")
+
+    frame, status, message = statistics().execute(ADMIN)
+    assert status is Status.OK, message
+    with statistics().stream(ADMIN) as handle:
+        rows = [row for batch in handle.batches() for row in batch.to_pylist()]
+    assert rows == frame.to_dicts() and rows
+
+    with pytest.raises(ZeroDivisionError):
+        with statistics().stream(ADMIN):
+            1 / 0
+    handle = statistics().stream(ADMIN)
+    handle.cancel()
+    handle.cancel("deadline exceeded")
+    handle.close()
+
+
 def test_a_stream_and_buffered_read_on_one_reader_have_separate_results(lake, monkeypatch):
     ready = Event()
     meanwhile = Event()

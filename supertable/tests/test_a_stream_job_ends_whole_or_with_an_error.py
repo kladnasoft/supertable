@@ -161,7 +161,7 @@ class _SlowQuery:
             raise OSError("INTERRUPT Error: Interrupted!")
         yield pa.record_batch([[7]], schema=SCHEMA)
 
-    def cancel(self):
+    def cancel(self, failed=""):
         self._stopped.set()
 
     def close(self):
@@ -171,18 +171,17 @@ class _SlowQuery:
 @pytest.fixture
 def query(monkeypatch, storage):
     """Runs submitted jobs one at a time, on a result that takes as long as told."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    pool, took = ThreadPoolExecutor(max_workers=1), SimpleNamespace(seconds=0.0)
-    monkeypatch.setattr(runner, "_JOB_EXECUTOR", pool)
+    took = SimpleNamespace(seconds=0.0)
+    monkeypatch.setattr(runner, "_JOB_EXECUTOR", runner._JobPool(1))
     monkeypatch.setattr(runner, "get_storage", lambda: storage)
     monkeypatch.setattr(import_module("supertable.data_reader"), "DataReader", lambda **_kw: SimpleNamespace(
         stream=lambda **_kw: _SlowQuery(took.seconds)))
     runner._INFLIGHT.clear()
     runner._SHUTTING_DOWN.clear()
     yield took
+    for worker in [t for t in threading.enumerate() if t.name == "stream-job"]:
+        worker.join(5)
     runner._SHUTTING_DOWN.clear()
-    pool.shutdown(wait=True)
 
 
 def test_a_healthy_job_keeps_its_record_however_long_it_is_silent(store, storage, query, monkeypatch):
@@ -235,14 +234,40 @@ def test_a_forked_process_does_not_keep_the_jobs_of_its_parent(store, storage, q
 def test_a_shutdown_fails_its_jobs_for_nobody_cancelled_them(store, storage, query):
     query.seconds = 30.0
     running, queued = (runner.submit_and_run(ORG, "lake", "SELECT 1", "reader", store=store) for _ in range(2))
-    while store.get(ORG, running.job_id).state != JobState.RUNNING or not runner._INFLIGHT[running.job_id].get("stop"):
+    while store.get(ORG, running.job_id).state != JobState.RUNNING or not runner._INFLIGHT[running.job_id].get("handle"):
         time.sleep(0.01)
 
     runner.shutdown(timeout=5)
+    late = runner.submit_and_run(ORG, "lake", "SELECT 1", "reader", store=store)
 
-    for rec in (running, queued):
+    for rec in (running, queued, late):
         rows, error = _read(store, storage, rec)
         assert rows == [] and str(error).endswith("failed: process is shutting down")
+
+
+@pytest.mark.parametrize("stopped_by", ["deadline", "cancel"])
+def test_a_job_is_stopped_under_a_fetch_also_after_redis_did_not_answer(store, storage, query, monkeypatch, stopped_by):
+    """One error of Redis ended the thread that watches a job: from then on
+    neither its deadline nor a cancellation reached a fetch under way."""
+    asked, is_cancelled = [], store.is_cancelled
+
+    def once_away(*args):
+        asked.append(args)
+        if len(asked) == 1:
+            raise ConnectionError("Redis is away")
+        return is_cancelled(*args)
+
+    monkeypatch.setattr(store, "is_cancelled", once_away)
+    query.seconds = 8.0
+    rec = store.create(ORG, "lake", "SELECT 1", "reader", deadline_sec=2 if stopped_by == "deadline" else 0)
+    if stopped_by == "cancel":
+        store.cancel(ORG, rec.job_id)
+    began = time.time()
+    runner.run_job(rec, store, storage)
+
+    assert time.time() - began < 6, "the fetch was not interrupted"
+    assert (rec.state, rec.error) == ((JobState.EXPIRED, "deadline exceeded") if stopped_by == "deadline"
+                                      else (JobState.CANCELLED, "cancelled by request"))
 
 
 def test_a_deleted_job_leaves_no_key(store, storage):

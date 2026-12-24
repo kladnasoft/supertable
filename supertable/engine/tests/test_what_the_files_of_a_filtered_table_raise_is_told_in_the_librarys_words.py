@@ -122,6 +122,21 @@ def test_a_conversion_failure_while_draining_a_stream_is_not_a_file_failure():
     assert duck._told_of_files(failure, None, None) is failure
 
 
+@pytest.mark.parametrize("text", [
+    "Invalid Error: Prefetch registered for bytes outside file: {}, attempted range: [4, 260), file size: 3",
+    "Invalid Input Error: File '{}' too small to be a Parquet file",
+    "Invalid Input Error: Footer length error in file '{}'",
+    "Invalid Input Error: Failed to read Parquet file \"{}\": row group does not have enough columns",
+    "Invalid Input Error: Invalid string encoding found in Parquet file \"{}\": value \"\\xFF\" is not valid UTF8!",
+])
+def test_a_file_that_was_replaced_under_a_stream_is_not_named(text):
+    """Seen of the first: a shorter file in the place of one a read had begun."""
+    for path in (PATH, "s3://lake/acme/tables/facts/data/part-0001.parquet"):
+        told = duck._told_of_files(OSError(text.format(path)), None, None)
+        assert type(told) is OSError
+        assert str(told) == "Could not read the data files. Check that the table is still available."
+
+
 @pytest.mark.parametrize("kind", [TimeoutError, ConnectionError])
 def test_an_errno_message_may_contain_a_slash_without_naming_a_file(kind):
     failure = kind("[Errno 110] socket read/write timed out")

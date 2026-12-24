@@ -318,6 +318,26 @@ def test_close_from_another_thread_ends_the_fetch_in_flight(blocked_handle):
     assert tsocket.handle is None, "the socket must still be closed"
 
 
+@pytest.mark.parametrize("stop, known", [
+    (lambda handle: handle.cancel(), (None, True)),
+    (lambda handle: handle.close(), (None, True)),
+    (lambda handle: handle.cancel("it took too long"), ("it took too long", False)),
+    (lambda handle: None, ("Spark fetch timed out after 0.2s", False)),
+])
+def test_a_read_that_is_stopped_on_request_has_not_failed(blocked_handle, stop, known):
+    handle, cur, _con, _tsocket = blocked_handle
+    seen = []
+    handle.on_close = lambda _rows, _cols: seen.append((handle.error, handle.cancelled))
+    handle._fetch_timeout = 0.2 if known[0] and "timed out" in known[0] else 30
+    reader, _outcome = _drain_in_thread(handle)
+    assert cur.waiting.wait(2)
+
+    stop(handle)
+    reader.join(2)
+
+    assert not reader.is_alive() and seen == [known]
+
+
 def test_a_closed_handle_fetches_nothing():
     handle, cur, _ = _handle()
     handle.close()
@@ -381,6 +401,7 @@ def test_a_stream_job_its_watcher_stops_is_cancelled_or_expired(
     job.join(5)
     assert not job.is_alive(), "the job never stopped"
     assert (rec.state, rec.error) == ends
+    assert (handle.error, handle.cancelled) == ((None, True) if cancelled else (ends[1], False))
 
 
 def test_cancel_before_reading_fetches_nothing():
@@ -415,6 +436,18 @@ def test_rows_streamed_and_on_close_feed_monitoring():
     list(handle.batches())
     assert handle.rows_streamed == len(ROWS)
     assert seen == [(len(ROWS), 3)]
+
+
+def test_a_fetch_that_fails_is_known_when_the_stream_is_recorded():
+    handle, cur, _ = _handle(batch_rows=2)
+    seen = []
+    handle.on_close = lambda rows, cols: seen.append((rows, handle.error))
+    batches = handle.batches()
+    next(batches)
+    cur.fetchmany = lambda _size: (_ for _ in ()).throw(RuntimeError("the server is gone"))
+    with pytest.raises(RuntimeError, match="the server is gone"):
+        next(batches)
+    assert seen == [(2, "the server is gone")]
 
 
 def test_empty_result_closes_cleanly():

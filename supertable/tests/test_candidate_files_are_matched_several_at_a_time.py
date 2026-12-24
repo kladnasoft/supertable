@@ -161,7 +161,8 @@ def both(df, files, keys, cache=None, read_columns=None):
     now, now_counts, now_timings = _outcome(identify_deleted_rowids, df, files, keys, **kwargs)
 
     if isinstance(was, type):
-        assert now is was, f"old raised {was.__name__}, new gave {now!r}"
+        # The join's own error, which says now which key column it is about.
+        assert isinstance(now, type) and issubclass(now, was), f"old raised {was.__name__}, new gave {now!r}"
         return was, was_counts, now_counts
 
     assert not isinstance(now, type), f"new raised {now.__name__}, old gave {was.shape}"

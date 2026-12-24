@@ -8,12 +8,14 @@ token, or with Redis away, no logger was made at all.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +31,8 @@ from supertable.audit.chain import (
 )
 from supertable.audit.events import INSTANCE_ID, AuditEvent
 from supertable.audit.logger import AuditConfig, AuditDeliveryError, AuditLogger
+from supertable.audit.writer_parquet import ParquetAuditWriter
+from supertable.storage.local_storage import LocalStorage
 
 logger_module = sys.modules["supertable.audit.logger"]
 
@@ -233,6 +237,236 @@ def test_a_new_chain_has_a_head_of_its_own_on_a_host_with_a_long_name(archive, r
 
     assert archive.events[0]["instance_id"] != name
     assert redis_client.hget(head, "head") == "a" * 64
+
+
+# --------------------------------------------------------------------------- #
+# One event that cannot be stored, among others of its batch
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("time_of_it", [
+    "2026-12-24T10:00:00Z", float("nan"), float("inf"), 2**63, datetime(2026, 12, 24),
+])
+def test_an_event_whose_time_is_no_number_is_refused_alone(archive, redis_client, time_of_it):
+    """The batch is hashed and stored as one, so the others were lost with it."""
+    logger = AuditLogger("acme", AuditConfig(enabled=True, hash_chain=True))
+    archive.gate.clear()
+    logger.emit(_event(0))
+    assert archive.writing.wait(5)  # The worker is busy: the next ones are one batch.
+    logger.emit(_event(1))
+
+    with pytest.raises(AuditDeliveryError, match="cannot be stored.*odd of acme was not accepted"):
+        logger.emit(AuditEvent(event_id="odd", timestamp_ms=time_of_it, organization="acme"))
+
+    logger.emit(_event(2))
+    archive.gate.set()
+    with pytest.raises(AuditDeliveryError, match="cannot be stored"):
+        logger.stop()
+    assert _in_stream(redis_client) == archive.ids() == ["acme-00000", "acme-00001", "acme-00002"]
+    assert logger.stats["total_dropped"] == 1
+
+
+@pytest.mark.parametrize("reason", ["\ud800 caf\u00e9", ValueError("\ud800 caf\u00e9")])
+def test_half_a_character_is_stored_as_its_escape(redis_client, switched_on, monkeypatch, tmp_path, reason):
+    """JSON may hold one, and the text of an error may repeat it. No sink takes
+    it, and the whole batch was lost, in both."""
+    store = LocalStorage(root=str(tmp_path))
+    monkeypatch.setattr("supertable.storage.storage_factory.get_storage", lambda *_args: store)
+
+    for index in range(3):
+        audit.emit(category="system", action="service_start", organization="acme", resource_id=str(index))
+    audit.emit(
+        category="system", action="service_start", organization="acme", resource_id="odd",
+        reason=reason, detail={"sent": "\ud800"},
+    )
+    assert audit.shutdown_all() == {}
+
+    today = datetime.now(timezone.utc)
+    batches = ParquetAuditWriter(store).read_batch_events("acme", today.year, today.month, today.day)
+    archived = {event["resource_id"]: event for batch in batches for event in batch["events"]}
+    streamed = {fields["resource_id"]: fields for _id, fields in redis_client.xrange(RK.audit_stream("acme"))}
+    assert sorted(archived) == sorted(streamed) == ["0", "1", "2", "odd"]
+    for event in (archived["odd"], streamed["odd"]):
+        assert event["reason"] == "\\ud800 caf\u00e9" and json.loads(event["detail"]) == {"sent": "\ud800"}
+    assert _breaks_of_the_chains([batch["events"] for batch in batches]) == []
+
+
+class _TwoParts(Exception):
+    """Cannot be copied: its arguments are not the ones it was made with."""
+
+    def __init__(self, code, text):
+        super().__init__(f"{code}: {text}")
+
+
+LOCK = threading.Lock()  # cannot be copied either
+
+
+@pytest.mark.parametrize("odd, stored", [
+    ({"reason": _TwoParts(5, "broken")}, {"reason": "5: broken"}),
+    ({"detail": ["a", LOCK]}, {"detail": f"['a', {LOCK}]"}),
+    ({"event_id": ""}, {}), ({"event_id": None}, {}),
+    ({"timestamp_ms": 1_700_000_000_000.7}, {"timestamp_ms": 1_700_000_000_000}),
+])
+def test_an_event_with_an_odd_value_is_stored_and_takes_no_other_with_it(archive, redis_client, odd, stored):
+    """The batch is copied, and Redis takes no event without an ID."""
+    logger = AuditLogger("acme", AuditConfig(enabled=True, hash_chain=True))
+    archive.gate.clear()
+    logger.emit(_event(0))
+    assert archive.writing.wait(5)  # The worker is busy: the next ones are one batch.
+    logger.emit(_event(1))
+    logger.emit(AuditEvent(**{"event_id": "odd", "organization": "acme", "server": "odd", **odd}))
+    logger.emit(_event(2))
+    archive.gate.set()
+    logger.stop()
+
+    streamed = [fields for _id, fields in redis_client.xrange(RK.audit_stream("acme"))]
+    archived = [event for batch in archive.batches for event in batch]
+    assert len(streamed) == len(archived) == 4
+    for event in streamed + archived:
+        if event["server"] == "odd":
+            assert event["event_id"] and {name: str(event[name]) for name in stored} == {
+                name: str(value) for name, value in stored.items()}
+
+
+def test_an_ordinary_event_is_handed_on_as_it_is():
+    event = AuditEvent(resource_id="caf\u00e9", reason=None)
+    assert logger_module._storable(event) is event
+
+
+# --------------------------------------------------------------------------- #
+# What flush() and stop() report
+# --------------------------------------------------------------------------- #
+
+def _logger_without(sink, monkeypatch):
+    """A logger whose Redis or archive refuses while ``failing[0]`` is true."""
+    monkeypatch.setattr(AuditLogger, "_RETRY_PAUSES_S", (0.0, 0.0))
+    logger = AuditLogger("acme", AuditConfig(enabled=True, hash_chain=False))
+    failing = [False]
+    write = sink.write_batch
+
+    def write_batch(*args, **kwargs):
+        if failing[0]:
+            raise OSError(failing[0])
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(sink, "write_batch", write_batch)
+    return logger, failing
+
+
+def test_flush_reports_a_failure_once_and_stop_reports_all(archive, redis_client, monkeypatch):
+    """Every flush after the first failure raised, also when all was delivered."""
+    logger, failing = _logger_without(archive, monkeypatch)
+    failing[0] = "first outage"
+    logger.emit(_event(1))
+    with pytest.raises(AuditDeliveryError, match="first outage"):
+        logger.flush(timeout_s=5)
+
+    failing[0] = False
+    logger.emit(_event(2))
+    logger.flush(timeout_s=5)
+
+    failing[0] = "second outage"
+    logger.emit(_event(3))
+    with pytest.raises(AuditDeliveryError, match="second outage") as failure:
+        logger.flush(timeout_s=5)
+    assert "first outage" not in str(failure.value)
+
+    for _ in range(2):
+        with pytest.raises(AuditDeliveryError, match="first outage.*second outage"):
+            logger.stop()
+    assert archive.ids() == ["acme-00002"]
+
+
+def test_flush_reports_new_failures_after_more_than_it_keeps(archive, redis_client, monkeypatch):
+    """The list of failures is cut at 16 entries."""
+    logger, failing = _logger_without(archive, monkeypatch)
+    for index in range(20):
+        failing[0] = f"outage {index}."
+        with pytest.raises(AuditDeliveryError):
+            logger._write_batch([_event(index)])  # without the pauses of the worker
+        with pytest.raises(AuditDeliveryError, match=f"failed: Parquet: OSError: outage {index}[.]$"):
+            logger.flush(timeout_s=5)
+    logger.flush(timeout_s=5)
+
+    with pytest.raises(AuditDeliveryError) as failure:
+        logger.stop()
+    assert str(failure.value).count("outage") == 16
+
+
+def test_two_threads_that_wait_for_a_batch_both_hear_that_it_failed(archive, redis_client, monkeypatch):
+    logger, failing = _logger_without(archive, monkeypatch)
+    failing[0] = "outage"
+    heard, hold = [], threading.Event()
+    real = logger._deliver_batch
+    monkeypatch.setattr(logger, "_deliver_batch", lambda events: (hold.wait(10), real(events)))
+    logger.emit(_event(1))
+
+    def flush():
+        try:
+            logger.flush(timeout_s=5)
+        except AuditDeliveryError as error:
+            heard.append(str(error))
+
+    threads = [threading.Thread(target=flush) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    until = time.monotonic() + 10
+    while len(logger._completion._waiters) < 2 and time.monotonic() < until:
+        time.sleep(0.005)
+    hold.set()
+    for thread in threads:
+        thread.join(10)
+
+    assert len(heard) == 2 and all("outage" in text for text in heard)
+    with pytest.raises(AuditDeliveryError):
+        logger.stop()
+
+
+def test_shutdown_names_a_failure_that_a_flush_has_reported(archive, redis_client, switched_on, monkeypatch):
+    logger, failing = _logger_without(archive, monkeypatch)
+    logger_module._LOGGERS["acme"] = logger
+    failing[0] = "outage"
+    logger.emit(_event(1))
+    with pytest.raises(AuditDeliveryError):
+        logger.flush(timeout_s=5)
+
+    assert "outage" in audit.shutdown_all()["acme"]
+
+
+# --------------------------------------------------------------------------- #
+# The alert webhook
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("answer", [503, OSError("no route to https://hooks.example.com/T0/token-of-it")])
+def test_a_failed_alert_does_not_write_the_webhooks_path_into_the_log(
+    archive, redis_client, monkeypatch, caplog, answer,
+):
+    httpx = pytest.importorskip("httpx")
+
+    class Client:
+        def __init__(self, **_options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_error):
+            return False
+
+        def post(self, _url, **_request):
+            if isinstance(answer, Exception):
+                raise answer
+            return SimpleNamespace(status_code=answer)
+
+    monkeypatch.setattr(httpx, "Client", Client)
+    monkeypatch.setattr(logger_module, "_WEBHOOK_EXECUTOR", SimpleNamespace(submit=lambda send: send()))
+    url = "https://hooks.example.com/T0/token-of-it"
+    logger = AuditLogger("acme", AuditConfig(enabled=True, alert_webhook=url))
+    with caplog.at_level("WARNING"):
+        logger.emit(AuditEvent(event_id="1", severity="critical", organization="acme"))
+        logger.stop()
+
+    assert "[audit-webhook] POST https://hooks.example.com " in caplog.text
+    assert "token-of-it" not in caplog.text + repr(logger._config)
 
 
 def test_an_event_that_is_refused_is_logged(monkeypatch, caplog):

@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-KSPUL--1.2-blue)
-![Version](https://img.shields.io/badge/version-3.5.9-brightgreen)
+![Version](https://img.shields.io/badge/version-4.0.0-brightgreen)
 
 **SuperTable — versioned data lake library for SQL analytics.**
 
@@ -20,7 +20,8 @@ pip install "supertable[s3]"          # AWS S3
 pip install "supertable[minio]"       # MinIO
 pip install "supertable[azure]"       # Azure Blob
 pip install "supertable[gcp]"         # Google Cloud Storage
-pip install "supertable[all]"         # everything
+pip install "supertable[all]"         # every storage backend
+pip install "supertable[demo]"        # the webshop demo
 ```
 
 Requirements: Python 3.10+, a reachable Redis 6+, and a configured storage
@@ -70,12 +71,20 @@ publishing a new version.
 ## Quick example
 
 ```python
+import datetime
+
+import pyarrow as pa
 from supertable import SuperTable, DataWriter, DataReader, engine
 
 # Bootstrap catalogue + storage
 SuperTable(super_name="example", organization="my-org")
 
 # Write
+arrow_table = pa.table({
+    "day": [datetime.date(2024, 1, 1), datetime.date(2024, 1, 2)],
+    "client": ["a", "b"],
+    "value": [10.0, 20.0],
+})
 dw = DataWriter(super_name="example", organization="my-org")
 columns, rows, inserted, deleted = dw.write(
     role_name="superadmin",
@@ -115,7 +124,7 @@ supertable-demo-webshop-topup       # continuous incremental refresh
 supertable-demo-medcenter-run
 ```
 
-Both demos are also runnable as module steps. Examples:
+The steps of the demos can also be run as modules. Examples:
 
 ```bash
 python -m supertable.demo.quickstart.s01_01_01_create_super_table
@@ -137,7 +146,8 @@ script index.
 - **Spark SQL via Thrift** — byte-estimate and cluster-eligibility routing to
   registered clusters, with correctness-driven fallback to DuckDB
 - **RBAC** — role types (superadmin, admin, writer, reader, meta) with
-  row-level and column-level security enforced through view chains
+  row-level and column-level security applied to each table before the
+  caller's SQL sees it
 - **Audit logging** — optional per-instance SHA-256 batch chaining with Redis
   Streams and independent best-effort Parquet delivery
 - **Monitoring** — `MonitoringWriter` pushes read/write/metric payloads to
@@ -172,6 +182,9 @@ See [docs/00_index.md](docs/00_index.md) for the full table of contents.
 | 13 | [Table Mirroring](docs/13_mirroring.md) | Delta Lake, Iceberg, Parquet export |
 | 14 | [Monitoring](docs/14_monitoring.md) | Metrics writer, structured logging |
 | 15 | [Python SDK](docs/15_python_sdk.md) | Core classes, demos, example index |
+| 16 | [Redis Key Layout](docs/16_redis_layout.md) | Key names, data types and key builders |
+| 17 | [Upgrading Mixed-Version Lakes](docs/17_releases_of_two_ages.md) | Upgrade order, older file formats, recovery of a write |
+| 18 | [Release 4.0.0](docs/18_release_4.0.0.md) | What changed since 3.5.8, and the measured speed |
 
 ---
 

@@ -24,7 +24,9 @@ Fields
 Audit-of-the-audit
 ------------------
 Every change to this config emits a CONFIG_CHANGE audit event so that
-turning audit OFF is itself recorded — DORA Art. 6 / SOC 2 CC8.1.
+turning audit OFF is itself recorded — DORA Art. 6 / SOC 2 CC8.1. The event
+goes to the logger the organization had before the change, or, where audit was
+off, to the one it has after it.
 
 Compliance: DORA Art. 6 (information security), SOC 2 CC8.1 (change mgmt).
 """
@@ -169,6 +171,19 @@ def set_audit_config(
             continue
         mapping[field] = "true" if bool(val) else "false"
 
+    # Asked for before the change: after it, a change that switches the audit
+    # log off would find no logger to record itself in. The kept configuration
+    # is dropped first, for another process may have changed it since.
+    from supertable.audit.logger import (
+        AuditLoggerStopped, NullAuditLogger, get_audit_logger, invalidate_audit_config_cache,
+    )
+    try:
+        invalidate_audit_config_cache(org)
+        audit_logger = get_audit_logger(org)
+    except Exception as e:  # must not hold up the change itself
+        logger.error("[audit-admin] no audit logger for %s: %s", org, e)
+        audit_logger = NullAuditLogger()
+
     now_ms = int(time.time() * 1000)
     mapping["updated_ms"] = str(now_ms)
     if updated_by:
@@ -186,10 +201,10 @@ def set_audit_config(
     # Use a try/except so a misconfigured audit subsystem cannot block the
     # config write that just succeeded.
     try:
-        from supertable.audit import emit, EventCategory, Actions, Severity, make_detail
+        from supertable.audit import AuditEvent, EventCategory, Actions, Severity, make_detail
         # Build a detail string showing only the fields that were touched.
         touched = {k: v for k, v in incoming.items() if v is not None}
-        emit(
+        event = AuditEvent(
             category=EventCategory.CONFIG_CHANGE,
             action=getattr(Actions, "CONFIG_UPDATE", "config.update"),
             organization=org,
@@ -200,7 +215,20 @@ def set_audit_config(
             detail=make_detail(**{k: ("true" if bool(v) else "false") for k, v in touched.items()}),
             severity=Severity.WARNING,
         )
-    except Exception as e:  # pragma: no cover — non-fatal
-        logger.debug("[audit-admin] config-change audit emit failed: %s", e)
+        recorded, stopped = False, None
+        try:
+            audit_logger.emit(event)
+            recorded = not isinstance(audit_logger, NullAuditLogger)
+        except AuditLoggerStopped as e:
+            stopped = e  # by the eviction from the logger cache, or another change
+        finally:
+            invalidate_audit_config_cache(org)
+        if not recorded:
+            audit_logger = get_audit_logger(org)  # the change may have switched it on
+            if stopped and isinstance(audit_logger, NullAuditLogger):
+                raise stopped
+            audit_logger.emit(event)
+    except Exception as e:  # non-fatal
+        logger.error("[audit-admin] the change for %s is not in the audit log: %s", org, e)
 
     return new_cfg

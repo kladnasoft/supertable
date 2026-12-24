@@ -143,7 +143,7 @@ def test_a_key_the_join_refuses_is_refused_wherever_the_other_key_lies(lake, k, 
     if not met_before:
         forget()
 
-    with pytest.raises(pl.exceptions.SchemaError):
+    with pytest.raises(ValueError, match="cannot be matched as a key"):
         lake.write(pl.DataFrame({"k": [k], "g": ["text"], "tag": ["n"]}), keys=["k", "g"])
         # k = 50, the join, in the process that wrote the file: (3, 1, 1, 0)
 

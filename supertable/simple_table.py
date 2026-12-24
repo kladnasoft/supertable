@@ -470,6 +470,11 @@ class SimpleTable:
             self.to_be_created = True
             return
 
+        # As for a table a write creates (``DataWriter.validation``): the key
+        # patterns let one line break at the end through.
+        if simple_name.endswith("\n"):
+            raise ValueError(f"Invalid table name: {simple_name!r}. It ends with a line break.")
+
         self.init_simple_table()
 
     def _snapshot_of_no_files(self) -> Dict[str, Any]:

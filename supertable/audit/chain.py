@@ -183,14 +183,30 @@ class MerkleProof:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MerkleProof":
-        return cls(
-            date=d.get("date", ""),
-            instances=d.get("instances", {}),
-            merkle_root=d.get("merkle_root", ""),
-            total_events=int(d.get("total_events", 0)),
-            created_ms=int(d.get("created_ms", 0)),
-            signature=str(d.get("signature", "")),
-        )
+        """The proof that :meth:`to_dict` made; ValueError for anything else.
+
+        Whoever can write to the archive can put anything in its place, and
+        what cannot be verified then must not look like an outage.
+        """
+        try:
+            proof = cls(
+                date=d.get("date", ""),
+                instances=d.get("instances", {}),
+                merkle_root=d.get("merkle_root", ""),
+                total_events=int(d.get("total_events", 0)),
+                created_ms=int(d.get("created_ms", 0)),
+                signature=str(d.get("signature", "")),
+            )
+            heads = [record["head"] for record in proof.instances.values()]
+            # Its root and signature are made of this text.
+            json.dumps(proof.to_dict(), allow_nan=False, ensure_ascii=False).encode("utf-8")
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as e:
+            raise ValueError(f"{type(e).__name__}: {e}") from e
+        if not all(isinstance(text, str) for text in (proof.date, proof.merkle_root, *heads)):
+            raise ValueError("its date, root and heads must be text")
+        if proof.created_ms < 0 or not proof.signature.isascii():
+            raise ValueError("its time or its signature cannot be one")
+        return proof
 
 
 def _proof_signature(proof: MerkleProof, key: str) -> str:

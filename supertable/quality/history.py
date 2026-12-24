@@ -228,7 +228,7 @@ def write_history_via_sql(
     is available even without Parquet writes. AgenticBI can still
     query this via MCP tools.
 
-    Key: supertable:{org}:{sup}:dq:history  (Redis LIST, newest first)
+    Key: ``redis_keys.quality_doc(org, sup, "history")``  (Redis LIST, newest first)
 
     Returns True on success, False on failure. Never raises.
     """

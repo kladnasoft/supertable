@@ -228,7 +228,13 @@ class Executor:
         def timer_capture(evt: str):
             timer.capture_and_reset_timing(evt)
 
-        used = "duckdb"
+        # Noted before the engine runs, so that a read that fails says which one
+        # it failed on, and changed when DuckDB is asked instead of Spark: one
+        # entry, the last engine tried.
+        tried = {"ENGINE": "spark_sql" if chosen == Engine.SPARK_SQL else "duckdb"}
+        if plan_stats is not None:
+            plan_stats.add_stat(tried)
+
         if chosen == Engine.SPARK_SQL:
             rows = int(batch_rows or settings.SUPERTABLE_STREAM_BATCH_ROWS)
             try:
@@ -241,10 +247,10 @@ class Executor:
                     force=(engine == Engine.SPARK_SQL),
                     stream_batch_rows=rows,
                 )
-                used = "spark_sql"
             except Exception as error:
                 if not self._duckdb_answers_instead(error, engine):
                     raise
+                tried["ENGINE"] = "duckdb"
                 handle = self.duck_exec.stream(
                     reflection=reflection, parser=parser, query_manager=query_manager,
                     timer_capture=timer_capture, log_prefix=log_prefix,
@@ -265,10 +271,6 @@ class Executor:
                 expose_rowid=expose_rowid,
             )
 
-        # Record only after the selected executor has produced a valid handle;
-        # a late type fallback must report the engine that actually served it.
-        if plan_stats is not None:
-            plan_stats.add_stat({"ENGINE": used})
         return handle
 
     def execute(
@@ -295,6 +297,12 @@ class Executor:
         def timer_capture(evt: str):
             timer.capture_and_reset_timing(evt)
 
+        if chosen not in (Engine.DUCKDB, Engine.SPARK_SQL):
+            raise ValueError(f"Unsupported engine: {engine}")
+        # One entry, the last engine tried, as in stream().
+        tried = {"ENGINE": "spark_sql" if chosen == Engine.SPARK_SQL else "duckdb"}
+        plan_stats.add_stat(tried)
+
         # Buffering is now just a consumer that keeps every batch. There is
         # one read implementation, so a buffered result and a streamed result
         # cannot drift — they are produced by the same code with the same view
@@ -311,9 +319,8 @@ class Executor:
                 explain_options=explain_options,
             )
             df = materialize(handle)
-            used = "duckdb"
 
-        elif chosen == Engine.SPARK_SQL:
+        else:
             try:
                 handle = self._get_spark().execute(
                     reflection=reflection,
@@ -325,20 +332,15 @@ class Executor:
                     stream_batch_rows=settings.SUPERTABLE_STREAM_BATCH_ROWS,
                 )
                 df = materialize(handle)
-                used = "spark_sql"
             except Exception as error:
                 if not self._duckdb_answers_instead(error, engine):
                     raise
+                tried["ENGINE"] = "duckdb"
                 handle = self.duck_exec.stream(
                     reflection=reflection, parser=parser, query_manager=query_manager,
                     timer_capture=timer_capture, log_prefix=log_prefix,
                     engine_config=duck_cfg, explain=explain, explain_options=explain_options,
                 )
                 df = materialize(handle)
-                used = "duckdb"
 
-        else:
-            raise ValueError(f"Unsupported engine: {engine}")
-
-        plan_stats.add_stat({"ENGINE": used})
-        return df, used
+        return df, tried["ENGINE"]

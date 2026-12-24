@@ -282,6 +282,7 @@ class _SlowHandle:
 
     def __init__(self, quick, last=False):
         self._quick, self._last, self.cancelled = quick, last, threading.Event()
+        self.stopped_for = []
 
     def batches(self):
         for n in range(self._quick):
@@ -290,7 +291,8 @@ class _SlowHandle:
             assert self.cancelled.wait(10), "nobody stopped the fetch"
             raise OSError("INTERRUPT Error: Interrupted!")
 
-    def cancel(self):
+    def cancel(self, failed=""):
+        self.stopped_for.append(failed)
         self.cancelled.set()
 
     def close(self):
@@ -298,12 +300,14 @@ class _SlowHandle:
 
 
 def test_a_fetch_the_deadline_overtakes_is_stopped_and_the_page_is_an_error():
-    stream = S.ODataStream(_SlowHandle(2), deadline=time.monotonic() + 0.2, max_total_rows=5)
+    handle = _SlowHandle(2)
+    stream = S.ODataStream(handle, deadline=time.monotonic() + 0.2, max_total_rows=5)
     rows = []
     with pytest.raises(TimeoutError, match="not complete, 2 rows"):
         for batch in stream:
             rows += batch.to_pylist()
     assert len(rows) == 2 and stream.stopped_by == "deadline"
+    assert "timeout_sec" in handle.stopped_for[0], "monitoring would have the read as cancelled"
 
 
 def test_a_page_read_slowly_past_its_deadline_is_an_error():

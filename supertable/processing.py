@@ -2991,9 +2991,13 @@ def filter_stale_incoming_rows(
         with p.span("newer_than.join_filter"):
             # A key column that is of no type on one side is given the other's.
             typed, existing_max = _untyped_keys_typed(numbered, existing_max, overwrite_columns)
-            joined = typed.join(
-                existing_max, on=overwrite_columns, how="inner", nulls_equal=True
-            )
+            try:
+                joined = typed.join(
+                    existing_max, on=overwrite_columns, how="inner", nulls_equal=True
+                )
+            except polars.exceptions.SchemaError as refused:
+                _name_the_key_refused(refused, existing_max, numbered, overwrite_columns)
+                raise
         if joined.height:
             matched.append(joined)
         for shown, keys in _read_equivalent_keys(existing_max, numbered, overwrite_columns):
@@ -3860,6 +3864,27 @@ def _the_join_takes(file_type, incoming_type) -> bool:
     return answer
 
 
+class KeyOfAnotherType(polars.exceptions.SchemaError):
+    """The join refused a key column: a file holds it as *held* and the
+    incoming rows as *own*.  *position* is its place among the key columns
+    (a column can have another name while it is compared).  The writer says it
+    in the words of a refusal (``DataWriter.write``)."""
+
+    def __init__(self, words: str, position: int, held, own):
+        super().__init__(words)
+        self.position, self.held, self.own = position, held, own
+
+
+def _name_the_key_refused(refused: Exception, existing, incoming, on: List[str]) -> None:
+    """Raise ``KeyOfAnotherType`` for the join's error *refused*, with the
+    first column of *on* whose types in the files' rows *existing* and in the
+    *incoming* ones the join does not take.  Returns where there is none."""
+    for position, name in enumerate(on):
+        held, own = existing.schema.get(name), incoming.schema.get(name)
+        if held is not None and own is not None and not _the_join_takes(held, own):
+            raise KeyOfAnotherType(str(refused), position, held, own) from refused
+
+
 _WHOLE_BY_WIDTH = {
     (8, True): polars.Int8, (16, True): polars.Int16, (32, True): polars.Int32, (64, True): polars.Int64,
     (8, False): polars.UInt8, (16, False): polars.UInt16, (32, False): polars.UInt32, (64, False): polars.UInt64,
@@ -4023,6 +4048,15 @@ def _matching_key_rows(existing, incoming, on):
     """Match original row identities by exact and read-equivalent keys."""
     if type(existing) is not polars.DataFrame:
         return existing.join(incoming, on=on, how="semi", nulls_equal=True)
+    try:
+        return _key_rows_matched(existing, incoming, on)
+    except polars.exceptions.SchemaError as refused:
+        _name_the_key_refused(refused, existing, incoming, on)
+        raise
+
+
+def _key_rows_matched(existing, incoming, on):
+    """``_matching_key_rows`` of a polars frame."""
     alternatives = _read_equivalent_keys(existing, incoming, on)
     first = next(alternatives, None)
     if first is None:
@@ -9093,10 +9127,12 @@ def columns_of_several_types(
     # The last writer's schema may describe a file since deleted.
     if not file_keys or (len(file_keys) == 1 and not include_floats):
         return ()
-    if len(file_keys) == 1:
-        decimal_metadata = None
+    # What a single file is planned for is a time of day alone
+    # (``_layouts_with_a_time_to_show``).  One the statistics do not describe
+    # is left to the caller.
+    alone = len(file_keys) == 1
     if stored_stats_df is None or stored_stats_df.height == 0:
-        if decimal_metadata is not None:
+        if decimal_metadata is not None and not alone:
             decimal_metadata.update(dict.fromkeys(file_keys))
         return None
     try:
@@ -9113,16 +9149,19 @@ def columns_of_several_types(
             # Only heterogeneous decimal schemas and old or unrecorded
             # schemas (their decimals and timestamps) need a plan. Exact
             # current metadata requires no footer.
-            has_decimal, needs_footer, mixed = stats_derived(
+            has_decimal, needs_footer, mixed, with_a_time = stats_derived(
                 stored_stats_df, ("decimal scan types",),
-                lambda: (*_decimal_kinds(kinds), _types_read_file_by_file(kinds)),
+                lambda: (*_decimal_kinds(kinds), _types_read_file_by_file(kinds),
+                         _layouts_with_a_time_to_show(kinds)),
             )
+            if alone:
+                has_decimal = needs_footer = frozenset()
             mixed = mixed and len(in_turn) > 1 and _types_read_file_by_file(
                 [kinds[n] for n in in_turn if n is not None])
             # What a file holds that no statistics describe is known when its
             # footer is read: until then it can be another type.
-            mixed = mixed or None in met
-            if (met & needs_footer or mixed
+            mixed = mixed or None in met and not alone
+            if (met & needs_footer or mixed or met & with_a_time
                     or (len(in_turn) > 1 and met & has_decimal)):
                 noted = (_kinds_with_notes(stored_stats_df, kinds, met - {None})
                          if mixed or met & needs_footer else kinds)
@@ -9150,7 +9189,7 @@ def columns_of_several_types(
         # (``stats_derived``) is few, and costs more to make again.
         return _columns_of_several_types(kinds, in_turn, floats)
     except Exception:
-        if decimal_metadata is not None:
+        if decimal_metadata is not None and not alone:
             decimal_metadata.update(dict.fromkeys(file_keys))
         return None                      # a file the statistics do not describe
 
@@ -9169,6 +9208,23 @@ def _decimal_kinds(kinds) -> Tuple[Set[int], Set[int]]:
                               or logical == "TIMESTAMP" and name != "__timestamp__"):
                 needs_footer.add(number)
     return has_decimal, needs_footer
+
+
+def is_time_marked_utc(exact: str) -> bool:
+    """Whether the exact type of a leaf is that of a time of day marked as one
+    in UTC (``isAdjustedToUTC``).  A Parquet file has no offset for a time of
+    day, and some writers set the mark on every one (pyarrow 18 does, 23 does
+    not unless it is told to)."""
+    return ",utc" in exact.partition(_EXACT_TYPE_IN)[0].partition(" TIME(")[2]
+
+
+def _layouts_with_a_time_to_show(kinds) -> Set[int]:
+    """The numbers of the *kinds* that hold a time of day the engine reads
+    with an offset (``is_time_marked_utc``), or one described before the
+    exact type, whose footer says which it is."""
+    return {number for number, columns in enumerate(kinds)
+            if any(is_time_marked_utc(exact) if exact else logical == "TIME"
+                   for _name, _physical, logical, exact in columns)}
 
 
 #: What is said of a leaf's values behind its type, in the kinds that are

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import weakref
 from collections import defaultdict
 from enum import Enum
 from typing import Optional, Tuple, Any, List, Dict
@@ -464,12 +465,14 @@ class DataReader:
 
         ``stats_available`` is deliberately left alone: it says whether the
         footer HAS usable statistics, which is a property of the file and the
-        answer to a different question than "what are they".
+        answer to a different question than "what are they". ``min_is_exact``
+        and ``max_is_exact`` speak of the bounds, and go with them.
         """
         where_clause = (getattr(rbac_view, "where_clause", "") or "").strip()
         if not where_clause and not rows_hidden:
             return stats_df
-        present = [c for c in cls._STATS_VALUE_COLUMNS if c in stats_df.columns]
+        present = [c for c in (*cls._STATS_VALUE_COLUMNS, "min_is_exact", "max_is_exact")
+                   if c in stats_df.columns]
         if not present:
             return stats_df
         return stats_df.with_columns([
@@ -798,6 +801,12 @@ class DataReader:
                                     # version is told apart by.
                                     parts_key=tuple(parts),
                                 )
+                            if stream_request is not None and stream_request.get("with_id_only"):
+                                from supertable.odata.row_identity import may_hold_rows_without_id
+
+                                if may_hold_rows_without_id(payload):
+                                    reflection.tombstone_views.setdefault(
+                                        td.alias, TombstoneDef()).with_id_only = True
                     except Exception as te:
                         # FAIL THE READ. This lookup establishes the deletion
                         # vector; without it the executor has nothing to
@@ -884,15 +893,25 @@ class DataReader:
                 # CLOSES, not here: the row count does not exist yet. Without
                 # this a streaming query would be invisible to monitoring —
                 # exactly the long-running read you most want to see.
+                # The handle holds this function, so it is not held in turn: a
+                # stream dropped without close() would keep its database and
+                # its views until the garbage collector found the two.
+                opened = weakref.ref(handle) if handle is not None else None
+
                 def _record(rows: int, cols: int) -> None:
+                    # A read that broke off under way has failed, however
+                    # many rows it had handed on. One that was cancelled has not.
+                    closing = opened()
+                    error = getattr(closing, "error", None)
+                    ended = "cancelled" if getattr(closing, "cancelled", False) else "streamed"
                     try:
                         extend_execution_plan(
                             query_plan_manager=query_plan_manager,
                             role_name=role_name,
                             timing=timer.timings,
                             plan_stats=plan_stats,
-                            status=str(Status.OK.value),
-                            message="streamed",
+                            status=str((Status.ERROR if error else Status.OK).value),
+                            message=redact_diagnostic(error) if error else ended,
                             result_shape=(rows, cols),
                         )
                     except Exception as e:
@@ -945,6 +964,7 @@ class DataReader:
             batch_rows: int = 0,
             expose_rowid: bool = False,
             row_cap: Optional[int] = None,
+            with_id_only: bool = False,
     ):
         """Run the query and return an open Arrow stream.
 
@@ -956,6 +976,9 @@ class DataReader:
         (or use it as a context manager). It holds the per-query views open, so
         leaking it leaks catalog objects on the shared connection.
 
+        *with_id_only* reads each table without its rows that have no row id
+        (written before row ids existed), which an OData feed cannot key.
+
         Every step before the fetch is identical to ``execute`` — RBAC, the
         deletion-vector anti-join, dedup, share filters, pruning — so a
         streamed read returns exactly what a buffered read would.
@@ -963,7 +986,7 @@ class DataReader:
         from supertable.engine.engine_enum import Engine as _Engine
 
         stream_request = {"handle": None, "batch_rows": batch_rows,
-                          "expose_rowid": expose_rowid}
+                          "expose_rowid": expose_rowid, "with_id_only": with_id_only}
         try:
             _, status, message = self._run(
                 role_name=role_name,

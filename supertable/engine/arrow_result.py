@@ -333,16 +333,29 @@ def _refuse_unrepresentable_temporal_values(table: pa.Table) -> None:
                     check(values, field.name)
 
 
-def _refuse_union_for_frame(schema: pa.Schema) -> None:
-    # Polars cannot represent unions. Arrow can abort if it flattens a
-    # null-containing struct into a union child, so reject before walking values.
+def _refuse_types_no_frame_holds(schema: pa.Schema) -> None:
+    """Raise ``ValueError`` for a column polars cannot hold.
+
+    A union: Arrow can abort if it flattens a null-containing struct into a
+    union child, so it is refused before the values are walked.  A struct with
+    two fields of one name, as ``row(1, 2)`` and ``(a, b)`` make them: polars
+    kept the last value and dropped the others without a word, or panicked.
+    """
     for field in schema:
-        if ((field.type.num_fields or pa.types.is_dictionary(field.type))
-                and any(pa.types.is_union(kind) for kind in iter_arrow_types(field.type))):
-            raise ValueError(
-                f"column {field.name!r} of the result cannot be returned as a frame "
-                f"({field.type}); cast it in the query, to VARCHAR for instance"
-            )
+        if not (field.type.num_fields or pa.types.is_dictionary(field.type)):
+            continue
+        for kind in iter_arrow_types(field.type):
+            if pa.types.is_union(kind):
+                raise ValueError(
+                    f"column {field.name!r} of the result cannot be returned as a frame "
+                    f"({field.type}); cast it in the query, to VARCHAR for instance"
+                )
+            if pa.types.is_struct(kind) and len({below.name for below in kind}) < kind.num_fields:
+                raise ValueError(
+                    f"column {field.name!r} of the result holds a row whose fields have no names "
+                    f"of their own ({field.type}), and a frame keeps one value for each name; "
+                    f"name them in the query: struct_pack(a := ..., b := ...)"
+                )
 
 
 def _failed_python_conversion(error: BaseException) -> bool:
@@ -714,14 +727,14 @@ def batches_to_polars(batches: List[pa.RecordBatch],
     if not batches:
         if schema is None:
             return pl.DataFrame()
-        _refuse_union_for_frame(schema)
+        _refuse_types_no_frame_holds(schema)
         return _as_frame(deduplicate_column_names(
             normalize_arrow_types(
                 schema.empty_table(), for_pandas=False,
                 scale_zero_int64=_scale_zero_int64,
             )))
     table = pa.Table.from_batches(batches, schema=schema)
-    _refuse_union_for_frame(table.schema)
+    _refuse_types_no_frame_holds(table.schema)
     # The numbers inside a column, before anything is made of the table:
     # ``normalize_arrow_types`` asks about the columns that are numbers.
     refuse_wide_numbers_inside(table, unsigned_inside)
@@ -840,7 +853,7 @@ def materialize(handle):
         if not use_as_read:
             schema = getattr(handle, "schema", None)
         if isinstance(schema, pa.Schema):
-            _refuse_union_for_frame(schema)
+            _refuse_types_no_frame_holds(schema)
             refuse_types_no_result_holds(schema)
         batches = as_read() if use_as_read else handle.batches()
         if isinstance(schema, pa.Schema):
@@ -877,8 +890,19 @@ class TableStreamHandle:
     def batches(self):
         return self.batches_as_read()
 
+    def cancel(self, failed: str = ""):
+        """No read is under way that could be stopped: the table is here."""
+        self.close()
+
     def close(self):
         self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+        return False
 
 
 def _response_table(handle) -> pa.Table:
@@ -906,7 +930,7 @@ def _response_table(handle) -> pa.Table:
         table = schema.empty_table()
     else:
         table = pa.table({})
-    _refuse_union_for_frame(table.schema)
+    _refuse_types_no_frame_holds(table.schema)
     refuse_wide_numbers_inside(table, inside)
     table = normalize_arrow_types(table, for_pandas=False, unsigned=unsigned)
     return deduplicate_column_names(table)
@@ -930,7 +954,8 @@ def query_response(handle, transport):
     columns = list(table.schema.names)
     # Only the schema crosses into Polars, to keep its established public dtype
     # spellings without allocating a single result cell in a Polars frame.
-    dtypes = pl.from_arrow(table.schema.empty_table()).schema
+    # As a frame of no rows: a type polars panics at is an error like any other.
+    dtypes = _as_frame(table.schema.empty_table()).schema
     metadata = [
         {"name": name, "type": str(dtypes[name]), "nullable": True}
         for name in columns

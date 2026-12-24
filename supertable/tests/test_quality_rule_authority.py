@@ -394,6 +394,18 @@ def test_expected_values_cannot_break_out_of_the_literal():
     )
 
 
+@pytest.mark.parametrize("value", [0, 0.0, "", False, 2])
+def test_an_unexpected_value_is_reported_whatever_it_is(value):
+    """0, '' and FALSE were passed over: "All values expected"."""
+    rule = {"rule_type": "distinct_in", "column_name": "state", "expected_values": [1]}
+
+    found = evaluate_custom_rule(rule, [{"unexpected_value": value}])
+
+    assert (found["status"], found["value"]) == ("warning", 1)
+    assert found["detail"] == f"Unexpected values: [{value!r}]"
+    assert evaluate_custom_rule(rule, [])["status"] == "ok"
+
+
 def test_the_incremental_timestamp_cannot_break_out_either():
     """Same class of bug, and this one builds SQL for the elevated path."""
     sql = build_quick_sql("sup.orders", [("id", "BIGINT")],

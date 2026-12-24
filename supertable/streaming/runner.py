@@ -16,7 +16,8 @@ import atexit
 import json
 import os
 import threading
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeoutError
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
@@ -58,24 +59,67 @@ from supertable.streaming.jobs import (
 # normally, then join briefly. atexit runs before daemon threads are abandoned,
 # which is what makes this possible.
 
+
+class _JobPool:
+    """Runs jobs in the order they came, at most *max_workers* at a time.
+
+    Not a ``ThreadPoolExecutor``: Python waits for the threads of one before it
+    runs the first ``atexit`` handler. A process with a job at work stayed until
+    that job and the waiting ones were done, and ``shutdown`` came too late to
+    stop them. These threads are daemons, and end when no job waits.
+    """
+
+    def __init__(self, max_workers: int):
+        self._max_workers = max_workers
+        self._lock = threading.Lock()
+        self._waiting: deque = deque()
+        self._workers = 0
+
+    def submit(self, fn: Callable, *args) -> Future:
+        future: Future = Future()
+        with self._lock:
+            self._waiting.append((future, fn, args))
+            if self._workers < self._max_workers:
+                try:
+                    threading.Thread(target=self._work, daemon=True, name="stream-job").start()
+                except BaseException:
+                    self._waiting.pop()
+                    raise
+                self._workers += 1
+        return future
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                if not self._waiting:
+                    self._workers -= 1
+                    return
+                future, fn, args = self._waiting.popleft()
+            if future.set_running_or_notify_cancel():
+                try:
+                    result = fn(*args)
+                except BaseException as e:
+                    future.set_exception(e)
+                else:
+                    future.set_result(result)
+            # Nothing of a job is held while the next one runs.
+            future = fn = args = result = None
+
+
 _INFLIGHT: Dict[str, Dict[str, Any]] = {}
 _INFLIGHT_LOCK = threading.Condition(threading.Lock())
 _SHUTTING_DOWN = threading.Event()
 _JOB_ADMISSION = threading.BoundedSemaphore(16)
-_JOB_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_JOB_EXECUTOR: Optional[_JobPool] = None
 _JOB_EXECUTOR_LOCK = threading.Lock()
 _KEEPER: Optional[threading.Thread] = None
 
 
-def _job_executor() -> ThreadPoolExecutor:
+def _job_executor() -> _JobPool:
     global _JOB_EXECUTOR
     with _JOB_EXECUTOR_LOCK:
         if _JOB_EXECUTOR is None:
-            workers = max(1, int(settings.SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS or 4))
-            _JOB_EXECUTOR = ThreadPoolExecutor(
-                max_workers=workers,
-                thread_name_prefix="stream-job",
-            )
+            _JOB_EXECUTOR = _JobPool(max(1, int(settings.SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS or 4)))
         return _JOB_EXECUTOR
 
 
@@ -170,21 +214,24 @@ def shutdown(timeout: float = 5.0) -> int:
 
     logger.info(f"[stream.shutdown] stopping {len(entries)} in-flight job(s)")
     for _, entry in entries:
-        stop = entry.get("stop")
-        if stop is not None:
-            stop.set()
+        # DuckDB forgets a cancel that comes while no batch is being fetched.
+        # The job's watcher sends it again each second until the job has ended.
         handle = entry.get("handle")
         if handle is not None:
             try:
-                handle.cancel()
+                handle.cancel(_SHUTDOWN)
             except Exception:
                 pass
 
     deadline = time.time() + timeout
+    # What still waits for a worker is not started. Each such job is marked in
+    # Redis: one that does not answer is not asked for every job. (On a thread
+    # it would not hold this one up, but Python 3.12 starts none at exit.)
+    for _, entry in entries:
+        if entry.get("future") is not None and time.time() < deadline:
+            entry["future"].cancel()
     for job_id, entry in entries:
         future = entry.get("future")
-        if future is not None:
-            future.cancel()
         thread = entry.get("thread")
         if thread is not None and thread.is_alive():
             thread.join(max(0.0, deadline - time.time()))
@@ -198,7 +245,7 @@ def shutdown(timeout: float = 5.0) -> int:
                 future.result(timeout=max(0.0, deadline - time.time()))
             except CancelledError:
                 pass
-            except TimeoutError:
+            except FutureTimeoutError:
                 logger.warning(
                     f"[stream.shutdown] job {job_id} did not stop within "
                     f"{timeout}s; it will be abandoned"
@@ -305,7 +352,9 @@ def run_job(
     max_spill = int(settings.SUPERTABLE_STREAM_MAX_SPILL_BYTES or 0)
 
     def _check_stop(seen: int) -> None:
-        """Cancel and deadline share one exit path."""
+        """Shutdown, cancel and deadline share one exit path."""
+        if _SHUTTING_DOWN.is_set():
+            raise Cancelled(_SHUTDOWN)
         if rec.deadline_ts and time.time() > rec.deadline_ts:
             raise Cancelled("deadline exceeded")
         if seen % poll_every_batches == 0:
@@ -349,19 +398,30 @@ def run_job(
         store.update(rec, schema_json=schema.serialize().to_pybytes().hex()
                      if schema is not None else "")
 
+        # Before the watcher: Python 3.12 starts no thread at exit.
+        if _SHUTTING_DOWN.is_set():
+            raise Cancelled(_SHUTDOWN)
+
         # Cancellation from another thread lands inside read_next_batch.
         stop = threading.Event()
-        _register(rec.job_id, stop=stop)
 
         def _watch():
             while not stop.wait(1.0):
                 if _SHUTTING_DOWN.is_set():
-                    handle.cancel()
-                    return
+                    # Again and again: one that no fetch hears is forgotten.
+                    handle.cancel(_SHUTDOWN)
+                    continue
                 if rec.deadline_ts and time.time() > rec.deadline_ts:
-                    handle.cancel()
+                    handle.cancel("deadline exceeded")
                     return
-                if store.is_cancelled(rec.organization, rec.job_id):
+                try:
+                    cancelled = store.is_cancelled(rec.organization, rec.job_id)
+                except Exception as e:
+                    # Redis did not answer. The next round asks again, and
+                    # looks at the shutdown and the deadline without it.
+                    logger.debug(f"[stream.job] {rec.job_id}: cancel flag not read: {e}")
+                    continue
+                if cancelled:
                     handle.cancel()
                     return
 
@@ -372,8 +432,6 @@ def run_job(
         try:
             seen = 0
             for batch in handle.batches():
-                if _SHUTTING_DOWN.is_set():
-                    raise Cancelled(_SHUTDOWN)
                 seen += 1
                 _check_stop(seen)
                 pending.append(batch)
@@ -628,6 +686,8 @@ def submit_and_run(
                 return
             try:
                 store.set_state(rec, JobState.FAILED, _SHUTDOWN)
+            except Exception as e:
+                logger.warning(f"[stream.shutdown] waiting job {rec.job_id} could not be marked failed: {e}")
             finally:
                 _unregister(rec.job_id)
                 _JOB_ADMISSION.release()

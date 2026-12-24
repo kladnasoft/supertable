@@ -25,11 +25,13 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from supertable import redis_keys as RK
-from supertable.audit.events import AuditEvent, INSTANCE_ID, _build_instance_id
+from supertable.audit.events import AuditEvent, INSTANCE_ID, _build_instance_id, _uuid7
 from supertable.audit.chain import (
     InstanceChain,
     compute_batch_hash,
@@ -55,8 +57,8 @@ class AuditConfig:
     hash_chain: bool = False
     log_queries: bool = False
     log_reads: bool = False
-    alert_webhook: str = ""
-    fernet_key: str = ""
+    alert_webhook: str = field(default="", repr=False)  # both are secrets
+    fernet_key: str = field(default="", repr=False)
     siem_enabled: bool = False
     siem_max_consumers: int = 10
 
@@ -84,7 +86,6 @@ class AuditConfig:
     def with_overrides(self, overrides: Dict[str, Any]) -> "AuditConfig":
         """Return a copy with select fields replaced from a dict (e.g., from
         the Redis-backed audit:config HASH).  Unknown keys are ignored."""
-        from dataclasses import replace
         kw: Dict[str, Any] = {}
         for k in (
             "enabled",
@@ -137,6 +138,38 @@ _WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="audit-
 _WEBHOOK_SLOTS = threading.BoundedSemaphore(16)
 
 
+def _storable(event: AuditEvent) -> AuditEvent:
+    """*event* as both sinks can hold it; raises where they cannot.
+
+    A batch is hashed and stored as one: an event that cannot be is found
+    here, or the other events of its batch would be lost with it. Half of a
+    surrogate pair, which a JSON text may hold, is no UTF-8: it is written out
+    as its escape (``\\ud800``). An object, such as the exception that is the
+    reason, becomes the text the archive has of it: the batch is made of
+    copies, and not every object can be copied. Redis takes no event without
+    an ID, so one that has none gets one here.
+    """
+    time_ms = int(event.timestamp_ms or 0)
+    if not -2**63 <= time_ms < 2**63:
+        raise ValueError("its time does not fit 64 bits")
+    changed = {} if type(event.timestamp_ms) is int else {"timestamp_ms": time_ms}
+    if not event.event_id:
+        changed["event_id"] = _uuid7()
+    for name in event.__dataclass_fields__:
+        text = getattr(event, name)
+        if text is None or name in changed or name == "timestamp_ms":
+            continue
+        if not isinstance(text, str):
+            text = changed[name] = str(text.value if isinstance(text, Enum) else text)
+        if text.isascii():
+            continue
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            changed[name] = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return replace(event, **changed) if changed else event
+
+
 class AuditLogger:
     """Production audit logger with background worker.
 
@@ -153,6 +186,8 @@ class AuditLogger:
     _instance_id = INSTANCE_ID
     _redis_retry_at = 0.0
     _continues_chain = False
+    _failure_count = 0  # all since the start; _delivery_failures holds the last ones
+    _failures_reported = 0  # of these, how many a flush() has named
 
     def __init__(self, organization: str, config: Optional[AuditConfig] = None):
         # Refuses a name that is no organization before anything is stored
@@ -264,7 +299,16 @@ class AuditLogger:
 
     def emit(self, event: AuditEvent) -> None:
         """Enqueue an event or raise :class:`AuditDeliveryError` when the
-        queue is full or the logger has been stopped."""
+        queue is full, the event cannot be stored or the logger has been
+        stopped."""
+        try:
+            event = _storable(event)
+        except Exception as e:
+            message = f"an event cannot be stored: {type(e).__name__}: {e}"
+            self._count_refusal(message)
+            raise AuditDeliveryError(
+                f"{message}; event {event.event_id} of {self._org} was not accepted"
+            ) from e
         accepted = True
         # One lock for the stop flag and the queue: after stop() has set the
         # flag nothing is added, so the worker leaves no event behind.
@@ -280,15 +324,18 @@ class AuditLogger:
             except queue.Full:
                 accepted = False
         if not accepted:
-            with self._stats_lock:
-                self._stats["total_dropped"] += 1
-                self._stats["total_delivery_errors"] += 1
-            self._record_failure("audit queue is full")
+            self._count_refusal("audit queue is full")
             raise AuditDeliveryError(
                 f"Audit queue is full for {self._org}; event {event.event_id} was not accepted"
             )
         with self._stats_lock:
             self._stats["total_emitted"] += 1
+
+    def _count_refusal(self, message: str) -> None:
+        with self._stats_lock:
+            self._stats["total_dropped"] += 1
+            self._stats["total_delivery_errors"] += 1
+        self._record_failure(message)
 
     def _mark_complete(self, count: int) -> None:
         with self._completion:
@@ -297,12 +344,16 @@ class AuditLogger:
                 self._completion.notify_all()
 
     def flush(self, timeout_s: float = 2.0) -> None:
-        """Wait until every accepted event is delivered, then report failures.
+        """Wait until every accepted event is delivered, then report the
+        failures since the last report; once stopped, all there were.
 
         The worker delivers them, so that a sink that hangs cannot hold the
         caller longer than *timeout_s*. Without a worker the events are
         delivered here.
         """
+        # Taken before the wait: of two threads that wait for the same batch,
+        # both hear that it failed.
+        reported = 0 if self._stop_event.is_set() else self._failures_reported
         deadline = time.monotonic() + max(0.0, timeout_s)
         while not (self._thread and self._thread.is_alive()):
             events = self._drain_queue(
@@ -328,10 +379,12 @@ class AuditLogger:
                     )
                 self._completion.wait(remaining)
 
-        if self._delivery_failures:
-            raise AuditDeliveryError(
-                "Audit delivery failed: " + "; ".join(self._delivery_failures[-16:])
-            )
+        with self._stats_lock:
+            new = self._failure_count - reported
+            failures = self._delivery_failures[-new:] if new else []
+            self._failures_reported = self._failure_count
+        if failures:
+            raise AuditDeliveryError("Audit delivery failed: " + "; ".join(failures))
 
     def _begin_stop(self) -> None:
         """Accept no further event; the worker delivers what is queued and ends."""
@@ -343,7 +396,8 @@ class AuditLogger:
             pass  # The worker has events to take and sees the stop event then.
 
     def stop(self, timeout_s: float = _STOP_TIMEOUT_S) -> None:
-        """Stop accepting events, wait for the queued ones, and report failures.
+        """Stop accepting events, wait for the queued ones, and report every
+        failure of this logger, also one that a ``flush`` has reported.
 
         Raises :class:`AuditDeliveryError` with the number of events left when
         they are not delivered within *timeout_s*; the worker goes on with them
@@ -425,6 +479,7 @@ class AuditLogger:
     def _record_failure(self, message: str) -> None:
         with self._stats_lock:
             self._delivery_failures.append(message)
+            self._failure_count += 1
             if len(self._delivery_failures) > 16:
                 del self._delivery_failures[:-16]
 
@@ -568,6 +623,12 @@ class AuditLogger:
         if not url:
             return
 
+        # For the log: the path of a webhook URL often holds its token.
+        try:
+            host = f"{urlsplit(url).scheme}://{urlsplit(url).hostname}"
+        except ValueError:
+            host = "<no URL>"
+
         payload = {
             "event_id": event.event_id,
             "timestamp_ms": event.timestamp_ms,
@@ -597,12 +658,12 @@ class AuditLogger:
                     if resp.status_code >= 400:
                         logger.warning(
                             "[audit-webhook] POST %s returned %d",
-                            url, resp.status_code,
+                            host, resp.status_code,
                         )
             except ImportError:
                 logger.warning("[audit-webhook] httpx not installed — webhook disabled")
             except Exception as e:
-                logger.warning("[audit-webhook] POST %s failed: %s", url, e)
+                logger.warning("[audit-webhook] POST %s failed: %s", host, str(e).replace(url, host))
 
         if not _WEBHOOK_SLOTS.acquire(blocking=False):
             logger.warning("[audit-webhook] Alert capacity exhausted for event %s", event.event_id)

@@ -192,13 +192,18 @@ def test_a_row_filtered_role_reads_its_own_table_over_the_one_view(lake):
     frame = lake.read("SELECT id, amount FROM orders ORDER BY id", role=EU_READER)
     assert frame["id"].to_list() == eu and frame["amount"].to_list() == [i * 10 for i in eu]
     created = con.sent("CREATE OR REPLACE VIEW")
-    assert len(created) == 1 and len(con.sent("DROP VIEW")) == 1
+    assert len(created) == 1 and len(con.sent(f"DROP VIEW IF EXISTS {created[0].split()[4]}")) == 1
     below = created[0].split()[4]
     assert ONE_VIEW.fullmatch(below)
     policy_sql = con.sent(f"CREATE TABLE rbac_{below}_")
     assert len(policy_sql) == 1
     assert f"FROM {below} WHERE" in policy_sql[0] and "parquet_scan(" not in policy_sql[0]
-    assert con.sent(f"DROP TABLE IF EXISTS {policy_sql[0].split()[2]}")
+    role_table = policy_sql[0].split()[2]
+    assert con.sent(f"DROP TABLE IF EXISTS {role_table}")
+    # and the query reads that table through a view, dropped with it
+    (above,) = con.sent("CREATE VIEW rbac_")
+    assert above.endswith(f"AS SELECT * FROM {role_table}")
+    assert len(con.sent(f"DROP VIEW IF EXISTS {above.split()[2]}")) == len(con.sent("DROP VIEW")) - 1 == 1
 
     assert lake.read("SELECT COUNT(*) AS n FROM orders", role=EU_READER)["n"][0] == len(eu)
     assert lake.read("SELECT * FROM orders ORDER BY id LIMIT 1", role=EU_READER).to_dicts() == [

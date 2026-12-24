@@ -1020,17 +1020,18 @@ def create_reflection_table_with_presign_retry(
 #: which is not always the type polars wrote: a ``Duration`` is stored as its
 #: count (a BIGINT to DuckDB; it was mapped to INTERVAL here, and an emptied
 #: table then had a column of another type than the day before, one the
-#: result could not even be returned in), and a column of nothing but nulls
-#: (``Null``) as a 32-bit integer.
+#: result could not even be returned in), a ``Time`` is read as TIME though it
+#: is stored in nanoseconds, and a column of nothing but nulls (``Null``) has
+#: no type of its own: it binds in any place, and is returned as an INTEGER.
 _DUCKDB_TYPE_BY_POLARS_BASE: Dict[str, str] = {
     "int8": "TINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64": "BIGINT",
     "uint8": "UTINYINT", "uint16": "USMALLINT", "uint32": "UINTEGER", "uint64": "UBIGINT",
     "int128": "DECIMAL(38,0)", "uint128": "DECIMAL(38,0)",
     "float16": "FLOAT", "float32": "FLOAT", "float64": "DOUBLE",
     "boolean": "BOOLEAN", "bool": "BOOLEAN",
-    "date": "DATE", "time": "TIME_NS", "duration": "BIGINT",
+    "date": "DATE", "time": "TIME", "duration": "BIGINT",
     "utf8": "VARCHAR", "string": "VARCHAR", "categorical": "VARCHAR", "enum": "VARCHAR",
-    "binary": "BLOB", "null": "INTEGER",
+    "binary": "BLOB", "null": '"NULL"',
     "byte": "TINYINT", "short": "SMALLINT", "integer": "INTEGER", "long": "BIGINT",
     "bigint": "BIGINT", "float": "FLOAT", "double": "DOUBLE",
     "varchar": "VARCHAR", "timestamp": "TIMESTAMP",
@@ -1106,19 +1107,6 @@ def _struct_type_for_polars(inside: str, *, strict: bool) -> Optional[str]:
     return "STRUCT(" + ", ".join(fields) + ")"
 
 
-@lru_cache(maxsize=1)
-def _duckdb_supports_time_ns() -> bool:
-    """Probe the active engine; TIME_NS was added after the oldest supported release."""
-    con = duckdb.connect(":memory:")
-    try:
-        con.execute("SELECT CAST(NULL AS TIME_NS)")
-        return True
-    except duckdb.CatalogException:
-        return False
-    finally:
-        con.close()
-
-
 def duckdb_type_for_polars(polars_type: Optional[str], *, strict: bool = False) -> str:
     """Translate a declared polars type name into a DuckDB type.
 
@@ -1192,8 +1180,6 @@ def duckdb_type_for_polars(polars_type: Optional[str], *, strict: bool = False) 
         unit = re.search(r"time_unit\s*=\s*'(\w+)'", text)
         return "TIMESTAMP_NS" if unit and unit.group(1) == "ns" else "TIMESTAMP"
 
-    if base == "time":
-        return "TIME_NS" if _duckdb_supports_time_ns() else "TIME"
     if base in _DUCKDB_TYPE_BY_POLARS_BASE:
         return _DUCKDB_TYPE_BY_POLARS_BASE[base]
     return unknown()
@@ -3064,6 +3050,8 @@ def tombstone_select(
         dv_table: Optional[str] = None,
         parts: Optional[List[str]] = None,
         expose_rowid: bool = False,
+        with_id_only: bool = False,
+        no_rowid: bool = False,
 ) -> str:
     """The SELECT a tombstone view stands for: *source* without its system
     columns and without the rows its deletion vector names.
@@ -3077,6 +3065,10 @@ def tombstone_select(
     without one, the *parts* read in place; with neither, only the system
     columns are stripped.  ``create_tombstone_view`` says what each form
     means; this is the one place that writes them.
+
+    *with_id_only* leaves out the rows without a row id too
+    (``TombstoneDef.with_id_only``).  With *no_rowid*, *source* is known to
+    have no such column (``source_has_no_rowid``): none of its rows is left.
     """
     # Tolerant, static system-column strip: ``COLUMNS(c -> ...)`` silently
     # skips a system column that is absent (pre-``__rowid__`` parquet), where
@@ -3086,6 +3078,11 @@ def tombstone_select(
     hidden = [TIMESTAMP_COL] if expose_rowid else [ROWID_COL, TIMESTAMP_COL]
     live_cols = f"COLUMNS(c -> {_is_one_of(hidden, negate=True)})"
     rid = quote_if_needed(ROWID_COL)
+    having_id = f" WHERE {source_name}.{rid} IS NOT NULL" if with_id_only else ""
+    if with_id_only and no_rowid:
+        # Where the column is shown, the query may name it all the same.
+        shown = f", CAST(NULL AS BIGINT) AS {rid}" if expose_rowid else ""
+        return f"SELECT {live_cols}{shown} FROM {source} WHERE FALSE"
 
     if dv_table:
         # Cached deletion-vector: anti-join the already-materialised table.
@@ -3097,16 +3094,22 @@ def tombstone_select(
         return (
             f"SELECT {live_cols} FROM {source} "
             f"ANTI JOIN {dv_table} AS __dv__ "
-            f"ON {source_name}.{rid} = __dv__.{rid}"
+            f"ON {source_name}.{rid} = __dv__.{rid}{having_id}"
         )
     if parts:
         files_sql = ", ".join(f"'{escape_parquet_path(x)}'" for x in parts)
         return (
             f"SELECT {live_cols} FROM {source} "
             f"ANTI JOIN (SELECT DISTINCT {rid} FROM read_parquet([{files_sql}])) AS __dv__ "
-            f"ON {source_name}.{rid} = __dv__.{rid}"
+            f"ON {source_name}.{rid} = __dv__.{rid}{having_id}"
         )
-    return f"SELECT {live_cols} FROM {source}"
+    return f"SELECT {live_cols} FROM {source}{having_id}"
+
+
+def rows_with_id_only(tombstone_def) -> dict:
+    """``with_id_only`` for ``tombstone_select``: handed on only where it is
+    asked for, so that what stands in for it is called as it always was."""
+    return {"with_id_only": True} if getattr(tombstone_def, "with_id_only", False) is True else {}
 
 
 def source_has_no_rowid(error: BaseException, source_name: str) -> bool:
@@ -3218,6 +3221,7 @@ def create_tombstone_view(
             URLs, so the parts are signed before the first attempt.
     """
     tomb_parts = vector_parts(tombstone_def)
+    only_ids = rows_with_id_only(tombstone_def)
     source = source_table
     if every_column_as_read:
         source = f"{shown_as_read(source_table, (EVERY_COLUMN,))} AS {source_table}"
@@ -3225,13 +3229,14 @@ def create_tombstone_view(
     def _without_the_vector() -> None:
         # The source has no __rowid__: none of its rows is named by the
         # vector (``source_has_no_rowid``).
-        select = tombstone_select(source, source_table, expose_rowid=expose_rowid)
+        select = tombstone_select(source, source_table, expose_rowid=expose_rowid,
+                                  **only_ids, **({"no_rowid": True} if only_ids else {}))
         con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
 
     if not dv_table and tomb_parts:
         def _inline(parts: List[str]) -> None:
             select = tombstone_select(
-                source, source_table, parts=parts, expose_rowid=expose_rowid)
+                source, source_table, parts=parts, expose_rowid=expose_rowid, **only_ids)
             con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
 
         try:
@@ -3246,11 +3251,11 @@ def create_tombstone_view(
             return False
 
     select = tombstone_select(
-        source, source_table, dv_table=dv_table, expose_rowid=expose_rowid)
+        source, source_table, dv_table=dv_table, expose_rowid=expose_rowid, **only_ids)
     try:
         con.execute(f"CREATE OR REPLACE VIEW {view_name} AS {select};")
     except duckdb.BinderException as e:
-        if not dv_table or not source_has_no_rowid(e, source_table):
+        if not (dv_table or only_ids) or not source_has_no_rowid(e, source_table):
             raise
         _without_the_vector()
     return False

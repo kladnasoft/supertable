@@ -159,7 +159,7 @@ def test_a_key_of_two_spellings_and_two_types_is_refused_and_takes_nothing_out(l
     lake.write(pl.DataFrame({"k": [1, 5], "tag": ["n1", "n5"]}), keys=["k"])
     lake.write(pl.DataFrame({"K": ["3", "4"], "tag": ["t3", "t4"]}))
 
-    with pytest.raises(pl.exceptions.SchemaError):
+    with pytest.raises(ValueError, match="cannot be matched as a key"):
         lake.write(pl.DataFrame({"k": [3]}), keys=["k"], delete_only=True)
 
     assert lake.tags() == ["n1", "n5", "t3", "t4"]

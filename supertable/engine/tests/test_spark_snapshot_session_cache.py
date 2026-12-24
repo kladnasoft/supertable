@@ -1,12 +1,24 @@
 """Snapshot-session identity, view reuse, lifecycle, and idle-cache limits."""
 
+import dataclasses
 from importlib import import_module
 from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
 
+from supertable.config import settings as settings_module
+
 spark = import_module("supertable.engine.spark_thrift")
+
+
+def _settings(monkeypatch, **changes):
+    monkeypatch.setattr(spark, "settings", dataclasses.replace(spark.settings, **changes))
+
+
+def _limits(monkeypatch, versions, sessions):
+    _settings(monkeypatch, SUPERTABLE_SPARK_SESSION_VERSIONS_MAX=versions,
+              SUPERTABLE_SPARK_SESSION_CACHE_MAX=sessions)
 
 
 def _reflection(version, parts, signature):
@@ -143,8 +155,7 @@ def _session():
 
 
 def test_only_five_idle_versions_of_one_table_are_retained(monkeypatch):
-    monkeypatch.setenv("SUPERTABLE_SPARK_SESSION_VERSIONS_MAX", "5")
-    monkeypatch.setenv("SUPERTABLE_SPARK_SESSION_CACHE_MAX", "64")
+    _limits(monkeypatch, versions=5, sessions=64)
     sessions = [_session() for _ in range(9)]
     group = b"group-for-this-test"
 
@@ -159,9 +170,27 @@ def test_only_five_idle_versions_of_one_table_are_retained(monkeypatch):
     assert all(not session.connection.closed for session in sessions[4:])
 
 
+@pytest.mark.parametrize("said, kept, cached", [
+    ("", 1, False),         # as a compose file passes a variable on that is not set
+    ("many", 1, False),
+    ("-1", 0, False),
+    ("1", 1, True),
+])
+def test_an_odd_limit_does_not_fail_the_end_of_a_read(monkeypatch, said, kept, cached):
+    for name in ("SESSION_VERSIONS_MAX", "SESSION_CACHE_MAX", "CACHE_SNAPSHOTS"):
+        monkeypatch.setenv(f"SUPERTABLE_SPARK_{name}", said)
+    built = settings_module._build_settings()
+    monkeypatch.setattr(spark, "settings", built)
+    session = _session()
+
+    spark._offer_spark_session((b"state", b"group"), session)
+
+    assert len(spark._SPARK_SESSIONS) == kept and session.connection.closed is not bool(kept)
+    assert built.SUPERTABLE_SPARK_CACHE_SNAPSHOTS is cached
+
+
 def test_global_idle_cap_evicts_the_least_recently_used_session(monkeypatch):
-    monkeypatch.setenv("SUPERTABLE_SPARK_SESSION_VERSIONS_MAX", "5")
-    monkeypatch.setenv("SUPERTABLE_SPARK_SESSION_CACHE_MAX", "2")
+    _limits(monkeypatch, versions=5, sessions=2)
     first, second, third = _session(), _session(), _session()
     first_key = (b"state-first", b"group-first")
     second_key = (b"state-second", b"group-second")
@@ -182,8 +211,7 @@ def test_global_idle_cap_evicts_the_least_recently_used_session(monkeypatch):
 
 
 def test_checked_out_sessions_are_not_counted_or_evicted_as_idle(monkeypatch):
-    monkeypatch.setenv("SUPERTABLE_SPARK_SESSION_VERSIONS_MAX", "5")
-    monkeypatch.setenv("SUPERTABLE_SPARK_SESSION_CACHE_MAX", "1")
+    _limits(monkeypatch, versions=5, sessions=1)
     active, first_idle, second_idle = _session(), _session(), _session()
     active_key = (b"active-state", b"active-group")
     first_key = (b"first-state", b"first-group")
@@ -253,7 +281,7 @@ def _pooled_executor(monkeypatch, connections):
         pa.field("__timestamp__", pa.int64()),
     ]))
     monkeypatch.setattr(spark, "_spark_description", lambda cursor, _connection: cursor.description)
-    monkeypatch.delenv("SUPERTABLE_SPARK_CACHE_SNAPSHOTS", raising=False)
+    _settings(monkeypatch, SUPERTABLE_SPARK_CACHE_SNAPSHOTS=False)
     return executor
 
 
@@ -298,6 +326,15 @@ def test_same_snapshot_reuses_the_complete_base_tombstone_and_rbac_view_chain(mo
     cached = next(iter(spark._SPARK_SESSIONS.values()))[0]
     assert cached.connection is connection and cached.cursor is cursor
     assert not connection.closed and not cursor.closed
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_spark_keeps_the_rows_of_a_snapshot_when_told_to(monkeypatch, on):
+    connection = _QueryConnection()
+    executor = _pooled_executor(monkeypatch, [connection])
+    _settings(monkeypatch, SUPERTABLE_SPARK_CACHE_SNAPSHOTS=on)
+    _execute(executor), _execute(executor)
+    assert len([sql for sql in connection.cur.executed if sql.startswith("CACHE TABLE ")]) == int(on)
 
 
 def test_streaming_returns_a_session_only_on_close_and_closes_it_on_cancel(monkeypatch):

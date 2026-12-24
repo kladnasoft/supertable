@@ -10,10 +10,10 @@ connection reset.
 
 Two kinds of settings live in that document:
 
-  * **Shared auto-pick thresholds** (one value, used by the router):
-    ``engine_lite_max_bytes``, ``engine_spark_min_bytes``,
-    ``engine_freshness_sec``.  These describe the *boundaries* between engines
-    so they cannot be per-engine.
+  * **Shared thresholds** (one value, kept for compatibility and used by
+    nothing): ``engine_lite_max_bytes``, ``engine_spark_min_bytes``,
+    ``engine_freshness_sec``.  AUTO goes by the byte window in the
+    registration of each Spark cluster.
   * **Per-engine DuckDB runtime pragmas** (separate values for Lite and Pro):
     ``duckdb_memory_limit``, ``duckdb_io_multiplier``, ``duckdb_threads``,
     ``duckdb_http_timeout``, ``duckdb_external_cache_size``.  Each DuckDB engine

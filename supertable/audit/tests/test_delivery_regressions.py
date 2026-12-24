@@ -172,8 +172,9 @@ def test_flush_timeout_is_explicit():
         writer.flush(timeout_s=0.01)
 
 
-def test_redis_event_id_deduplication_prevents_duplicate_retries():
-    client = FakeRedis(decode_responses=True)
+@pytest.mark.parametrize("redis_version", [(5,), (6,), (7,)])
+def test_redis_event_id_deduplication_prevents_duplicate_retries(redis_version):
+    client = FakeRedis(decode_responses=True, version=redis_version)
     writer = RedisAuditWriter(client, "org", "instance")
     events = [_event("stable-event").to_dict()]
 
@@ -183,6 +184,50 @@ def test_redis_event_id_deduplication_prevents_duplicate_retries():
     assert len(first) == len(second) == 1
     assert second == ["duplicate"]
     assert client.xlen(RK.audit_stream("org")) == 1
+
+
+def test_the_number_of_keys_does_not_grow_with_the_number_of_events():
+    client = FakeRedis(decode_responses=True)
+    writer = RedisAuditWriter(client, "org", "instance", dedup_ttl_sec=7200)
+
+    writer.write_batch([_event(f"event-{index}").to_dict() for index in range(200)])
+
+    assert len(client.keys("*")) == 2
+    dedup = RK.audit_event_dedup("org")
+    assert set(client.keys("*")) == {RK.audit_stream("org"), dedup}
+    assert client.zcard(dedup) == 200
+    assert 7190 <= client.ttl(dedup) <= 7200
+
+
+def test_deliveries_older_than_the_window_are_forgotten_a_hundred_at_a_time():
+    client = FakeRedis(decode_responses=True)
+    writer = RedisAuditWriter(client, "org", "instance", dedup_ttl_sec=7200)
+    writer.write_batch([_event("within the window").to_dict()])
+    dedup = RK.audit_event_dedup("org")
+    client.zadd(dedup, {client.zrange(dedup, 0, -1)[0]: time.time() - 7100}, xx=True)
+    client.zadd(dedup, {f"old-{index}": time.time() - 7300 for index in range(150)})
+
+    writer.write_batch([_event("first").to_dict()])
+    assert client.zcard(dedup) == 52
+    writer.write_batch([_event("second").to_dict()])
+
+    assert client.zcard(dedup) == 3
+    assert writer.write_batch([_event("within the window").to_dict()]) == ["duplicate"]
+
+
+def test_an_event_the_stream_refused_can_be_delivered_again():
+    client = FakeRedis(decode_responses=True)
+    writer = RedisAuditWriter(client, "org", "instance")
+    stream = RK.audit_stream("org")
+    client.delete(stream)
+    client.set(stream, "no stream")
+
+    with pytest.raises(Exception):
+        writer.write_batch([_event("refused").to_dict()])
+    client.delete(stream)
+
+    assert writer.write_batch([_event("refused").to_dict()]) != ["duplicate"]
+    assert client.xlen(stream) == 1
 
 
 def test_ambiguous_redis_success_is_retried_without_a_duplicate():
@@ -332,11 +377,11 @@ def test_auto_query_deduplicates_and_preserves_newest_matches(monkeypatch):
 
 
 def test_public_audit_trim_removes_entries_and_their_dedup_markers(monkeypatch):
-    import hashlib
     import importlib
     client = FakeRedis(decode_responses=True)
     writer = RedisAuditWriter(client, "org", "instance")
     writer.write_batch([_event(f"trim-{index}").to_dict() for index in range(4)])
+    assert client.zcard(RK.audit_event_dedup("org")) == 4
     stream = RK.audit_stream("org")
     delivered = client.xreadgroup(ARCHIVAL_GROUP, "archive-test", {stream: ">"}, count=4)
     ids = [entry_id for _stream, entries in delivered for entry_id, _fields in entries]
@@ -348,9 +393,7 @@ def test_public_audit_trim_removes_entries_and_their_dedup_markers(monkeypatch):
 
     assert writer.trim_acknowledged(ttl_hours=0) == 4
     assert client.xlen(stream) == 0
-    for index in range(4):
-        digest = hashlib.sha256(f"trim-{index}".encode()).hexdigest()
-        assert not client.exists(RK.audit_event_dedup("org", digest))
+    assert not client.exists(RK.audit_event_dedup("org"))
 
 
 @pytest.mark.parametrize("group", [
@@ -359,7 +402,6 @@ def test_public_audit_trim_removes_entries_and_their_dedup_markers(monkeypatch):
     {"pending": 0, "lag": None},
 ])
 def test_audit_trim_preserves_entries_until_consumers_are_caught_up(monkeypatch, group):
-    import hashlib
     import importlib
     client = FakeRedis(decode_responses=True)
     writer = RedisAuditWriter(client, "org", "instance")
@@ -371,8 +413,7 @@ def test_audit_trim_preserves_entries_until_consumers_are_caught_up(monkeypatch,
 
     assert writer.trim_acknowledged(ttl_hours=0) == 0
     assert client.xlen(RK.audit_stream("org")) == 1
-    digest = hashlib.sha256(b"retained").hexdigest()
-    assert client.exists(RK.audit_event_dedup("org", digest))
+    assert client.zcard(RK.audit_event_dedup("org")) == 1
 
 
 def test_audit_trim_retains_safe_error_return(monkeypatch):

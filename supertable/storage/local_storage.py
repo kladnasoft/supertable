@@ -1,5 +1,6 @@
 # route: supertable.storage.local_storage
 import errno
+import fnmatch
 import hashlib
 import json
 import os
@@ -154,6 +155,10 @@ class LocalStorage(StorageInterface):
         # quick existence check
         full = self.absolute_path(path)
         if not os.path.isfile(full):
+            try:
+                os.stat(full)  # raises where a folder above it may not be entered
+            except (FileNotFoundError, NotADirectoryError):
+                pass
             raise FileNotFoundError(f"File not found: {path}")
 
         # micro-retry window for transient writer activity
@@ -255,11 +260,25 @@ class LocalStorage(StorageInterface):
     def list_files(self, path: str, pattern: str = "*") -> List[str]:
         """
         Lists files in 'path' matching the given pattern (non-recursive).
+
+        A folder that does not exist is empty. One that cannot be read (no
+        permission for it or for a folder above it, a failing disk) raises, as
+        on the object stores. ``os.path.isdir`` and ``glob`` take it for an
+        empty one: an audit export was short, and uploads counted as gone.
         """
-        if not os.path.isdir(self.absolute_path(path)):
+        try:
+            names = os.listdir(self.absolute_path(path))
+        except (FileNotFoundError, NotADirectoryError):
             return []
-        self.absolute_path(os.path.join(path, pattern))
-        return sorted(glob.glob(os.path.join(path, pattern), root_dir=self.root))
+        wanted = os.path.join(path, pattern)
+        self.absolute_path(wanted)
+        if os.path.dirname(pattern):
+            # Looks into folders beneath 'path', which no caller here does.
+            return sorted(glob.glob(wanted, root_dir=self.root))
+        if not pattern.startswith("."):
+            names = [name for name in names if not name.startswith(".")]
+        folder = os.path.dirname(wanted)
+        return sorted(os.path.join(folder, name) for name in fnmatch.filter(names, pattern))
 
     def delete(self, path: str) -> None:
         """

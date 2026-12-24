@@ -438,3 +438,49 @@ def test_a_handle_that_does_not_say_is_read_as_before():
     with pytest.raises(ar.WholeNumberTooWide, match="'n'"):
         ar.materialize(wide)
     assert wide.closed
+
+
+# ---------------------------------------------------------------------------
+# A row whose fields have no names of their own
+# ---------------------------------------------------------------------------
+
+def response_of(sql: str):
+    return ar.query_response(handle_of(sql), lambda value: value)
+
+
+@pytest.mark.parametrize("answer", [frame_of, response_of], ids=["execute", "query_sql"])
+@pytest.mark.parametrize("rows", ["", " WHERE false"], ids=["a row", "no row"])
+@pytest.mark.parametrize("value", [
+    "row(1, 2)", "(1, 2)", "[row(1, 2)]", "{'a': row(1, 'b')}", "MAP {1: row(1, 2)}", "row(row(1), 2)",
+    "array_value(row(1, 2))"])
+def test_a_row_without_names_is_refused_for_a_frame(value, rows, answer):
+    # {'': 2} before: the 1 was gone.  Without a row, and through query_sql, polars' panic went past ``except Exception``.
+    with pytest.raises(ValueError, match=r"column 'v' of the result holds a row whose fields have no names.*struct_pack"):
+        answer(f"SELECT {value} AS v FROM (SELECT 1){rows}")
+
+
+def test_a_stream_hands_a_row_without_names_on_whole():
+    (column,) = streamed("SELECT row(1, 2) AS v").columns
+
+    assert [child.to_pylist() for child in column.chunk(0).flatten()] == [[1], [2]]
+
+
+@pytest.mark.parametrize("answer", [lambda sql: frame_of(sql).rows(), lambda sql: [tuple(r) for r in response_of(sql)[1]]],
+                         ids=["execute", "query_sql"])
+def test_rows_with_names_and_a_row_of_one_value_are_answered(answer):
+    assert answer("SELECT struct_pack(a := 1, b := 2) AS v, row(3) AS w, t FROM (VALUES (4, 5)) t(a, b)") == [
+        ({"a": 1, "b": 2}, {"": 3}, {"a": 4, "b": 5})]
+    assert answer("SELECT 1 AS v WHERE (1, 2) IN (SELECT row(1, 2))") == [(1,)]
+
+
+def test_a_type_polars_panics_at_is_an_error_like_any_other(monkeypatch):
+    class PanicException(BaseException):
+        pass
+
+    def panics(*_args, **_kwargs):
+        raise PanicException("called `Result::unwrap()`")
+
+    handle = handle_of("SELECT 1 AS v")
+    monkeypatch.setattr(pl, "from_arrow", panics)
+    with pytest.raises(ValueError, match="cannot be returned as a frame"):
+        ar.query_response(handle, lambda value: value)

@@ -148,6 +148,20 @@ def get_missing_columns(
 #: A timestamp with a zone in a type of a snapshot's schema.
 _A_ZONE_IN_A_TYPE = re.compile(r"time_zone=(?!None)")
 
+#: A time of day in a snapshot's ``schema``, also inside a struct or a list.
+_A_TIME_IN_A_TYPE = re.compile(r"\btime(?:32|64)?\b", re.IGNORECASE)
+
+
+def may_hold_a_time(snapshot) -> bool:
+    """Whether a file of *snapshot* may hold a time of day, by its ``schema``.
+    Where the snapshot does not say that the schema covers the files, it is
+    the last writer's, and is believed of a single file of as many columns."""
+    schema, files = snapshot.get("schema"), snapshot.get("resources") or ()
+    if not isinstance(schema, dict) or not schema_covers_the_files(snapshot) and not (
+            len(files) == 1 and files[0].get("columns") == len(schema)):
+        return True
+    return any(_A_TIME_IN_A_TYPE.search(str(kind)) for kind in schema.values())
+
 
 #: What a linked share's catalog entry carries to narrow a read of it: a row
 #: filter, and the list of the columns that may be read.
@@ -1197,11 +1211,13 @@ class DataEstimator:
                 # hit). Only load when at least one consumer needs it.  The
                 # last of them is every read of two files or more: a column
                 # of two types is compared wrongly wherever the query, or
-                # the row filter of a role or share, compares it.
+                # the row filter of a role or share, compares it.  A single
+                # file is asked for a time of day (``may_hold_a_time``).
                 stats_df: Optional["polars.DataFrame"] = None
                 if stats_file and (need_projection or has_predicate or order_by
                                    or len(raw_keys) > 1
-                                   or (dates_matter and raw_keys)):
+                                   or (dates_matter and raw_keys)
+                                   or (raw_keys and may_hold_a_time(current_snapshot_data))):
                     stats_df = load_stats(stats_file, allow_cache=True, profiler=prune_profiler)
                 legacy_names = legacy_file_candidates(current_snapshot_data, stats_df)
 
@@ -1290,6 +1306,10 @@ class DataEstimator:
                     decimal_metadata = {}
                     super_snapshot.columns_of_several_types = columns_of_several_types(
                         read_in_turn, stats_df, decimal_metadata=decimal_metadata, include_floats=True)
+                    if (super_snapshot.columns_of_several_types is None and len(read_in_turn) == 1
+                            and may_hold_a_time(current_snapshot_data)):
+                        # Not described by the statistics: its footer says.
+                        decimal_metadata = dict.fromkeys(read_in_turn)
                     if decimal_metadata:
                         super_snapshot.decimal_scan_metadata = {
                             path: (key, decimal_metadata[key])

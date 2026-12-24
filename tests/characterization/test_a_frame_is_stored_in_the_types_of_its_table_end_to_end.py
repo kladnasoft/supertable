@@ -22,6 +22,7 @@ import io
 import os
 import uuid
 from decimal import Decimal
+from types import SimpleNamespace
 
 import polars as pl
 import pyarrow as pa
@@ -408,6 +409,31 @@ def test_a_float_stored_as_the_tables_decimal_reads_no_footer(lake, monkeypatch)
     monkeypatch.setattr(data_writer, "_footer_alone", lambda *a, **k: pytest.fail("a footer was read"))
     _write(lake, _x([0.5], start=1))
     assert _read(lake).get_column("x").to_list() == [Decimal("1000.25"), Decimal("0.50")]
+
+
+def test_a_pyarrow_that_cannot_read_the_bounds_of_a_decimal_gets_a_refusal_with_a_reason(lake, monkeypatch):
+    """pyarrow 18 raises on them, also inside a list: the write failed with that
+    error.  Whether the column holds more digits than a DOUBLE is not known then."""
+    held = _x([[Decimal("1.50")]], pl.List(pl.Decimal(18, 2)))
+    _write(lake, held)
+
+    class Statistics:
+        has_min_max, has_null_count, null_count = True, True, 0
+
+        @property
+        def min(self):
+            raise pa.ArrowNotImplementedError("Cannot extract statistics for type")
+
+        max = min
+
+    chunk = SimpleNamespace(num_values=1, statistics=Statistics())
+    footer = SimpleNamespace(num_row_groups=1, row_group=lambda _: SimpleNamespace(column=lambda _: chunk))
+    assert column_types._greatest_of_a_footer(footer, 0) is None
+    monkeypatch.setattr(column_types, "_READ_FROM_FOOTERS", {})
+    monkeypatch.setattr(column_types, "_greatest_of_a_footer", lambda *_: None)
+    with pytest.raises(ValueError, match="could not be excluded. Nothing was written"):
+        _write(lake, _x([[2.5]], pl.List(pl.Float64), start=1))
+    assert _read(lake).rows() == [(0, [Decimal("1.50")])]
 
 
 def test_an_arrow_table_is_held_to_the_same_rule(lake):

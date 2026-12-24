@@ -108,8 +108,9 @@ Correctness restrictions surround that byte decision:
 - Unsupported Spark result metadata discovered after execution starts triggers a
   DuckDB retry through `Executor`.
 
-`engine_lite_max_bytes` and `engine_freshness_sec` remain declared configuration
-fields but do not participate in `Executor._auto_pick()`. The executor resolves
+`engine_lite_max_bytes`, `engine_spark_min_bytes` and `engine_freshness_sec`
+remain declared configuration fields but do not participate in
+`Executor._auto_pick()`. The executor resolves
 DuckDB settings from the `lite` section; no separate Pro router is active.
 
 ## Reflection and policy chain

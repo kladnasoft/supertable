@@ -307,7 +307,8 @@ def test_each_role_reads_its_rows_through_its_own_materialized_policy(lake):
     policies = con.sent("CREATE TABLE rbac_")
     assert len(policies) == 6 and all("WHERE" in sql for sql in policies)
     assert len(con.sent("DROP TABLE IF EXISTS rbac_")) == 6
-    assert con.sent("DROP VIEW") == []
+    # The one over each role's rows goes with them; the tables' views are kept.
+    assert len(con.sent("DROP VIEW IF EXISTS rbac_")) == len(con.sent("DROP VIEW")) == 6
 
     # what a role may not read it still cannot, kept view or not
     for sql in ("SELECT region FROM orders", "SELECT id FROM orders WHERE region = 'us'"):
@@ -394,7 +395,9 @@ def test_with_no_place_for_a_view_every_read_makes_its_own_and_drops_it(lake):
         assert lake.read(COUNT)["n"][0] == ROWS
         assert lake.read(COUNT, role=EU_READER)["n"][0] == sum(
             _region(i) == "eu" for i in range(ROWS))
-    assert len(con.created()) == 6 and len(con.sent("DROP VIEW")) == 6
+    # and one more over the rows of the role's table
+    assert len(con.created()) == 6 and len(con.sent("CREATE VIEW rbac_")) == 3
+    assert len(con.sent("DROP VIEW")) == 9
     assert len(con.sent("CREATE TABLE rbac_")) == 3
     assert len(con.sent("DROP TABLE IF EXISTS rbac_")) == 3
     assert _views(con) == [] and _held() == []

@@ -498,7 +498,7 @@ def evaluate_custom_rule(rule: Dict[str, Any], result: Any) -> Dict[str, Any]:
     if rt == "distinct_in":
         unexpected = []
         if isinstance(result, list):
-            unexpected = [r.get("unexpected_value") for r in result if r.get("unexpected_value")]
+            unexpected = [r["unexpected_value"] for r in result if r.get("unexpected_value") is not None]
         status = "ok" if not unexpected else severity
         return {
             "status": status,

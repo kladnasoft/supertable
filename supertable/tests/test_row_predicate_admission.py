@@ -78,12 +78,19 @@ ADMITTED = [
     "list_filter(tags, x -> x > 1) = [2]", "st.k = 2", "st = {'k': 2}",
     # a comment inside the expression is part of neither reading
     "region = 'eu' /* europe */ AND amount > 0",
+    # a condition that reads no column
+    "FALSE", "(TRUE)", "current_date > DATE '2024-01-01'", "1 IN (1, 2)", "CAST(1 AS BOOLEAN)",
+    # what a column gives is the row's: DuckDB takes a number other than 0 for true
+    "flag", "(flag)", "n & 2", "coalesce(flag, 0)", "CASE WHEN region = 'eu' THEN 1 ELSE 0 END",
+    # a column under a name that DuckDB answers itself where no column has it
+    "user", '"current_date"', "NOT user", "\"user\" = 'x'",
 ]
 
 #: text -> why it is refused.  ``one`` is "not a single SQL expression",
 #: ``elsewhere`` is "reads something other than the row", ``function`` names a
-#: function the read gate refuses a caller as well, ``unreadable`` is text one
-#: of the two parsers cannot read at all.
+#: function the read gate refuses a caller as well, ``condition`` is a constant
+#: that is not true or false, ``unreadable`` is text one of the two parsers
+#: cannot read at all.
 REFUSED = {
     # a second statement
     "1=1; CREATE TABLE planted AS SELECT 1": "one",
@@ -123,6 +130,14 @@ REFUSED = {
     "glob('/etc/*') IS NOT NULL": "function",
     "reflect('java.lang.System', 'getenv', 'X') = 'y'": "function",
     "\"current_setting\"('threads') = '1'": "function",
+    # a constant that is no condition; -1 let every row through
+    "1": "condition", "'x'": "condition", "[1]": "condition",
+    "-1": "condition", "(1)": "condition", "(-1.5)": "condition", "1 + 1": "condition",
+    "NULL": "condition", "('true')": "condition", "MAP {1: 2}": "condition",
+    "row(1)": "condition", "DATE '2024-01-01'": "condition", "INTERVAL 1 DAY": "condition",
+    "random()": "condition", "list_reduce([1, 2], (x, y) -> x + y)": "condition",
+    # DuckDB's parser takes these names for columns, and DuckDB answers them
+    "year(current_date)": "condition", "length(current_user)": "condition",
     # not SQL
     "WHERE region = 'eu'": "unreadable",
     "region = 'eu' /* unterminated": "unreadable",
@@ -138,6 +153,7 @@ _MESSAGE = {
     "one": "not a single SQL expression",
     "elsewhere": "subqueries are not permitted",
     "function": "not permitted on the read path",
+    "condition": "must be a boolean expression",
 }
 
 

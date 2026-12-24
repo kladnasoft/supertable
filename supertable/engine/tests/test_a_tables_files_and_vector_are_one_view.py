@@ -544,8 +544,8 @@ def test_a_row_policy_makes_a_query_owned_table_over_the_one_view(lake):
     handle = _stream(engine, lake, "SELECT id, amount FROM emp ORDER BY id",
                      vector=lake.parts, cache_key="k", role=role)
     views = _views(con)
-    assert len(views) == 1
-    below = next(name for name in views if ONE_VIEW.fullmatch(name))
+    (below,) = [name for name in views if ONE_VIEW.fullmatch(name)]
+    (above,) = [name for name in views if name != below]
     assert _rows(handle) == [{"id": 4, "amount": 40}, {"id": 5, "amount": 50},
                              {"id": 6, "amount": 60}]
     assert _views(con) == []
@@ -553,6 +553,8 @@ def test_a_row_policy_makes_a_query_owned_table_over_the_one_view(lake):
     assert len(policy_sql) == 1 and policy_sql[0].endswith(
         f"FROM {below} WHERE " + compared_exactly("region = 'eu'"))
     role_table = policy_sql[0].split()[2]
+    # The query reads the table through a view that is its own as well.
+    assert con.sent(f"CREATE VIEW {above}") == [f"CREATE VIEW {above} AS SELECT * FROM {role_table}"]
     assert len(con.sent(f"DROP TABLE IF EXISTS {role_table}")) == 1
 
     # A direct engine call still cannot obtain a column hidden by the policy.

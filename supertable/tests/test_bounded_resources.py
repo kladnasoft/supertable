@@ -5,9 +5,10 @@ import queue
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 audit_logger_module = importlib.import_module("supertable.audit.logger")
 from supertable.audit.logger import AuditConfig, AuditLogger
@@ -176,16 +177,19 @@ class _Store:
 def _install_job_pool(monkeypatch, workers, admissions):
     import supertable.streaming.runner as runner
 
-    pool = ThreadPoolExecutor(max_workers=workers)
-    monkeypatch.setattr(runner, "_JOB_EXECUTOR", pool)
+    monkeypatch.setattr(runner, "_JOB_EXECUTOR", runner._JobPool(workers))
     monkeypatch.setattr(runner, "_JOB_ADMISSION", threading.BoundedSemaphore(admissions))
     runner._INFLIGHT.clear()
     runner._SHUTTING_DOWN.clear()
-    return runner, pool
+    return runner
+
+
+def _no_worker_is_left():
+    return _wait_until(lambda: not [t for t in threading.enumerate() if t.name == "stream-job"])
 
 
 def test_streaming_saturation_is_an_explicit_failed_job(monkeypatch):
-    runner, pool = _install_job_pool(monkeypatch, workers=1, admissions=1)
+    runner = _install_job_pool(monkeypatch, workers=1, admissions=1)
     started = threading.Event()
     release = threading.Event()
 
@@ -215,11 +219,11 @@ def test_streaming_saturation_is_an_explicit_failed_job(monkeypatch):
         release.set()
         runner.shutdown(timeout=2.0)
         runner._SHUTTING_DOWN.clear()
-        pool.shutdown(wait=True)
+        assert _no_worker_is_left()
 
 
 def test_shutdown_cancels_a_queued_future_and_releases_its_slot(monkeypatch):
-    runner, pool = _install_job_pool(monkeypatch, workers=1, admissions=2)
+    runner = _install_job_pool(monkeypatch, workers=1, admissions=2)
     started = threading.Event()
     release = threading.Event()
 
@@ -237,10 +241,10 @@ def test_shutdown_cancels_a_queued_future_and_releases_its_slot(monkeypatch):
         assert started.wait(1.0)
 
         assert runner.shutdown(timeout=0.02) == 2
+        assert _wait_until(lambda: second.job_id not in runner.inflight_job_ids())
         # Failed, not cancelled: nobody asked for it, and a reader of a job
         # that was cancelled may take what there is.
         assert (second.state, second.error) == (JobState.FAILED, "process is shutting down")
-        assert second.job_id not in runner.inflight_job_ids()
 
         release.set()
         assert _wait_until(lambda: not runner.inflight_job_ids())
@@ -248,7 +252,7 @@ def test_shutdown_cancels_a_queued_future_and_releases_its_slot(monkeypatch):
     finally:
         release.set()
         runner._SHUTTING_DOWN.clear()
-        pool.shutdown(wait=True)
+        assert _no_worker_is_left()
 
 
 def test_stream_worker_count_comes_from_settings(monkeypatch):
@@ -257,10 +261,54 @@ def test_stream_worker_count_comes_from_settings(monkeypatch):
     monkeypatch.setattr(runner, "settings", SimpleNamespace(SUPERTABLE_STREAM_MAX_CONCURRENT_JOBS=2))
     monkeypatch.setattr(runner, "_JOB_EXECUTOR", None)
     pool = runner._job_executor()
-    try:
-        assert pool._max_workers == 2
-    finally:
-        pool.shutdown(wait=True)
+    assert pool is runner._job_executor()
+
+    lock, started, at_once, most = threading.Lock(), [], 0, 0
+
+    def run(number):
+        nonlocal at_once, most
+        with lock:
+            started.append(number)
+            at_once += 1
+            most = max(most, at_once)
+        time.sleep(0.05)
+        with lock:
+            at_once -= 1
+        if number == 3:
+            raise ValueError("this one alone")
+        return number
+
+    jobs = [pool.submit(run, number) for number in range(6)]
+    assert [job.result(5) for job in jobs if job is not jobs[3]] == [0, 1, 2, 4, 5]
+    assert isinstance(jobs[3].exception(5), ValueError)
+    assert most == 2 and sorted(started) == list(range(6))
+
+    # No job, no thread; and the next job is run all the same.
+    assert _no_worker_is_left()
+    assert pool.submit(run, 7).result(5) == 7
+    assert _no_worker_is_left()
+
+
+def test_waiting_jobs_run_in_the_order_they_came():
+    from supertable.streaming import runner
+
+    pool, order = runner._JobPool(1), []
+    jobs = [pool.submit(order.append, number) for number in range(50)]
+    jobs[-1].result(5)
+    assert order == list(range(50)) and _no_worker_is_left()
+
+
+def test_a_thread_that_cannot_be_started_leaves_no_job_behind(monkeypatch):
+    from supertable.streaming import runner
+
+    ran = []
+    pool = runner._JobPool(1)
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", MagicMock(side_effect=RuntimeError("can't start new thread")))
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            pool.submit(ran.append, "refused")
+    pool.submit(ran.append, "taken").result(5)
+    assert ran == ["taken"] and _no_worker_is_left()
 
 
 def test_duckdb_pool_default_cap_limits_concurrent_reader_growth():

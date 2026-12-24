@@ -201,22 +201,25 @@ def test_a_compaction_describes_what_is_left_and_says_so(lake):
 
 def test_a_failed_footer_is_left_for_later_writes_and_recovers(lake, monkeypatch):
     failed = lake.snapshot()["resources"][0]["file"]
-    original = lake.storage.read_bytes
+    # Of the class: every test shares the storage object, and undoing a change
+    # of a method on the object leaves a copy of the method there.
+    store = type(lake.storage)
+    original = store.read_bytes
 
-    def failing(path):
+    def failing(self, path):
         if path == failed:
             raise RuntimeError("injected transient footer failure")
-        return original(path)
+        return original(self, path)
 
     lake.lose_the_statistics()
-    monkeypatch.setattr(lake.storage, "read_bytes", failing)
+    monkeypatch.setattr(store, "read_bytes", failing)
     lake.append()
     # One selected footer failed and seven were not attempted. Its own file is
     # described, but the failed one must not be subtracted as if it were handled.
     assert (lake.files(), lake.described(), lake.left()) == (11, 3, 8)
     assert lake.keys() == list(range(11))
 
-    monkeypatch.setattr(lake.storage, "read_bytes", original)
+    monkeypatch.setattr(store, "read_bytes", original)
     lake.append()
     assert (lake.described(), lake.left()) == (7, 5)
     lake.append()

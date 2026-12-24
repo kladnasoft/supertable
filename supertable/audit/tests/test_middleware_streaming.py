@@ -186,3 +186,31 @@ def test_a_long_path_is_cut_in_the_event_of_a_refused_request(middleware_env, st
     assert len(emitted) == 1
     assert len(emitted[0]["resource_id"]) < 1100
     assert len(json.dumps(emitted[0])) < 3000
+
+
+@pytest.mark.parametrize("status,event", [
+    (401, "authentication/token_auth_failure"),
+    (403, "authorization/access_denied"),
+    (500, "system/health_check_failure"),
+])
+def test_a_lost_event_is_an_error_in_the_log_and_the_answer_goes_out(monkeypatch, caplog, status, event):
+    module = _load_middleware(monkeypatch)
+    import supertable.audit as audit_package
+
+    def refuse(**_kwargs):
+        raise audit_package.AuditDeliveryError("the queue is full")
+
+    monkeypatch.setattr(audit_package, "emit", refuse)
+
+    with caplog.at_level("ERROR", logger=module.logger.name):
+        response = _run_dispatch(module, _response([b"no"], status=status))
+
+        async def consume():
+            return [chunk async for chunk in response.body_iterator]
+
+        assert asyncio.run(consume()) == [b"no"]
+
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [(
+        "ERROR",
+        f"[audit] event not recorded: the queue is full — event: {event} of an HTTP {status} answer",
+    )]

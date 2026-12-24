@@ -52,30 +52,42 @@ def audit_redis():
 
 _LUA_XDEL_DEDUP = """
 local removed = redis.call('XDEL', KEYS[1], ARGV[1])
-redis.call('DEL', KEYS[2])
+redis.call('ZREM', KEYS[2], ARGV[2])
 return removed
 """
 
+# The events delivered within the last ttl seconds are one sorted set beside
+# the stream, scored with the clock of the server. Every delivery drops up to
+# 100 older ones, so none has a long clean-up to do.
 _LUA_XADD_DEDUP = """
 local stream = KEYS[1]
 local dedup = KEYS[2]
-local ttl = tonumber(ARGV[1])
-local maxlen = tonumber(ARGV[2])
-if redis.call('EXISTS', dedup) == 1 then return 'duplicate' end
-local reserved = redis.call('SET', dedup, '1', 'NX', 'EX', ttl)
-if not reserved then return 'duplicate' end
+local id = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local maxlen = tonumber(ARGV[3])
+local now = tonumber(redis.call('TIME')[1])
+if redis.call('ZADD', dedup, 'NX', now, id) == 0 then return 'duplicate' end
 local fields = {}
-for i = 3, #ARGV, 2 do
+for i = 4, #ARGV, 2 do
     fields[#fields + 1] = ARGV[i]
     fields[#fields + 1] = ARGV[i + 1]
 end
 local ok, stream_id = pcall(redis.call, 'XADD', stream, 'MAXLEN', '~', maxlen, '*', unpack(fields))
 if not ok then
-    redis.call('DEL', dedup)
+    redis.call('ZREM', dedup, id)
     error(stream_id)
 end
+redis.call('EXPIRE', dedup, ttl)
+local old = redis.call('ZCOUNT', dedup, '-inf', '(' .. (now - ttl))
+if old > 0 then redis.call('ZREMRANGEBYRANK', dedup, 0, math.min(old, 100) - 1) end
 return stream_id
 """
+
+
+def _dedup_member(event_id: str) -> str:
+    """What stands for an event in the sorted set: 128 bits of a hash, since an
+    event ID can be of any length and up to a day of them is kept."""
+    return hashlib.sha256(event_id.encode("utf-8")).hexdigest()[:32]
 
 
 # ---------------------------------------------------------------------------
@@ -174,13 +186,12 @@ class RedisAuditWriter:
             event_id = str(event.get("event_id") or "")
             if not event_id:
                 raise ValueError("Audit events require an event_id for idempotent delivery")
-            digest = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
             flat = {k: str(v) if not isinstance(v, str) else v for k, v in event.items()}
-            args = [str(self._dedup_ttl_sec), str(self._maxlen)]
+            args = [_dedup_member(event_id), str(self._dedup_ttl_sec), str(self._maxlen)]
             for field, value in flat.items():
                 args.extend((field, value))
             self._xadd_dedup(
-                keys=[self._stream, RK.audit_event_dedup(self._org, digest)],
+                keys=[self._stream, RK.audit_event_dedup(self._org)],
                 args=args,
                 client=pipe,
             )
@@ -298,10 +309,9 @@ class RedisAuditWriter:
                     if isinstance(event_id, bytes):
                         event_id = event_id.decode("utf-8")
                     if event_id:
-                        digest = hashlib.sha256(str(event_id).encode("utf-8")).hexdigest()
                         self._xdel_dedup(
-                            keys=[self._stream, RK.audit_event_dedup(self._org, digest)],
-                            args=[sid],
+                            keys=[self._stream, RK.audit_event_dedup(self._org)],
+                            args=[sid, _dedup_member(str(event_id))],
                             client=pipe,
                         )
                     else:

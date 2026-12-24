@@ -29,6 +29,9 @@ class Partitions:
     def list_partitions(self, org):
         return [f"{org}/__audit__/year={OLD:%Y}/month={OLD:%m}/day={OLD:%d}"]
 
+    def list_chain_proofs(self, org):
+        return []
+
     def delete(self, path):
         self.deleted.append(path)
 

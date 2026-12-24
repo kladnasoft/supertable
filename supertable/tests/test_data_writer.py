@@ -264,6 +264,19 @@ class TestValidation:
         with pytest.raises(ValueError, match="Invalid table name"):
             w.validation(df, bad_name, [], None, False)
 
+    def test_a_line_break_at_the_end_makes_no_new_table(self):
+        w = self._make_writer()
+        df = _polars_df({"a": [1]})
+        w.catalog.leaf_exists.return_value = False
+        with pytest.raises(ValueError, match="Invalid table name.*line break"):
+            w.validation(df, "orders\n", [], None, False)
+
+        # A table an older release created under the name goes on working.
+        w.catalog.leaf_exists.return_value = True
+        w.validation(df, "orders\n", [], None, False)
+        w.catalog.leaf_exists.assert_called_with(
+            w.super_table.organization, w.super_table.super_name, "orders\n")
+
     @pytest.mark.parametrize("good_name", [
         "valid_name",
         "_leading_underscore",

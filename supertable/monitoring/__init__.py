@@ -62,6 +62,7 @@ __all__ = [
     "MONITORING_SINK_TABLE_FOR",
     "MONITORING_SINK_TABLES",
     "MonitorPartition",
+    "acknowledge_monitoring_drain",
     "drain_partition",
     "iter_partition_chunks",
     "list_drainable_partitions",

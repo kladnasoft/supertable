@@ -19,6 +19,7 @@ would have failed a correct one.)
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
@@ -115,6 +116,29 @@ def test_a_reflection_without_row_ids_holds_no_row_the_vector_names(columns):
     cursor = view(columns, TombstoneDef(tombstone_path=PARTS))
     (sql,) = cursor.views()
     assert sql == "CREATE OR REPLACE TEMPORARY VIEW tv_abc AS SELECT src.`id`, src.`name` FROM st_abc AS src"
+
+
+@pytest.mark.parametrize("columns, vector, condition", [
+    (["id", "__rowid__"], None, "WHERE src.`__rowid__` IS NOT NULL"),
+    (["id", "__rowid__"], PARTS, "WHERE src.`__rowid__` IS NOT NULL"),
+    (["id"], None, "WHERE false"),
+    (["id"], PARTS, "WHERE false"),
+])
+def test_an_odata_read_leaves_out_the_rows_without_an_id(columns, vector, condition):
+    cursor = view(columns, TombstoneDef(tombstone_path=vector, with_id_only=True))
+    sql = cursor.views()[-1]
+    assert sql.endswith(condition)
+    assert ("LEFT ANTI JOIN" in sql) is (vector is not None and "__rowid__" in columns)
+
+
+def test_an_odata_read_shares_no_session_with_another_read():
+    def key(definition):
+        reflection = SimpleNamespace(supers=[], tombstone_views={"t": definition} if definition else {}, rbac_views={})
+        return spark_thrift._spark_session_key({}, "org", reflection, SimpleNamespace(get_table_tuples=lambda: []))
+    keys = [key(definition) for definition in (
+        None, TombstoneDef(with_id_only=True), TombstoneDef(PARTS, "v1", tuple(PARTS)),
+        TombstoneDef(PARTS, "v1", tuple(PARTS), with_id_only=True))]
+    assert len(set(keys)) == 4
 
 
 def test_a_describe_that_fails_fails_the_query():

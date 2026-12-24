@@ -161,6 +161,25 @@ def test_a_row_filtered_role_gets_no_bounds(lake):
         assert not values, (
             f"{column} still carries values for a row-filtered role: {values[:3]}"
         )
+    # Nothing is said of a bound that is not shown.
+    assert set(frame.select("min_is_exact", "max_is_exact").rows()) == {(None, None)}
+
+
+def test_a_table_with_replaced_rows_shows_no_bounds_and_calls_none_exact(lake):
+    """The bounds can be those of a row that is gone, whoever asks."""
+    from supertable.data_reader import DataReader, Status
+    from supertable.data_writer import DataWriter
+
+    writer = DataWriter(super_name=SUPER, organization=ORG)
+    for rows in (ROWS, [dict(ROWS[0], salary=50_000)]):
+        writer.write("superadmin", "replaced", pa.Table.from_pylist(rows, schema=SCHEMA), ["id"])
+    frame, status, message = DataReader(
+        super_name=SUPER, organization=ORG, query="SHOW STATS replaced").execute(role_name="superadmin")
+    assert status is Status.OK, message
+    assert frame.height
+    assert set(frame.select(*VALUE_COLUMNS, "min_is_exact", "max_is_exact").rows()) == {(None,) * 10}
+    # The file still has them, which is how a caller tells that they are hidden.
+    assert frame["stats_available"].all()
 
 
 def test_the_out_of_filter_value_is_not_reachable(lake):
@@ -211,6 +230,7 @@ def test_an_unrestricted_role_sees_everything(lake, role):
 
     row = frame.filter(pl.col("column_name") == "salary").to_dicts()[0]
     assert row["min_bigint"] == 40_000
+    assert (row["min_is_exact"], row["max_is_exact"]) == (True, True)
     assert row["max_bigint"] == US_SALARY, (
         "an unrestricted role must still get real bounds"
     )

@@ -11,7 +11,7 @@ from supertable.redis_catalog import RedisCatalog
 
 catalog = RedisCatalog()
 token = catalog.acquire_simple_lock(
-    "acme", "sales", "orders", ttl_s=30, timeout_s=60
+    "acme", "sales", "orders", ttl_s=30, timeout_s=60, for_write=True
 )
 if token is None:
     raise TimeoutError("The table lock could not be acquired")
@@ -24,17 +24,19 @@ finally:
     catalog.release_simple_lock("acme", "sales", "orders", token)
 ```
 
-Each acquisition creates a fresh UUID-hex token. Redis `SET key token NX EX ttl` succeeds only while the key is absent. A held lock is identified by both its key and token; a second acquire call is not reentrant.
+Each acquisition creates a fresh UUID-hex token, or uses the one passed as `token=`. Redis `SET key token NX EX ttl` succeeds only while the key is absent. A held lock is identified by both its key and token; a second acquire call is not reentrant.
+
+`for_write=True` is what `write()` and `compact()` pass: the lock is then taken by a script that also looks for a pending drop of the table or of the lake, and raises `DeletionInProgressError` when it finds one. Releasing a table lock also gives up the storage claim that was taken under its token.
 
 | Method | Result and defaults |
 | --- | --- |
-| `acquire(key, ttl_s=30, timeout_s=30, retry_interval=0.05)` | Token on success; `None` when another owner held the lock until the deadline; raises when Redis refuses the request or does not answer |
+| `acquire(key, ttl_s=30, timeout_s=30, retry_interval=0.05, *, token=None)` | Token on success; `None` when another owner held the lock until the deadline; raises when Redis refuses the request or does not answer |
 | `is_held(key, token)` | True only if Redis holds that token and it has not been recorded as lost |
 | `is_known_lost(key, token)` | True when the heartbeat has recorded that token's loss of the key; no Redis call |
-| `release(key, token)` | True only when a Lua comparison deletes the matching token |
+| `release(key, token, strict=False)` | True only when a Lua comparison deletes the matching token. With `strict=True` an error of Redis is raised instead of returning false; the local renewal has stopped either way |
 | `extend(key, token, ttl_ms)` | True only when a Lua comparison renews the matching token with `PEXPIRE` |
 
-TTL and acquire timeout are converted to whole seconds and clamped to at least one second. The retry loop uses wall-clock time. `is_held()` returns false on a Redis error. Release and extension return false on Redis errors.
+TTL and acquire timeout are converted to whole seconds and clamped to at least one second, so `timeout_s=0` still waits for up to a second. The retry loop uses wall-clock time. `is_held()` returns false on a Redis error, and so do `release()` without `strict` and `extend()`.
 
 Only a held lock is waited for. A request that Redis refuses raises at once, with the error Redis gave and an ERROR line in the log: no memory left (`OOM`), a disk Redis cannot save to (`MISCONF`), too few replicas in step (`NOREPLICAS`), a read-only server (`READONLY`), missing rights (`NOPERM`), a missing or wrong password (`NOAUTH`, `WRONGPASS`). Nothing was written, and the call can be repeated once the cause is gone. A lost connection, a timeout, a failover that Sentinel handles and the refusals that end by themselves (`BUSY`, `LOADING`, `MASTERDOWN`, `CLUSTERDOWN`, `TRYAGAIN`) are tried again until the deadline; the first is logged as a warning. If the deadline comes without an answer, `acquire()` raises `TimeoutError` with the last error as its cause.
 
@@ -44,7 +46,7 @@ Releasing an expired token cannot delete a new owner's token: comparison and del
 
 After the first successful acquisition, the lock manager starts a daemon heartbeat thread. It tracks each held key with its token and TTL in milliseconds. It renews all held entries every half of the smallest TTL, with a minimum interval of one second.
 
-When renewal returns false, the manager removes that token from its held set and records it as lost. Up to 1,024 lost `(key, token)` pairs are retained. Subsequent `is_held()` checks for those pairs immediately return false. The heartbeat does not reacquire a lost lock or interrupt application code already running.
+When a renewal fails, because the key no longer holds the token or because Redis did not answer the request, the manager removes that token from its held set and records it as lost. Up to 1,024 lost `(key, token)` pairs are retained. Subsequent `is_held()` checks for those pairs immediately return false. The heartbeat does not reacquire a lost lock or interrupt application code already running.
 
 The heartbeat stops when the held set is empty: after the last release, and after it has itself recorded the loss of the last held token. A lock acquired while it stops starts a new heartbeat. One `atexit` handler attempts to release the tokens still held at process exit. It tracks each manager while that manager holds a lock. A process exit that bypasses cleanup leaves expiry as the recovery mechanism.
 
@@ -62,7 +64,9 @@ The writer publishes through `RedisCatalog.commit_leaf_and_bump_root()`: one Lua
 
 The same script compares the version of the leaf the snapshot was built from, so a table that was published to since this writer read it is not overwritten even when the lock key holds this writer's token (`SnapshotSupersededError`). Only a commit whose answer was lost is retried, using the same script and comparisons; a definite refusal is not. Before concluding an unanswered attempt, the writer gives up the lock (`give_up_simple_lock()`) and then reads the leaf/snapshot ancestry or operation receipt, so a commit still on its way finds the lock gone. See [what a failed commit means](06_data_writer.md#what-a-failed-commit-means).
 
-Atomic publication is mandatory. A missing lock token, a catalog without `commit_leaf_and_bump_root`, or a malformed reply refuses the write before either the leaf or root changes. The commit script performs ownership and expected-version checks together with publication; there is no compatibility path that performs those as separate Redis operations. See [catalog consistency](05_redis_catalog.md) for the exact atomic operations.
+The script also refuses to publish for a table or a lake with a pending drop (`DeletionInProgressError`), and for a lake that has become a live replica or was set read-only since the write began (`PermissionError`).
+
+Atomic publication is mandatory. A missing lock token, or a catalog without `commit_leaf_and_bump_root`, refuses the write before either the leaf or root changes. After an error or a reply that is not understood, the writer reads the table to see whether the commit is in. The commit script performs ownership and expected-version checks together with publication; there is no compatibility path that performs those as separate Redis operations. See [catalog consistency](05_redis_catalog.md) for the exact atomic operations.
 
 ## Lock key scope
 
@@ -75,14 +79,14 @@ Different simple tables use different keys. `RoleManager` also uses a leaf lock 
 
 ## Staging and pipe locks
 
-[Staging](../supertable/staging_area.py) and [SuperPipe](../supertable/super_pipe.py) implement their own `_with_lock()` operations using the same stage key. This makes staging mutations and pipe-definition mutations contend with one another.
+[Staging](../supertable/staging_area.py) and [SuperPipe](../supertable/super_pipe.py) take the same stage key in their own `_with_lock()`, through the catalog's `RedisLocking` with its heartbeat. Staging mutations and pipe-definition mutations therefore wait for one another.
 
-| Caller | Lease | Acquisition behavior |
+| Caller | Lease | When the stage is busy |
 | --- | --- | --- |
-| `Staging._with_lock()` | 30 seconds | One `SET NX` attempt; contention raises `RuntimeError` |
-| `SuperPipe._with_lock()` | 10 seconds | One `SET NX` attempt; contention raises `RuntimeError` |
+| `Staging._with_lock()` | 30 seconds, renewed | Tries again for up to one second, then raises `RuntimeError` |
+| `SuperPipe._with_lock()` | 10 seconds, renewed | Tries again for up to one second, then raises `RuntimeError` |
 
-Both use token-checked Lua deletion in `finally`. Neither starts a heartbeat, retries acquisition, or checks ownership before completing the callback. A callback that outlives its TTL continues executing after the key can be acquired elsewhere. The catalog's `acquire_stage_lock()` wrapper uses the renewable lock manager, but these two callers do not use that wrapper.
+Both ask Redis whether the lock is still theirs before a change and once more after the operation, and raise `LockLostError` when it is not. On local storage each file change of a stage asks as well, and on every storage each removal when a stage is deleted. An operation that has already changed something when the lock is lost is not undone; an upload takes its own file out of the index again ([ingestion](07_ingestion.md)). The token-checked release is in `finally`.
 
 ## FileLocking
 

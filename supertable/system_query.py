@@ -422,7 +422,16 @@ def _judge(root: exp.Expression) -> None:
 _ROW_PREDICATE_NAME = "__st_row_predicate__"
 _ROW_PREDICATE_SELECT = f"SELECT 1 FROM {_ROW_PREDICATE_NAME} WHERE "
 
+#: Written like a column, and answered by DuckDB itself where no column has
+#: the name.
+_NAMES_DUCKDB_ANSWERS = frozenset({
+    "current_catalog", "current_date", "current_role", "current_schema",
+    "current_time", "current_timestamp", "current_user", "localtime",
+    "localtimestamp", "session_user", "user",
+})
+
 _NOT_ONE_EXPRESSION = "the row predicate is not a single SQL expression"
+_NO_CONDITION = "a row predicate must be a boolean expression"
 _READS_ELSEWHERE = (
     "a row predicate may read the row it filters and nothing else; "
     "subqueries are not permitted in one"
@@ -527,7 +536,7 @@ def _judge_row_predicate_as_sqlglot_reads_it(text: str) -> None:
     if condition is None:
         raise ValueError(_NOT_ONE_EXPRESSION)
     if isinstance(condition, (exp.Array, exp.Map, exp.Struct, exp.Tuple, exp.Literal)):
-        raise ValueError("a row predicate must be a boolean expression")
+        raise ValueError(_NO_CONDITION)
     written = root.sql(dialect="duckdb", comments=False)
     if written != _ROW_PREDICATE_SELECT + condition.sql(dialect="duckdb", comments=False):
         raise ValueError(_NOT_ONE_EXPRESSION)
@@ -588,7 +597,7 @@ def _judge_row_predicate_as_duckdb_reads_it(text: str) -> None:
         raise ValueError(_NOT_ONE_EXPRESSION)
 
     pending = [argument]
-    hazards, parameters, only_the_row = [], set(), True
+    hazards, parameters, columns, only_the_row = [], set(), set(), True
     while pending:
         item = pending.pop()
         if isinstance(item, dict):
@@ -600,6 +609,8 @@ def _judge_row_predicate_as_duckdb_reads_it(text: str) -> None:
                 lhs = item.get("lhs") or {}
                 for named in [lhs, *(lhs.get("children") or [])]:
                     parameters.update(name.casefold() for name in named.get("column_names") or [])
+            if item.get("class") == "COLUMN_REF":
+                columns.add(str((item.get("column_names") or [""])[0]).casefold())
             if is_a_hazard(item):
                 hazards.append(item)
             name = item.get("function_name")
@@ -615,6 +626,33 @@ def _judge_row_predicate_as_duckdb_reads_it(text: str) -> None:
         refuse_a_hazard(item, lambda column: (
             only_the_row and str((column.get("column_names") or [""])[0]).casefold() not in parameters,
             None))
+
+    # Under one of DuckDB's own names there may be a BOOLEAN column, so the
+    # bare name is left to the read.
+    if (not columns - parameters - _NAMES_DUCKDB_ANSWERS
+            and argument.get("class") != "COLUMN_REF"):
+        _refuse_a_constant_that_is_no_condition(text)
+
+
+def _refuse_a_constant_that_is_no_condition(text: str) -> None:
+    """Refuse *text*, which reads no column, unless its type is BOOLEAN.
+
+    DuckDB takes a number for a condition, true when it is not 0: ``-1`` as a
+    filter lets every row through. The type is asked for with ``DESCRIBE``,
+    which runs nothing; the text has been judged by now. One that does not
+    bind here is left to the read.
+    """
+    import duckdb
+
+    con = duckdb.connect(config={"autoinstall_known_extensions": "false"})
+    try:
+        kind = con.execute(f"DESCRIBE SELECT ({text})").fetchone()[1]
+    except duckdb.Error:
+        return
+    finally:
+        con.close()
+    if kind != "BOOLEAN":
+        raise ValueError(_NO_CONDITION)
 
 
 def _selects_from_nothing(subquery: Any) -> bool:

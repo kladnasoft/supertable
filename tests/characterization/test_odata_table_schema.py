@@ -24,9 +24,13 @@ import pytest
 from supertable import meta_reader as meta_reader_module
 from supertable.data_reader import DataReader, Status
 from supertable.data_writer import DataWriter
+from supertable.engine import duckdb as engine_duckdb
+from supertable.engine import engine_common
+from supertable.engine.engine_enum import Engine
 from supertable.meta_reader import MetaReader
 from supertable.odata import row_identity
 from supertable.odata.row_identity import count_rows_without_id, verify_stable_identity
+from supertable.odata.stream import query_odata_sql_stream
 from supertable.rbac.role_manager import RoleManager
 from supertable.redis_catalog import RedisCatalog
 from supertable.redis_keys import meta_leaf, rbac_role_doc
@@ -308,6 +312,102 @@ def test_a_setting_keys_such_a_table_as_before(before_row_ids, footers, monkeypa
         row_identity.settings, SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID=True))
     assert before_row_ids.get_odata_table_schema("orders", ROLE)
     assert footers == []
+
+
+def _odata(sql, **page):
+    return [tuple(row.values()) for batch in query_odata_sql_stream(ORG, SUPER, sql, ROLE, engine=Engine.DUCKDB, **page)
+            for row in batch.to_pylist()]
+
+
+@pytest.fixture(params=["kept views", "a table made for the query"])
+def with_and_without_ids(before_row_ids, monkeypatch, request):
+    """Rows 1 to 3 have no id, 4 to 7 have one; served all the same."""
+    monkeypatch.setattr(row_identity, "settings", dataclasses.replace(
+        row_identity.settings, SUPERTABLE_ODATA_ALLOW_ROWS_WITHOUT_ID=True))
+    if request.param != "kept views":
+        monkeypatch.setattr(engine_common, "settings", dataclasses.replace(
+            engine_common.settings, SUPERTABLE_DUCKDB_MATERIALIZE="table"))
+    _append(4, 5, 6, 7)
+    assert before_row_ids.get_odata_table_schema("orders", ROLE)
+
+
+@pytest.mark.parametrize("by", ["this release", "an older release"])
+@pytest.mark.parametrize("direction, expected", [
+    (None, [[4, 5], [6, 7]]), ("asc", [[4, 5], [6, 7]]), ("desc", [[7, 6], [5, 4]])])
+def test_no_page_of_a_feed_holds_a_row_without_an_id(with_and_without_ids, by, direction, expected):
+    """The first page had them, and of a feed sorted by a column every one:
+    only the row id a page is resumed after was compared with theirs."""
+    if by == "an older release":
+        _say_nothing_of_ids()
+    pages, boundary = [], None
+    while page := _odata(f"SELECT id, __rowid__ FROM orders ORDER BY {f'id {direction}, ' if direction else ''}__rowid__",
+                         max_total_rows=2, continuation_boundary=boundary):
+        assert all(rowid is not None for _, rowid in page), page
+        pages.append([row_id for row_id, _ in page])
+        boundary = {"row_identity": page[-1][1], "order": [
+            {"column": "id", "direction": direction, "value": page[-1][0]}] if direction else []}
+    assert pages == expected
+
+
+def test_no_bound_count_or_sum_of_a_feed_includes_a_row_without_an_id(with_and_without_ids):
+    # The three come first, and took the places of the first three.
+    assert [row_id for row_id, _ in _odata("SELECT id, __rowid__ FROM orders ORDER BY id LIMIT 3")] == [4, 5, 6]
+    assert _odata("SELECT count(*), sum(id) FROM orders") == [(4, 22)]
+    assert _odata("SELECT count(*) FROM orders a JOIN orders b ON a.name = b.name") == [(16,)]
+    # The one file this reads has no row ids at all, which was an error.
+    assert _odata("SELECT id, __rowid__ FROM orders WHERE id < 3 ORDER BY __rowid__", max_total_rows=5) == []
+    assert _odata("SELECT count(*) FROM orders WHERE id < 3") == [(0,)]
+
+    DataWriter(super_name=SUPER, organization=ORG).write(
+        role_name=ROLE, simple_name="orders", overwrite_columns=["id"], delete_only=True, data=pl.DataFrame({"id": [5]}))
+    assert _odata("SELECT count(*), sum(id) FROM orders") == [(3, 17)]
+    assert _odata("SELECT id, __rowid__ FROM orders WHERE id < 3 ORDER BY __rowid__") == []
+
+    # Every other read has the rows.
+    frame, _, message = DataReader(SUPER, ORG, "SELECT id FROM orders ORDER BY id").execute(role_name=ROLE)
+    assert frame["id"].to_list() == [1, 2, 3, 4, 6, 7], message
+    with DataReader(SUPER, ORG, "SELECT id, __rowid__ FROM orders").stream(
+            ROLE, engine=Engine.DUCKDB, expose_rowid=True) as handle:
+        assert sum(batch.num_rows for batch in handle.batches()) == 6
+
+
+@pytest.mark.parametrize("exposed", [True, False])
+@pytest.mark.parametrize("where", ["", " WHERE id < 3"])
+def test_the_row_id_is_shown_only_to_the_reader_who_asks_for_it(with_and_without_ids, where, exposed):
+    """Also where the files read have no row ids, and no row is left."""
+    with DataReader(SUPER, ORG, f"SELECT * FROM orders{where}").stream(
+            ROLE, engine=Engine.DUCKDB, expose_rowid=exposed, with_id_only=True) as handle:
+        assert sum(batch.num_rows for batch in handle.batches()) == (0 if where else 4)
+        assert ("__rowid__" in handle.schema.names) is exposed
+
+
+@pytest.mark.parametrize("by", ["this release", "an older release"])
+def test_a_query_of_another_service_has_the_rows_without_an_id(with_and_without_ids, by):
+    """dataisland-core's MCP server reads its queries and exports through the
+    same function, with a source of its own, and keys no row."""
+    if by == "an older release":
+        _say_nothing_of_ids()
+    assert _odata('SELECT count(*), sum(id) FROM "orders"', source="mcp") == [(7, 28)]
+    assert [row[0] for row in _odata("SELECT id FROM orders ORDER BY id LIMIT 3", source="mcp")] == [1, 2, 3]
+    assert sorted(row[0] for row in _odata('SELECT id, name FROM "orders"', source="mcp", max_total_rows=100)) == list(range(1, 8))
+    assert _odata("SELECT count(*) FROM orders WHERE id < 3", source="mcp") == [(2,)]
+    assert _odata('SELECT count(*) FROM "orders"', source="odata") == [(4,)]
+
+
+def test_a_table_whose_rows_all_have_ids_is_read_as_before(reader, footers, monkeypatch):
+    asked = []
+    real = engine_duckdb.tombstone_select
+    monkeypatch.setattr(engine_duckdb, "tombstone_select",
+                        lambda *args, **kwargs: (asked.append(kwargs), real(*args, **kwargs))[1])
+    page = "SELECT id, __rowid__ FROM orders ORDER BY __rowid__"
+    rows = _odata(page)
+    assert rows and all("with_id_only" not in kwargs for kwargs in asked)
+    # Entries that say nothing: the condition is there, and nothing more is
+    # read, until the process has counted the rows of the files.
+    _say_nothing_of_ids()
+    assert _odata(page) == rows and asked[-1]["with_id_only"] is True and footers == []
+    assert reader.get_odata_table_schema("orders", ROLE)
+    assert _odata(page) == rows and "with_id_only" not in asked[-1]
 
 
 def test_a_compaction_gives_no_row_an_id(before_row_ids):

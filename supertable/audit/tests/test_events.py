@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import re
 import time
@@ -297,3 +298,13 @@ class TestActionConstants:
         assert Actions.DATA_WRITE == "data_write"
         assert Actions.ROLE_CREATE == "role_create"
         assert Actions.RETENTION_EXECUTE == "retention_execute"
+
+
+def test_the_hash_of_an_event_of_texts_is_what_it_always_was():
+    """Chains of earlier releases are verified with it."""
+    event = AuditEvent(
+        event_id="e1", timestamp_ms=1_700_000_000_000, organization="acme", action="login",
+        actor_id="u1", detail='{"a":1}', instance_id="host-1")
+    content = {k: v for k, v in event.to_dict().items() if k not in ("chain_hash", "instance_id")}
+    text = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert event.event_hash() == hashlib.sha256(text.encode()).hexdigest()

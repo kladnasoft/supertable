@@ -4810,6 +4810,7 @@ return ARGV[1]
             logger.info(f"[redis-catalog] spark thrift registered: {org}/{cluster_id}")
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] register_spark_cluster error: {e}")
+            raise
 
 
 
@@ -4909,6 +4910,7 @@ return ARGV[1]
             logger.info(f"[redis-catalog] spark plug registered: {org}/{plug_id}")
         except redis.RedisError as e:
             logger.error(f"[redis-catalog] register_spark_plug error: {e}")
+            raise
 
 
 
