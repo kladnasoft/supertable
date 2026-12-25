@@ -2,7 +2,7 @@
 
 These pages describe the active Python source tree, reviewed on 2026-12-24. Each chapter is checked against executable code and configuration declarations, using the existing documentation filenames as the chapter structure. Source links provide the implementation reference for each behavioral statement.
 
-`pyproject.toml`, `setup.py` and the package version identify this tree as `4.0.0`.
+`pyproject.toml`, `setup.py` and the package version identify this tree as `4.0.1`.
 
 ## Start here
 

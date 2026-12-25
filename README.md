@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-KSPUL--1.2-blue)
-![Version](https://img.shields.io/badge/version-4.0.0-brightgreen)
+![Version](https://img.shields.io/badge/version-4.0.1-brightgreen)
 
 **SuperTable — versioned data lake library for SQL analytics.**
 

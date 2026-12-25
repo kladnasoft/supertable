@@ -4,6 +4,30 @@ This page compares 4.0.0 with 3.5.8. It is a major version because calls that 3.
 
 Before you upgrade, read [upgrading mixed-version lakes](17_releases_of_two_ages.md): the order of the steps, what processes of both versions do to each other, and how to go back. The changed defaults are listed in [configuration](02_configuration.md#what-to-check-when-upgrading-to-400). This page has the changes a caller or an operator can meet.
 
+## 4.0.1
+
+Two repairs; everything else on this page holds for 4.0.1 as well. Take 4.0.1 wherever people write their own SQL: with either fault one short query stops a service for everybody. It reads and writes the same lakes as 4.0.0, and processes of the two can run side by side.
+
+**A query that ended the process.** In 4.0.0 a query result with a union inside a struct ended the whole process when the column also held a large whole number (`HUGEINT`):
+
+```sql
+SELECT {'a': union_value(n := id::HUGEINT)} AS v FROM orders
+```
+
+A `DECIMAL(38,0)` did the same, and so did writing an Arrow table with a time in such a column and a NULL among its structs. In 4.0.1 `stream` gives the rows, as in 3.5.8; `execute` and `query_sql` answer with an error that names the column, because no frame holds a union: cast it in the query. The write is refused with a `ValueError`: no table can store a union.
+
+**A query that is read for minutes.** Some texts double the work of reading them with every level: joins without `ON` or `USING`, or calls such as `date(date(...))` inside each other. In 4.0.0 and all releases before it, 16 such joins, a query of 127 characters, took about ten seconds to read, and every further join doubled that; no deadline ended it, because the query had not started yet. 4.0.1 counts the work and refuses such a text in less than a second: `The query takes too long to read. Give every JOIN an ON or a USING, ...`.
+
+An ordinary query is read as before, however long it is. These are refused now, also where 4.0.0 would have read them in the end:
+
+- 12 or more `NATURAL JOIN`s or `POSITIONAL JOIN`s in a row; write `USING`;
+- 16 or more `->` in a row (write one path, `j->'$.a.b.c'`), or as many lambdas inside each other;
+- a `CUBE` of 13 or more columns, two `ROLLUP`s of 35 or more each, or a `PIVOT` that makes more than about 10,000 columns;
+- `CASE x WHEN` with another such CASE in its `x`, more than about six deep;
+- a `WINDOW w AS (...)` of many columns that hundreds of calls use.
+
+See [the read gate](09_query_engine.md#1-parse-and-resolve-the-query).
+
 ## Upgrade in short
 
 1. **Redis.** The catalog lives in Redis, so it must survive a restart. On a running server set `CONFIG SET appendonly yes` first, wait until the log is written, and change the configuration file afterwards; a server restarted with the option and without the log starts empty. See [what Redis has to keep](05_redis_catalog.md#what-redis-has-to-keep).
