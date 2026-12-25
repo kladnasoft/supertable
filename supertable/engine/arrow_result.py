@@ -111,7 +111,7 @@ import pyarrow as pa
 from supertable.config.defaults import logger
 from supertable.utils.arrow_maps import _list_of, _maps_as_lists
 from supertable.utils.polars_after_fork import made_by_a_fork, refuse_a_pool_without_threads
-from supertable.utils.schema import iter_arrow_arrays, iter_arrow_types
+from supertable.utils.schema import iter_arrow_arrays, iter_arrow_types, struct_fields
 
 
 #: What an INTERVAL of days and time is returned as.
@@ -177,11 +177,11 @@ def _arrays_inside(array) -> tuple:
             pa.field("key", kind.key_type, nullable=False),
             pa.field("value", kind.item_type),
         ]))).flatten()
-        return tuple(entries.flatten())
+        return struct_fields(entries)
     if _list_of(kind) is not None:
         return (array.flatten(),)
     if pa.types.is_struct(kind):
-        return tuple(array.flatten())
+        return struct_fields(array)
     if pa.types.is_union(kind):
         return tuple(array.field(at) for at in range(kind.num_fields))
     return ()

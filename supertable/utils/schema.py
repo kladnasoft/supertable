@@ -43,6 +43,27 @@ def iter_arrow_types(dtype: pa.DataType) -> Iterator[pa.DataType]:
         yield from iter_arrow_types(child)
 
 
+def _is_laid_out_as_a_union(dtype: pa.DataType) -> bool:
+    while isinstance(dtype, pa.BaseExtensionType):
+        dtype = dtype.storage_type
+    return pa.types.is_union(dtype)
+
+
+def struct_fields(array: pa.StructArray) -> tuple[pa.Array, ...]:
+    """The fields of a struct, without the values under a struct that is NULL.
+
+    ``flatten`` marks those values as NULL, in every field.  A union has no
+    place for such a mark, and Arrow does not raise there, it stops the
+    process: with a union among the fields the NULL structs are left out
+    first, and each field is as short as what is left.
+    """
+    if not any(_is_laid_out_as_a_union(field.type) for field in array.type):
+        return tuple(array.flatten())
+    if array.null_count:
+        array = array.filter(array.is_valid())
+    return tuple(array.field(at) for at in range(array.type.num_fields))
+
+
 def arrow_child_arrays(array: pa.Array) -> tuple[pa.Array, ...]:
     """Return children with values under null or inactive parents omitted."""
     dtype = array.type
@@ -56,11 +77,11 @@ def arrow_child_arrays(array: pa.Array) -> tuple[pa.Array, ...]:
             pa.field("key", dtype.key_type, nullable=False),
             pa.field("value", dtype.item_type),
         ]))
-        return tuple(array.cast(entries).flatten().flatten())
+        return struct_fields(array.cast(entries).flatten())
     if _list_of(dtype) is not None:
         return (array.flatten(),)
     if pa.types.is_struct(dtype):
-        return tuple(array.flatten())
+        return struct_fields(array)
     if pa.types.is_union(dtype):
         type_codes = pa.Array.from_buffers(pa.int8(), len(array),
                                            [None, array.buffers()[1]], offset=array.offset)
