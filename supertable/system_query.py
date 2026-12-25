@@ -36,6 +36,7 @@ from typing import Any, Optional, Tuple
 
 from supertable.utils.engine_hazards import is_a_hazard, refuse_a_hazard
 from supertable.utils.sql_compat import normalize_and_parse, texts_and_statements
+from supertable.utils.sql_read import QueryTooTangled, limited
 
 
 class CommandKind(Enum):
@@ -537,8 +538,12 @@ def _judge_row_predicate_as_sqlglot_reads_it(text: str) -> None:
         raise ValueError(_NOT_ONE_EXPRESSION)
     if isinstance(condition, (exp.Array, exp.Map, exp.Struct, exp.Tuple, exp.Literal)):
         raise ValueError(_NO_CONDITION)
-    written = root.sql(dialect="duckdb", comments=False)
-    if written != _ROW_PREDICATE_SELECT + condition.sql(dialect="duckdb", comments=False):
+    try:
+        written, alone = (tree.sql(dialect=limited("duckdb"), comments=False)
+                          for tree in (root, condition))
+    except QueryTooTangled as error:
+        raise ValueError(str(error)) from None
+    if written != _ROW_PREDICATE_SELECT + alone:
         raise ValueError(_NOT_ONE_EXPRESSION)
 
     for node in condition.walk():

@@ -45,6 +45,7 @@ from supertable.engine.engine_common import (
 )
 from supertable.utils.engine_reading import name_as_compared
 from supertable.utils.sql_compat import table_reading_keys
+from supertable.utils.sql_read import limited
 
 HIDDEN_COLUMNS = ("__rowid__", "__timestamp__")
 
@@ -848,7 +849,7 @@ def name_casts(sql: str) -> str:
     Spark calls ``CAST(id AS VARCHAR)`` ``id``, and ``ORDER BY id`` then
     sorts by the text. The result takes its names from DuckDB
     (:func:`result_schema`)."""
-    parsed = sqlglot.parse_one(sql, read="duckdb")
+    parsed = sqlglot.parse_one(sql, read=limited("duckdb"))
     named = 0
     for select in list(parsed.find_all(exp.Select)):
         for item in select.expressions:
@@ -861,7 +862,7 @@ def name_casts(sql: str) -> str:
                     if sorted_by == value:
                         sorted_by.replace(exp.column(name, quoted=True))
                 item.replace(exp.alias_(item.copy(), name, quoted=True))
-    return parsed.sql(dialect="duckdb", comments=False) if named else sql
+    return parsed.sql(dialect=limited("duckdb"), comments=False) if named else sql
 
 
 def not_proven(reflection, parser) -> Optional[SparkQueryNotProven]:

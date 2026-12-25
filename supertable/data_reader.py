@@ -20,6 +20,7 @@ from supertable.utils.timer import Timer
 from supertable.query_plan_manager import QueryPlanManager
 from supertable.utils.sql_parser import SQLParser
 from supertable.utils.sql_compat import normalize_read_sql, parse_read_one
+from supertable.utils.sql_read import limited
 from supertable.plan_extender import extend_execution_plan
 from supertable.engine.plan_stats import PlanStats
 from supertable.rbac.access_control import policy_snapshot_columns, restrict_read_access
@@ -1081,7 +1082,7 @@ def _ensure_sql_limit(sql: str, default_limit: int) -> str:
     # No comments: SQLGlot writes a line comment back out as ``/* text */``
     # without escaping a ``*/`` inside the text, so a comment written out
     # again can end early and leave the rest of itself standing as SQL.
-    return normalize_read_sql(capped.sql(dialect="duckdb", comments=False))
+    return normalize_read_sql(capped.sql(dialect=limited("duckdb"), comments=False))
 
 
 def _top_level_row_bound(parsed: exp.Expression) -> Optional[int]:

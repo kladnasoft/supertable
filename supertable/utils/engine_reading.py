@@ -2934,9 +2934,10 @@ def _written_by_sqlglot(
 
         from supertable.engine.engine_common import write_query_for_transpiling
         from supertable.utils.sql_compat import table_reading_keys, written_table
+        from supertable.utils.sql_read import limited
 
         names: Dict[str, str] = {}
-        for table, key in table_reading_keys(sqlglot.parse_one(sql, read="duckdb")):
+        for table, key in table_reading_keys(sqlglot.parse_one(sql, read=limited("duckdb"))):
             if key is None:
                 continue
             schema, name, alias = written_table(table)

@@ -14,6 +14,7 @@ from supertable.data_classes import PredInterval, TableDefinition
 from supertable.utils import engine_reading as _engine_reading
 from supertable.utils.hidden_names import hidden_name_asked
 from supertable.utils.sql_compat import normalize_and_parse, table_reading_keys, written_table
+from supertable.utils.sql_read import limited
 
 
 # ---------------------------------------------------------------------------
@@ -584,7 +585,7 @@ class SQLParser:
                 if len(statements) != 1:
                     raise ValueError("the query must contain one executable statement")
                 return statements[0]
-            return sqlglot.parse_one(query, read=dialect)
+            return sqlglot.parse_one(query, read=limited(dialect))
         except ParseError as e:
             message = SQLParser._build_parse_error_message(e)
             raise ValueError(f"Failed to parse SQL query: {message}") from None
@@ -828,7 +829,7 @@ class SQLParser:
             return [True] * len(found)
         if self._reading is None or not found:
             return [False] * len(found)
-        written = [condition.sql(dialect="duckdb", comments=False)
+        written = [condition.sql(dialect=limited("duckdb"), comments=False)
                    for _, _, _, _, condition, _ in found]
         digests = _engine_reading.conditions_as_read(written)
         by_tables = {}

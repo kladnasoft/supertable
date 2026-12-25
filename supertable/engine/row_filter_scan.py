@@ -29,6 +29,7 @@ from supertable.config.defaults import logger
 from supertable.engine.decimal_scan import KIND_FAR, KIND_WIDE
 from supertable.engine.engine_common import _as_read_together, duckdb_type_for_polars, quote_identifier
 from supertable.utils.helper import fold_column_name
+from supertable.utils.sql_read import limited
 
 _NUMBERS = frozenset({"small", "integer", "decimal", "float", "double"})
 _COMPARISONS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Between, exp.In,
@@ -143,7 +144,7 @@ class _Compared:
 @lru_cache(maxsize=512)
 def _columns_compared(where_clause: str) -> Optional[Dict[str, _Compared]]:
     try:
-        condition = sqlglot.parse_one(where_clause, read="duckdb")
+        condition = sqlglot.parse_one(where_clause, read=limited("duckdb"))
     except Exception:
         return None
     if condition is None or condition.find(exp.Query, exp.Star) is not None:

@@ -46,6 +46,7 @@ from supertable.engine.engine_common import (
 )
 from supertable.utils.diagnostic_redaction import redact_diagnostic
 from supertable.utils.helper import fold_column_name
+from supertable.utils.sql_read import limited
 from supertable.storage.storage_interface import StorageRangeReader
 
 from urllib.parse import urlparse, unquote
@@ -234,8 +235,8 @@ def _to_spark_predicate(clause: str) -> str:
     if not text:
         return ""
     try:
-        return sqlglot.parse_one(text, read="duckdb").sql(
-            dialect="spark", comments=False)
+        return sqlglot.parse_one(text, read=limited("duckdb")).sql(
+            dialect=limited("spark"), comments=False)
     except sqlglot.errors.ParseError as e:
         # Narrow on purpose: a NameError or a typo here would otherwise be
         # reported as "bad filter", which sends the reader hunting the wrong
@@ -261,7 +262,7 @@ def _spark_empty_projection(column_types: Dict[str, str]) -> str:
     for name, declared in column_types.items():
         try:
             duckdb_type = duckdb_type_for_polars(str(declared), strict=True)
-            cast = sqlglot.parse_one(f"CAST(NULL AS {duckdb_type})", read="duckdb")
+            cast = sqlglot.parse_one(f"CAST(NULL AS {duckdb_type})", read=limited("duckdb"))
             # A column of no values: Spark has no cast to DuckDB's name for it.
             spark_type = cast.to.transform(
                 lambda node: exp.DataType.build("INT") if isinstance(node, exp.DataType)
@@ -861,8 +862,8 @@ def _spark_rewrite_query(
             rewritten = proven.name_casts(rewritten)
         transpiled = sqlglot.transpile(
             rewritten,
-            read="duckdb",
-            write="spark",
+            read=limited("duckdb"),
+            write=limited("spark"),
             pretty=False,
             comments=False,
         )
@@ -2060,7 +2061,7 @@ def _spark_type_to_arrow(type_text: str) -> pa.DataType:
     if type_text.strip().lower() in ("null", "void"):
         return pa.null()
     try:
-        cast = sqlglot.parse_one(f"CAST(NULL AS {type_text})", read="spark")
+        cast = sqlglot.parse_one(f"CAST(NULL AS {type_text})", read=limited("spark"))
         if not isinstance(cast, exp.Cast):
             raise ValueError("not a type")
         return _spark_type_node_to_arrow(cast.to)

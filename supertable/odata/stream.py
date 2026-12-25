@@ -64,6 +64,7 @@ from sqlglot import exp
 
 from supertable.config.defaults import logger
 from supertable.odata.row_identity import ROWID_COLUMN
+from supertable.utils.sql_read import limited
 
 #: The service's internal name for the identity column. It renames on its side;
 #: this is here so the contract is visible from the library too.
@@ -225,7 +226,7 @@ def _with_null_positions(sql: str, boundary: Dict[str, Any]) -> Dict[str, Any]:
     if all(term.get("nulls") for term in terms):
         return boundary
     try:
-        query = sqlglot.parse_one(sql, dialect="duckdb")
+        query = sqlglot.parse_one(sql, dialect=limited("duckdb"))
     except sqlglot.errors.SqlglotError:
         return boundary      # The reader refuses the statement, and says why.
     while isinstance(query, (exp.Subquery, exp.Select)) and not query.args.get("order"):
@@ -244,8 +245,8 @@ def _with_null_positions(sql: str, boundary: Dict[str, Any]) -> Dict[str, Any]:
         ``u.a`` is not."""
         if isinstance(column, exp.Column) and isinstance(key, exp.Column) and not (column.table and key.table):
             return column.name.lower() == key.name.lower()
-        return (column.sql(dialect="duckdb", identify=True).lower()
-                == key.sql(dialect="duckdb", identify=True).lower())
+        return (column.sql(dialect=limited("duckdb"), identify=True).lower()
+                == key.sql(dialect=limited("duckdb"), identify=True).lower())
 
     columns = list(query.selects)
     named = {column.alias_or_name.lower(): column.unalias() for column in columns}

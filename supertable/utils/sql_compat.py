@@ -45,6 +45,8 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.tokens import Token, TokenType
 
+from supertable.utils.sql_read import QueryTooTangled, limited
+
 
 #: Grouping extensions whose argument list SQLGlot fails to terminate when the
 #: next token is LIMIT/OFFSET.
@@ -277,8 +279,11 @@ def texts_and_statements(sql: str, dialect: str = "duckdb") -> Tuple[str, str, L
         return sql, sql, []
 
     normalized = parser_text = _normalize_text(sql, dialect)
+    read = limited(dialect)   # one limit for all the readings of this text
     try:
-        return normalized, parser_text, _executable(sqlglot.parse(parser_text, read=dialect))
+        return normalized, parser_text, _executable(sqlglot.parse(parser_text, read=read))
+    except QueryTooTangled:
+        raise                 # one more reading would take as long again
     except ParseError as original:
         for _ in range(16):
             wrapped = _wrap_row_bound(parser_text, dialect)
@@ -286,7 +291,9 @@ def texts_and_statements(sql: str, dialect: str = "duckdb") -> Tuple[str, str, L
                 break
             parser_text = wrapped
             try:
-                return normalized, parser_text, _executable(sqlglot.parse(parser_text, read=dialect))
+                return normalized, parser_text, _executable(sqlglot.parse(parser_text, read=read))
+            except QueryTooTangled:
+                raise
             except ParseError:
                 continue
         raise original
@@ -520,7 +527,7 @@ def parse_read_statements(sql: str, dialect: str = "duckdb") -> List[exp.Express
     unparseable query is reported.
     """
     return [
-        st for st in sqlglot.parse(sql, read=dialect)
+        st for st in sqlglot.parse(sql, read=limited(dialect))
         if not is_noop_statement(st)
     ]
 

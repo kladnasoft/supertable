@@ -40,6 +40,7 @@ from supertable.utils.sql_compat import (
     table_reading_keys,
     written_table,
 )
+from supertable.utils.sql_read import limited
 
 
 # =========================================================
@@ -1641,7 +1642,7 @@ def write_query_for_transpiling(
             # original was spelled.  ``offset`` is its own argument.
             parsed.set("limit", exp.Limit(expression=exp.Literal.number(int(row_cap))))
 
-    return parsed.sql(dialect="duckdb", comments=False)
+    return parsed.sql(dialect=limited("duckdb"), comments=False)
 
 
 def _plain_row_bound(parsed: exp.Expression) -> Optional[int]:
@@ -2804,7 +2805,7 @@ def _row_filter_columns_cached(clause: str) -> Optional[tuple]:
     cannot grow it without limit.
     """
     try:
-        tree = sqlglot.parse_one(clause, read="duckdb")
+        tree = sqlglot.parse_one(clause, read=limited("duckdb"))
     except Exception as e:
         logger.warning(f"[rbac] row filter did not parse ({e}); "
                        f"reflection widened to all columns")
@@ -2845,7 +2846,7 @@ def row_filter_names(where_clause: str) -> Optional[frozenset]:
     missing from it.
     """
     try:
-        tree = sqlglot.parse_one(where_clause, read="duckdb")
+        tree = sqlglot.parse_one(where_clause, read=limited("duckdb"))
     except Exception:
         return None
     if tree is None or tree.find(exp.Star, exp.Columns, exp.Select, exp.Subquery) is not None:
