@@ -106,6 +106,7 @@ import sys, time
 from supertable.engine import engine_common as ec
 con = ec.new_duckdb_connection(temp_dir="org/lake/tmp")
 con.execute("PRAGMA memory_limit='100MB'")
+con.execute("SET enable_progress_bar=false")  # `python -c` counts as interactive: printed after 2 s
 folder = con.execute("SELECT current_setting('temp_directory')").fetchone()[0]
 con.execute("SELECT range, repeat('x', 100) FROM range(1000000) ORDER BY hash(range)").fetchone()
 print(folder, flush=True)
