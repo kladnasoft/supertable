@@ -23,7 +23,9 @@ from supertable.utils.sql_compat import normalize_read_sql, parse_read_one
 from supertable.utils.sql_read import limited
 from supertable.plan_extender import extend_execution_plan
 from supertable.engine.plan_stats import PlanStats
-from supertable.rbac.access_control import policy_snapshot_columns, restrict_read_access
+from supertable.rbac.access_control import (
+    policy_snapshot_columns, reads_every_table_whole, restrict_read_access,
+)
 
 from supertable.engine.data_estimator import DataEstimator, share_markers_a_read_does_not_take
 from supertable.engine.executor import Executor
@@ -33,7 +35,7 @@ from supertable.processing import tombstone_parts
 from supertable.redis_catalog import RedisCatalog
 from supertable.system_query import classify_query, CommandKind, admit_row_predicate
 from supertable.utils.helper import fold_column_name
-from supertable.utils.diagnostic_redaction import redact_diagnostic, redact_text
+from supertable.utils.diagnostic_redaction import failure_sentence, redact_diagnostic, redact_text
 
 # The catalog as the library defines it.  The check that a query's tables exist
 # is made on one read of the catalog only where the catalog is this class
@@ -553,6 +555,21 @@ class DataReader:
         result, status, message = self._run(role_name, engine, fullscan, row_cap)
         return result, status, redact_text(message) if message is not None else None
 
+    def _failure_to_record(self, role_name: str, lakes: set, message: str) -> str:
+        """*message*, the error of a read, as its monitoring record keeps it.
+
+        The engine's text can quote a cell, and others than the reader read
+        the record.  It is kept for a role that reads every table of *lakes*
+        whole.  Of any other, and where that cannot be told, the record says
+        what kind of failure it was.  The reader itself is told *message*.
+        """
+        try:
+            if all(reads_every_table_whole(lake, self.organization, role_name) for lake in lakes):
+                return message
+        except Exception as error:
+            logger.debug(f"{self._log_ctx}The role's access is not known: {redact_text(error)}")
+        return failure_sentence(message)
+
     def _run(
         self,
         role_name: str,
@@ -616,6 +633,7 @@ class DataReader:
             parser.row_cap = int(row_cap)
         tables = parser.get_table_tuples()
         physical_tables = parser.get_physical_tables()
+        lakes = {self.super_name, *(t.super_name or self.super_name for t in physical_tables)}
 
         # Read-path policy: reads never create. Verify every referenced
         # (super, simple) exists in the Redis catalog **before** anything
@@ -905,6 +923,13 @@ class DataReader:
                     closing = opened()
                     error = getattr(closing, "error", None)
                     ended = "cancelled" if getattr(closing, "cancelled", False) else "streamed"
+                    if error:
+                        ended = redact_diagnostic(error)
+                        # The words of a caller that gave the read up are no
+                        # words of the engine.
+                        if error not in (getattr(closing, "_cancelled_for", None),
+                                         getattr(closing, "_stopped_for", None)):
+                            ended = self._failure_to_record(role_name, lakes, ended)
                     try:
                         extend_execution_plan(
                             query_plan_manager=query_plan_manager,
@@ -912,7 +937,7 @@ class DataReader:
                             timing=timer.timings,
                             plan_stats=plan_stats,
                             status=str((Status.ERROR if error else Status.OK).value),
-                            message=redact_diagnostic(error) if error else ended,
+                            message=ended,
                             result_shape=(rows, cols),
                         )
                     except Exception as e:
@@ -947,7 +972,8 @@ class DataReader:
                 timing=timer.timings,
                 plan_stats=plan_stats,
                 status=str(status.value),
-                message=message,
+                message=message if status is Status.OK
+                else self._failure_to_record(role_name, lakes, message),
                 result_shape=result_df.shape,
             )
         except Exception as e:

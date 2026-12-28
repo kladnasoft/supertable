@@ -178,7 +178,7 @@ A share predicate is admitted before it is used (`system_query.admit_row_predica
 
 `RedisCatalog`'s leaf and root getters raise a Redis error rather than returning `None`, so a lookup that fails after successful planning reaches that handling and fails the read instead of looking like an absent payload.
 
-Closing the handle writes the read's monitoring record, with the number of rows consumed. A read that broke off is recorded as an error with its message, a cancelled one as OK with the message `cancelled`. A stream that its consumer closes early is recorded as OK, so that record alone does not establish that every result row was consumed.
+Closing the handle writes the read's monitoring record, with the number of rows consumed. A read that broke off is recorded as an error with its message (for a role that does not read every table whole, with [what kind of failure it was](14_monitoring.md#3-built-in-metrics-and-recursion-guards)), a cancelled one as OK with the message `cancelled`. A stream that its consumer closes early is recorded as OK, so that record alone does not establish that every result row was consumed.
 
 ## 5. Convert results to rows and column metadata
 

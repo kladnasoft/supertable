@@ -801,6 +801,16 @@ def _read_scope(
     return role_tables, not uses_exact_policy_identifiers(role_info)
 
 
+def reads_every_table_whole(super_name: str, organization: str, role_name: str) -> bool:
+    """Whether *role_name* reads every row and column of every table of
+    *super_name*, also of the tables that are yet to come.
+
+    Raises ``PermissionError`` for a role that cannot read there at all.
+    """
+    scope = _read_scope(super_name, organization, role_name)
+    return scope is None or ("*" in scope[0] and not any(map(restricts_its_table, scope[0].values())))
+
+
 def restrict_read_access(
         super_name: str,
         organization: str,

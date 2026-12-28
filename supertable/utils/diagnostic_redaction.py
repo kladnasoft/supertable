@@ -303,6 +303,40 @@ def redact_diagnostic(value: Any, *, secrets: Iterable[Any] = ()) -> Any:
     return _BEARER.sub(r"\1<redacted>", text)
 
 
+# What the text of a failed read begins with -> the sentence that says as much
+# and quotes nothing.  The sentences are those a host answers its callers with.
+_FAILURES = (
+    (tuple(f"{kind} Error:" for kind in (
+        "Binder", "Catalog", "Conversion", "Decimal", "Divide by Zero",
+        "Expression", "Invalid Input", "Invalid type", "Mismatch Type",
+        "Not implemented", "Object Size", "Out of Range",
+        "Parameter Not Allowed", "Parameter Not Resolved", "Parser",
+        "Sequence", "Syntax", "Unknown Type",
+    )), "The query cannot be run as it is written: check the names of its columns "
+        "and functions, and the types and values it compares or converts"),
+    (("Out of Memory Error:",),
+     "The query needs more memory than it may use; read fewer rows or columns, "
+     "or join, group and sort less of them at a time"),
+    (("IO Error:", "HTTP Error:", "Could not read the data files",
+      "Lost the storage connection while reading data files",
+      "Reading the data files timed out", "cannot establish the deletion vector"),
+     "The data files of the query's tables could not be read; try again in a moment"),
+)
+
+
+def failure_sentence(text: str) -> str:
+    """What kind of failure *text*, the error of a read, tells of.
+
+    The engine's own text can quote a value: ``Could not convert string 'S-1'
+    to INT32``.  Only what it begins with is looked at, since the rest can
+    quote the query too.
+    """
+    for beginnings, sentence in _FAILURES:
+        if str(text).startswith(beginnings):
+            return sentence
+    return "Query execution failed"
+
+
 def safe_exception_type(exc: BaseException) -> str:
     """A log-safe name for an exception's type."""
     cls = type(exc)
