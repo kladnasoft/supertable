@@ -88,7 +88,7 @@ Current role policies preserve the spelling of column grants, exclusions, filter
 
 `superadmin` bypasses role table policy in SQL reads. An `admin` without any table entry reads everything as well; one that has entries is held to them as every other role is, on every way to the rows: queries, streams, statistics, OData feeds, Spark and staged files. Both still require READ permission and an enabled role. WRITE, CONTROL and META checks require a matching table grant.
 
-What an admin may do comes from its type and not from its entries: an admin limited to two columns of one table still administers roles and users.
+An admin administers roles and users whatever its entries say. Writing, dropping and listing a table takes an entry for the table, as for every other role, and a write by key an entry that shows the table whole (see [section 6](#6-enforcement-during-reads-and-writes)). Dropping the SuperTable takes a `"*"` entry. Table entries that are stored and cannot be read (damaged text, `null`) cover no table; only an admin with no entries at all reads without them.
 
 Up to 4.0.1 an admin was held to its entries only when one of them denied a table or excluded a column. An admin with a column list, a row filter or a list of tables and no `"*"` read every table whole. Such a role shows less now: it reads what its entries say. Give it `{"*": {"columns": ["*"], "filters": ["*"]}}` where it was meant to read everything.
 

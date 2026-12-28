@@ -4,8 +4,9 @@ An admin reads what its entries say, on every way to a table's rows.
 An admin was held to its entries only when one of them denied a table or
 excluded a column.  ``{"customers": <three columns, one region>}`` on a role of
 type admin read every column and row of ``customers``, and every other table;
-the same entries on a writer showed two rows of three columns.  What an admin
-may do (roles, drops, writes) is its type, and has not changed.
+the same entries on a writer showed two rows of three columns.  That an admin
+administers roles and users is its type; to write, drop and list a table takes
+an entry for it, as it did.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import uuid
 import polars as pl
 import pytest
 
+from supertable import redis_keys as RK
 from supertable.data_reader import DataReader, Status, query_sql
 from supertable.data_writer import DataWriter
 from supertable.engine import duckdb as engine_duckdb
@@ -23,7 +25,9 @@ from supertable.engine.engine_enum import Engine
 from supertable.meta_reader import MetaReader
 from supertable.odata.policy import query_sql_policy_fingerprint
 from supertable.odata.stream import query_odata_sql_stream
-from supertable.rbac.access_control import check_control_access, check_rbac_access, check_read_access
+from supertable.rbac.access_control import (
+    check_control_access, check_meta_access, check_rbac_access, check_read_access, check_write_access,
+)
 from supertable.rbac.role_manager import RoleManager
 from supertable.simple_table import SimpleTable
 from supertable.streaming import iter_job_batches, submit_and_run
@@ -151,13 +155,27 @@ def test_the_superadmin_is_held_by_no_entry(lake):
     check_read_access(lake.name, ORG, "superadmin", "*", require_unfiltered=True)
 
 
-def test_an_entry_that_cannot_be_read_is_not_no_entry(lake, hermetic_fakeredis):
-    from supertable import redis_keys as RK
+def _role_document(lake, role):
+    role_id = RoleManager(super_name=lake.name, organization=ORG).get_role_by_name(role)["role_id"]
+    return RK.rbac_role_doc(ORG, lake.name, role_id)
 
-    admin = lake.role({"*": ALL})
-    role_id = RoleManager(super_name=lake.name, organization=ORG).get_role_by_name(admin)["role_id"]
-    hermetic_fakeredis.hset(RK.rbac_role_doc(ORG, lake.name, role_id), "tables", '{"customers": {"columns"')
-    assert _answer(_executed, lake, "SELECT * FROM customers", admin) == "refused"
+
+@pytest.mark.parametrize("stored", ['{"customers": {"columns"', "", "null", "0", "false", '""', '"x"', "1"])
+def test_entries_that_cannot_be_read_are_not_no_entry(lake, hermetic_fakeredis, stored):
+    admin = lake.role({"customers": {"columns": ["id"]}})
+    hermetic_fakeredis.hset(_role_document(lake, admin), "tables", stored)
+    for sql in ("SELECT ssn FROM customers", "SELECT * FROM orders"):
+        assert _answer(_executed, lake, sql, admin) == "refused"
+
+
+@pytest.mark.parametrize("stored", ["{}", "[]", None])
+def test_an_admin_that_is_stored_without_an_entry_reads_everything_as_before(lake, hermetic_fakeredis, stored):
+    admin = lake.role({"customers": {"columns": ["id"]}})
+    if stored is None:
+        hermetic_fakeredis.hdel(_role_document(lake, admin), "tables")
+    else:
+        hermetic_fakeredis.hset(_role_document(lake, admin), "tables", stored)
+    assert len(_executed(lake, "SELECT ssn FROM customers", admin)) == 3
 
 
 def test_the_statistics_the_feeds_policy_and_a_staged_file_follow_the_entries_too(lake):
@@ -221,3 +239,18 @@ def test_a_limited_admin_manages_what_it_managed(lake):
     assert len(_executed(lake, "SELECT id FROM customers", "superadmin")) == 4
     SimpleTable(lake.table, "customers").delete(admin)
     assert MetaReader(lake.name, ORG).get_tables(admin) == ["orders", "payroll"]
+
+
+def test_what_an_admin_does_beside_roles_takes_an_entry_for_the_table(lake):
+    admin = lake.role({"customers": {"columns": ["id", "region"]}})
+    check_rbac_access(lake.name, ORG, admin)
+    check_write_access(lake.name, ORG, admin, "customers")
+    check_meta_access(lake.name, ORG, admin, "customers")
+    for refused in (
+        lambda: check_write_access(lake.name, ORG, admin, "customers", keyed=True),
+        lambda: check_write_access(lake.name, ORG, admin, "orders"),
+        lambda: check_meta_access(lake.name, ORG, admin, "orders"),
+        lambda: check_control_access(lake.name, ORG, admin, "*"),
+    ):
+        with pytest.raises(PermissionError):
+            refused()

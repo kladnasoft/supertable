@@ -73,8 +73,9 @@ class RoleType(Enum):
 #:
 #: SUPERADMIN and ADMIN hold identical sets, which is a decision rather than
 #: an oversight: both tiers administer roles and users, and there is no
-#: operation reserved to one. What sets them apart is what they read: an ADMIN
-#: with table entries reads what these show, a SUPERADMIN reads everything.
+#: operation reserved to one. What sets them apart is what they are shown: an
+#: ADMIN with table entries reads what these show, and writes by key where they
+#: show the table whole; a SUPERADMIN is held by no entry in either.
 ROLE_PERMISSIONS: Dict[RoleType, Set[Permission]] = {
     RoleType.SUPERADMIN: {
         Permission.RBAC,

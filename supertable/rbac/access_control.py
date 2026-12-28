@@ -782,8 +782,9 @@ def _read_scope(
     # entry is held to it as every other role is: it was not, unless an entry
     # denied a table or excluded a column, and an admin limited to two columns
     # and one region of ``customers`` read all of it, and every other table.
-    # (What cannot be read as entries is not "no entry", and covers no table.)
-    if role_type is RoleType.ADMIN and not role_info.get("tables"):
+    # What cannot be read as entries ('', null, 0) is not "no entry": it says
+    # that some were stored, and covers no table.
+    if role_type is RoleType.ADMIN and role_info.get("tables", {}) in ({}, []):
         return None
 
     role_tables = _role_tables(role_info)
