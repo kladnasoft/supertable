@@ -2589,19 +2589,28 @@ class DataWriter:
         except redis.RedisError:
             return {"operation_id": operation_id, "state": "unknown"}
 
-    def _was_made(self, role_name, simple_name, progress: _CommitProgress) -> bool:
-        """Whether a write that is refused now has its result already.
+    def _was_let_in(self, role_name, simple_name, progress: _CommitProgress) -> bool:
+        """Whether a write that is refused now was made, or is being made, by an
+        earlier call.
 
         A role can be limited between a write and its retry.  What was
         published before is answered from its receipt, or a job of several
         writes (a replace is a delete of every row and its appends) could not
-        be finished and left the table empty.  Raises ``PermissionError`` for a
-        role that may not write to the table at all.
+        be finished and left the table empty.  An earlier call that is still at
+        work (``pending``: it holds the table's lock) may publish yet, so the
+        retry waits for the lock, as every retry does, and looks then.
+
+        Raises ``PermissionError`` for a role that may not write to the table
+        at all, and what Redis raises when it cannot be asked: an outage is to
+        be retried, and is no refusal.
         """
         if progress.operation_id is None:
             return False
-        receipt = self.get_operation_receipt(role_name, simple_name, progress.operation_id)
-        return receipt["state"] in ("published", "no_op")
+        org, sup = self.super_table.organization, self.super_table.super_name
+        check_write_access(super_name=sup, organization=org, role_name=role_name, table_name=simple_name)
+        receipt = self.catalog.get_operation_receipt(
+            org, sup, simple_name, progress.role_name, progress.operation_id)
+        return receipt["state"] in ("published", "no_op", "pending")
 
     def _no_op_receipt(self, simple_name, token, progress, fingerprint, result):
         if progress.operation_id is None:
@@ -2693,7 +2702,7 @@ class DataWriter:
                      keyed=bool(delete_only or overwrite_columns),
                 )
             except PermissionError as error:
-                if not self._was_made(role_name, simple_name, progress):
+                if not self._was_let_in(role_name, simple_name, progress):
                     raise
                 refused = error
             mark("access")

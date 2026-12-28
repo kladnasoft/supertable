@@ -265,7 +265,7 @@ receipt = writer.get_operation_receipt("superadmin", "orders", operation_id)
 
 For `compact`, prepare with `operation="compact"` and pass the ID to `compact(..., operation_id=operation_id)`. Preparation, mutation, and lookup require WRITE access. Each ID is scoped to the preparing role and table incarnation. The first attempt binds it to the typed input and options. A repeated request with the same intent returns the original result. A different request using the same ID raises `OperationReceiptError`.
 
-An upsert or a delete that was published before its role was [limited on the table](#validation-and-permissions) is still answered from its receipt, so a job that broke off between two writes can be finished. One that was not published is refused.
+An upsert or a delete that was published before its role was [limited on the table](#validation-and-permissions) is still answered from its receipt, so a job that broke off between two writes can be finished. A retry that comes while the first call is still at work waits for it, as every retry does. One that was not published is refused. When Redis cannot be asked for the receipt, the call raises the Redis error and can be repeated.
 
 The receipt reports `prepared`, `pending`, `fenced`, `published`, `no_op`, or `unknown`. A fenced attempt can resume with its original ID under a fresh lock. A published receipt includes the snapshot path and catalog versions. The write tuple or compaction summary is available in `result` for terminal receipts. Compaction timing for an ID-enabled request is recorded at primary publication. Schema and mirror refreshes follow separately.
 

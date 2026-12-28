@@ -10,10 +10,12 @@ receipt, so a job that broke off half way can be finished.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 
 import polars as pl
 import pytest
+import redis
 
 from supertable.data_reader import DataReader, Status
 from supertable.data_writer import DataWriter
@@ -183,6 +185,54 @@ def test_a_replace_that_broke_off_after_its_delete_is_finished(lake):
     lake.writer.write(role, "customers", _frame((7, "EU", "S-7")), [], operation_id=second)
 
     assert lake.rows() == [(7, "EU", "S-7")]
+
+
+@pytest.mark.parametrize("outage", [redis.ConnectionError, redis.TimeoutError])
+def test_an_outage_while_the_receipt_is_read_is_no_refusal(lake, monkeypatch, outage):
+    """The refusal is final, and a job that takes it leaves the table empty."""
+    role, every_row = lake.role({"*": ALL}), KEYED["a delete of every row"][0]
+    saved = lake.writer.prepare_operation(role, "customers")
+    told = lake.writer.write(role, "customers", every_row, [], delete_only=True, operation_id=saved)
+    lake.limit(role)
+
+    with monkeypatch.context() as down:
+        down.setattr(lake.writer.catalog, "get_operation_receipt",
+                     lambda *_a, **_k: (_ for _ in ()).throw(outage("down for a moment")))
+        with pytest.raises(outage):
+            lake.writer.write(role, "customers", every_row, [], delete_only=True, operation_id=saved)
+
+    assert lake.writer.write(role, "customers", every_row, [], delete_only=True, operation_id=saved) == told
+
+
+def test_a_retry_that_meets_the_first_call_still_at_work_waits_for_its_answer(lake, monkeypatch):
+    """The caller gave up waiting, not the write: it is made while the retry asks."""
+    role = lake.role({"*": ALL})
+    data, keys, _ = KEYED["an upsert"]
+    saved = lake.writer.prepare_operation(role, "customers")
+    about_to_publish, go_on, told = threading.Event(), threading.Event(), []
+    publish = lake.writer._publish_snapshot
+
+    def held(*args, **kwargs):
+        about_to_publish.set()
+        assert go_on.wait(30)
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(lake.writer, "_publish_snapshot", held)
+    first = threading.Thread(
+        target=lambda: told.append(lake.writer.write(role, "customers", data, keys, operation_id=saved)), daemon=True)
+    first.start()
+    try:
+        assert about_to_publish.wait(30)
+        lake.limit(role)
+        retry = DataWriter(super_name=lake.name, organization=ORG)
+        lock = retry.catalog.acquire_simple_lock
+        monkeypatch.setattr(retry.catalog, "acquire_simple_lock", lambda *a, **k: (go_on.set(), lock(*a, **k))[1])
+        again = retry.write(role, "customers", data, keys, operation_id=saved)
+    finally:
+        go_on.set()
+        first.join(60)
+    assert [again] == told
+    assert lake.rows() == [STORED[0], (2, "US", "new"), STORED[2]]
 
 
 @pytest.mark.parametrize("begun", [False, True])
