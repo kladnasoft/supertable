@@ -14,11 +14,11 @@ not to be had: a role store that is not initialised, a ``RoleManager`` that is
 not the class that knows the read, a Redis that does not run the read's
 script, a read that failed.
 
-The comparison is with ``restrict_read_access`` as it was, kept in this file
-word for word.  For every state the role store, the name index and the role's
+The comparison is with ``restrict_read_access`` as it was, kept in this file.  For every state the role store, the name index and the role's
 document can be in, and every table and column a query can ask for, the check
 must preserve the physical table views and errors, log what it logged,
-and leave in Redis what it left.  Two fake Redis servers are given the same
+and leave in Redis what it left.  (One thing is not as it was: an admin was
+held by no entry, and is held to its entries like every other role.)  Two fake Redis servers are given the same
 content, the old check runs on one and the new on the other; the servers, the
 lake and the states are those of ``test_an_access_check_reads_redis_once.py``.
 
@@ -123,8 +123,8 @@ def _restrict_read_access_as_it_was(
     if not has_permission(role_type, Permission.READ):
         raise PermissionError("You don't have permission to read the table.")
 
-    # Superadmin/admin: no filtering needed
-    if role_type in (RoleType.SUPERADMIN, RoleType.ADMIN):
+    # Superadmin, and an admin without an entry: no filtering needed
+    if role_type is RoleType.SUPERADMIN or (role_type is RoleType.ADMIN and not role_info.get("tables")):
         return {}
 
     role_tables = _normalize_tables(role_info.get("tables", {}))
@@ -313,6 +313,8 @@ READERS = {
     "become a writer": _field("analyst", "role", "writer"),
     "become a meta role": _field("analyst", "role", "meta"),
     "become an admin": _field("analyst", "role", "admin"),
+    "become an admin of nothing": lambda content: (
+        _field("analyst", "role", "admin")(content), _tables("{}")(content)),
     "become a superadmin": _field("analyst", "role", "superadmin"),
     "a role type nobody knows": _field("analyst", "role", "owner"),
     "no role type": _field("analyst", "role", None),

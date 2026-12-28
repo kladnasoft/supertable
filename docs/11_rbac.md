@@ -62,7 +62,7 @@ A table's entry is found whatever case the role writes its name in. A table's na
 
 Beside a `"*"` entry, an entry must stand under a name a table can have. `create_role` and `update_role` refuse a key such as `"hr_*"`, `"lake.payroll"`, `"payroll "` or `'"payroll"'`: only `"*"` alone stands for several tables. A role that an older release stored with such a key goes on working, but where the entry restricts and may be meant for a table, that table is refused to the role instead of being read under `"*"` (a key such as `"payroll, salaries"` is meant for each table it lists). A write is refused only where the entry denies the table: columns and filters never hold a write. The refusal names the entry, and the log lists such entries once for each role. Rewrite the table map with one entry for each table to repair it. An entry under a possible name of a table the lake does not have is stored (a role may be made before its tables) and reported as a warning when it restricts beside a `"*"` entry.
 
-The `"*"` entry covers the table `__data_quality__` only for a role that sees every table whole. The quality checks write to it, as `superadmin`, the smallest, largest and average value of the columns of every table, so a role that is denied, masked or filtered on any table reads it only with an entry of its own for it, for example one with a filter on `table_name`. A superadmin reads it under `"*"`, and so does an admin whose entries deny no table and exclude no column.
+The `"*"` entry covers the table `__data_quality__` only for a role that sees every table whole. The quality checks write to it, as `superadmin`, the smallest, largest and average value of the columns of every table, so a role that is denied, masked or filtered on any table reads it only with an entry of its own for it, for example one with a filter on `table_name`. A superadmin reads it under `"*"`.
 
 ```python
 role_data = {
@@ -78,7 +78,7 @@ role_data = {
 }
 ```
 
-For a non-admin reader, an absent matching table entry denies access. `columns=[]` denies all columns. Mixing `"*"` with named columns is rejected when preparing a new or updated role. Existing mixed wildcard definitions are normalized toward their explicit names during read checks. Column comparisons in authorization are without regard to the case of A to Z, which is how the engine compares column names; `É` and `é` are two columns of a table, and a role allowed one is not allowed the other.
+An absent matching table entry denies access, except to a `superadmin` and to an `admin` without any entry ([below](#administrative-read-behavior)). `columns=[]` denies all columns. Mixing `"*"` with named columns is rejected when preparing a new or updated role. Existing mixed wildcard definitions are normalized toward their explicit names during read checks. Column comparisons in authorization are without regard to the case of A to Z, which is how the engine compares column names; `É` and `é` are two columns of a table, and a role allowed one is not allowed the other.
 
 A stored legacy list of table names is accepted by access checks as unrestricted row/column entries, but new role creation should use the dictionary form shown above.
 
@@ -86,9 +86,13 @@ Current role policies preserve the spelling of column grants, exclusions, filter
 
 ### Administrative read behavior
 
-`superadmin` bypasses role table policy in SQL reads. The legacy `admin` bypass applies to roles without configured table denials or column exclusions. Both still require READ permission and an enabled role. WRITE, CONTROL and META checks require a matching table grant.
+`superadmin` bypasses role table policy in SQL reads. An `admin` without any table entry reads everything as well; one that has entries is held to them as every other role is, on every way to the rows: queries, streams, statistics, OData feeds, Spark and staged files. Both still require READ permission and an enabled role. WRITE, CONTROL and META checks require a matching table grant.
 
-Non-admin roles with only one unrestricted `"*"` entry also require no restriction views. Otherwise each physical table is checked and restricted views are built per SQL alias.
+What an admin may do comes from its type and not from its entries: an admin limited to two columns of one table still administers roles and users.
+
+Up to 4.0.1 an admin was held to its entries only when one of them denied a table or excluded a column. An admin with a column list, a row filter or a list of tables and no `"*"` read every table whole. Such a role shows less now: it reads what its entries say. Give it `{"*": {"columns": ["*"], "filters": ["*"]}}` where it was meant to read everything.
+
+Roles with only one unrestricted `"*"` entry also require no restriction views. Otherwise each physical table is checked and restricted views are built per SQL alias.
 
 A table is read under the role of its own SuperTable. A query read through one SuperTable may name a table of another (`other.orders`); each SuperTable the query names is asked for the role of the reader's `role_name`, and its tables are held to what that role may read there: the columns, the row filter, or nothing when it has no role of that name (`PermissionError`, naming the SuperTable). The reader's own SuperTable is asked first, whether the query names a table of it or not, and the read is refused when it refuses. `superadmin` is made with every SuperTable and reads across them.
 

@@ -61,7 +61,8 @@ class Permission(Enum):
 
 class RoleType(Enum):
     SUPERADMIN = "superadmin"  # everything
-    ADMIN = "admin"            # everything — deliberately equal to SUPERADMIN
+    ADMIN = "admin"            # everything — deliberately equal to SUPERADMIN;
+                               # its reads are held to its table entries
     WRITER = "writer"          # owns its granted tables: create, write, drop
     READER = "reader"          # read only, with row/column security applied
     META = "meta"              # metadata only (e.g. schema discovery)
@@ -72,9 +73,8 @@ class RoleType(Enum):
 #:
 #: SUPERADMIN and ADMIN hold identical sets, which is a decision rather than
 #: an oversight: both tiers administer roles and users, and there is no
-#: operation reserved to one. ``RoleType`` keeps both names because roles of
-#: type ``admin`` already exist in the wild, and because a host may want the
-#: distinction for its own bookkeeping even though this library draws none.
+#: operation reserved to one. What sets them apart is what they read: an ADMIN
+#: with table entries reads what these show, a SUPERADMIN reads everything.
 ROLE_PERMISSIONS: Dict[RoleType, Set[Permission]] = {
     RoleType.SUPERADMIN: {
         Permission.RBAC,

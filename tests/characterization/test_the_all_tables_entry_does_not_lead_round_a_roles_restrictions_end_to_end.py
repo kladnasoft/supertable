@@ -115,7 +115,7 @@ def test_a_role_that_sees_every_table_whole_reads_the_history_as_before(lake):
         ADMIN,
         lake.role({"*": ALL}),
         lake.role({"*": ALL, "orders": ALL}),
-        lake.role({"*": ALL, "hr_salaries": MASK}, role="admin"),   # an admin is not held to a column list
+        lake.role({"*": ALL}, role="admin"),
     ):
         assert lake.rows(HISTORY, role) == BOTH
 
@@ -126,8 +126,9 @@ def test_an_entry_of_its_own_opens_the_history_to_a_restricted_role(lake):
     assert lake.rows(HISTORY, role) == BOTH[1:]
 
 
-def test_an_admin_that_is_denied_a_table_is_held_and_a_writer_does_not_write_the_history(lake):
-    lake.refused(HISTORY, lake.role({"*": ALL, "hr_salaries": DENY}, role="admin"))
+def test_a_restricted_admin_is_held_and_a_writer_does_not_write_the_history(lake):
+    for entry in (DENY, MASK, FILTER):
+        lake.refused(HISTORY, lake.role({"*": ALL, "hr_salaries": entry}, role="admin"))
     writer = lake.role({"*": ALL, "hr_salaries": DENY}, role="writer")
     with pytest.raises(PermissionError, match="does not cover it"):
         check_write_access(lake.name, ORG, writer, HISTORY_TABLE)
@@ -165,9 +166,10 @@ def test_a_role_with_one_table_named_as_the_lake_is_not_shown_it_either(lake):
 
 def test_a_role_that_sees_every_table_whole_is_shown_a_staged_file_as_before(lake):
     for role in (ADMIN, lake.role({"*": ALL}), lake.role({"*": ALL, "orders": ALL}),
-                 lake.role({"*": ALL, "hr_salaries": MASK}, role="admin")):
+                 lake.role({"*": ALL}, role="admin")):
         assert _staged_rows_are_shown(lake, role, "*") and _staged_rows_are_shown(lake, role, lake.name)
-    assert not _staged_rows_are_shown(lake, lake.role({"*": ALL, "hr_salaries": DENY}, role="admin"), "*")
+    for entry in (DENY, MASK, FILTER):
+        assert not _staged_rows_are_shown(lake, lake.role({"*": ALL, "hr_salaries": entry}, role="admin"), "*")
 
 
 # ---------------------------------------------------------------------------

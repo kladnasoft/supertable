@@ -575,6 +575,7 @@ READERS = {
                  "applied; an administrator has to save the role with a valid one.")),
     "a writer of the table": ({"role": "writer", "tables": {"orders": {"columns": ["id"]}}}, ONE_VIEW),
     "an admin of nothing": ({"role": "admin", "tables": {}}, ("returned", {})),
+    "an admin of one column": (dict(READER, role="admin"), ONE_VIEW),
     "a superadmin": ({"role": "superadmin", "tables": EVERYTHING}, ("returned", {})),
     "a meta role": ({"role": "meta", "tables": EVERYTHING}, NOT_TO_READ),
     "no role type": ({"tables": EVERYTHING}, NOT_TO_READ),

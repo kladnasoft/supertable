@@ -213,10 +213,9 @@ def _role_tables(role_info: dict) -> dict:
     Entries that restrict nothing because no table can have their name are
     reported in the log, once for each role and set of names.
 
-    A superadmin, and an admin its entries do not hold, read every table
-    whole whatever the entries say, so the history of the quality checks is
-    theirs under ``"*"`` (:func:`_why_the_wildcard_is_not_taken`): that entry
-    is written out for it.
+    A superadmin reads every table whole whatever the entries say, so the
+    history of the quality checks is its under ``"*"``
+    (:func:`_why_the_wildcard_is_not_taken`): that entry is written out for it.
     """
     tables = _normalize_tables(role_info.get("tables", {}))
     if "*" not in tables:
@@ -225,11 +224,10 @@ def _role_tables(role_info: dict) -> dict:
     if stray:
         _report_entries_without_a_table(
             str(role_info.get("role_name") or role_info.get("role_id") or "?"), stray)
-    role_type = role_info.get("role")
     if (
-        role_type == RoleType.SUPERADMIN.value
-        or (role_type == RoleType.ADMIN.value and _an_admin_is_unrestricted(tables))
-    ) and _resolve_table_entry(tables, _QUALITY_HISTORY) is None:
+        role_info.get("role") == RoleType.SUPERADMIN.value
+        and _resolve_table_entry(tables, _QUALITY_HISTORY) is None
+    ):
         return {**tables, _QUALITY_HISTORY: tables["*"]}
     return tables
 
@@ -241,15 +239,6 @@ def _report_entries_without_a_table(role_name: str, names: tuple) -> None:
         f"{', '.join(map(repr, names))}. A table such an entry may be meant for is refused to "
         f"the role where its '*' entry would have been taken. Write one entry for each table "
         f"under its simple name."
-    )
-
-
-def _an_admin_is_unrestricted(role_tables: dict) -> bool:
-    """The legacy bypass: an admin is held to its entries only when one of
-    them denies a table or excludes a column."""
-    return not any(
-        not _entry_allows_access(entry) or entry.get("exclude_columns") not in (None, [])
-        for entry in role_tables.values()
     )
 
 
@@ -713,8 +702,8 @@ def _read_scope(
         named_from: str = "",
 ):
     """What *role_name* may read in *super_name*: ``None`` when nothing there
-    restricts it (an admin or superadmin, or one wildcard entry and no other),
-    else the role's table entries.
+    restricts it (a superadmin, an admin without an entry, or one wildcard
+    entry and no other), else the role's table entries.
 
     Raises ``PermissionError`` when there is no such role in that SuperTable,
     when it is disabled, or when it cannot read at all.  *named_from* is the
@@ -758,9 +747,15 @@ def _read_scope(
     if role_type is RoleType.SUPERADMIN:
         return None
 
-    role_tables = _role_tables(role_info)
-    if role_type is RoleType.ADMIN and _an_admin_is_unrestricted(role_tables):
+    # An admin without an entry has no rule to be held to.  One that has an
+    # entry is held to it as every other role is: it was not, unless an entry
+    # denied a table or excluded a column, and an admin limited to two columns
+    # and one region of ``customers`` read all of it, and every other table.
+    # (What cannot be read as entries is not "no entry", and covers no table.)
+    if role_type is RoleType.ADMIN and not role_info.get("tables"):
         return None
+
+    role_tables = _role_tables(role_info)
     default_entry = role_tables.get("*")
 
     # Fast path: if the only entry is "*" with all-wildcards, no views needed
@@ -796,7 +791,7 @@ def restrict_read_access(
 
     Returns a dict of ``{alias: RbacViewDef}`` for each alias that needs
     RBAC filtering.  An empty dict means the role is unrestricted
-    (superadmin/admin or wildcard columns+filters on all tables).
+    (superadmin, or wildcard columns+filters on all tables).
 
     Raises ``PermissionError`` if the role lacks READ access entirely,
     if a requested table is not in the role's allowed table set, or if
@@ -1201,10 +1196,8 @@ def check_read_access(
             f"Scoped table policy for '{table_name}' cannot read an "
             "unfiltered staging object."
         )
-    if require_unfiltered and table_name in ("*", super_name) and not (
-        context.role_type is RoleType.SUPERADMIN
-        or (context.role_type is RoleType.ADMIN and _an_admin_is_unrestricted(context.tables))
-    ):
+    if (require_unfiltered and table_name in ("*", super_name)
+            and context.role_type is not RoleType.SUPERADMIN):
         for name, table_entry in {"*": None, **context.tables}.items():
             if restricts_its_table(table_entry):
                 raise PermissionError(
