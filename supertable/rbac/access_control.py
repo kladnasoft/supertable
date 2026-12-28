@@ -122,8 +122,9 @@ def _resolve_table_entry(role_tables: dict, table_name: str, writing: bool = Fal
         an entry was never found, and the table had the wildcard's access.
 
     *writing* asks for a check that takes no notice of columns and filters: an
-    entry that only narrows a read lets a write pass under its own name, and
-    under a key that names no table as well.
+    entry that only narrows a read lets an append pass under its own name, and
+    under a key that names no table as well.  (A keyed write is held by both:
+    :func:`_check_keyed_write`.)
     """
     entry = role_tables.get(table_name)
     if table_name in role_tables and entry != {}:
@@ -249,6 +250,7 @@ def _check_operation_access(
     table_name: str,
     permission: Permission,
     label: str,
+    keyed: bool = False,
 ) -> dict:
     """Shared enforcement for table-scoped operations.
 
@@ -256,6 +258,7 @@ def _check_operation_access(
       1. Role exists and has a role type.
       2. Role type has the required ``permission`` in the matrix.
       3. ``table_name`` is covered by the role's table definitions.
+      4. With *keyed*, the role reads the whole table.
 
     Raises ``PermissionError`` on any failure.
     """
@@ -265,6 +268,8 @@ def _check_operation_access(
     role_tables = _role_tables(role_info)
     _check_table_access(role_tables, table_name, label,
                         writing=permission in (Permission.WRITE, Permission.CONTROL))
+    if keyed:
+        _check_keyed_write(role_info["role"], role_tables, role_name, table_name)
     return role_tables
 
 
@@ -625,14 +630,38 @@ def check_rbac_access(
     )
 
 
+def _check_keyed_write(role_type: str, role_tables: dict, role_name: str, table_name: str) -> None:
+    """Refuse a write by key to a role that is not shown the table whole.
+
+    An upsert and a delete go through every row of the table, whatever the role
+    is shown of it.  Their counts say whether a key is there: a delete keyed on
+    a hidden ``ssn`` answered 1 for a value that is stored and 0 for one that
+    is not, and took the row with it.  An append looks at no row and stays.
+    """
+    if role_type == RoleType.SUPERADMIN.value:
+        return
+    if restricts_its_table(_resolve_table_entry(role_tables, table_name)):
+        raise PermissionError(
+            f"Role '{role_name}' does not read every row and column of table '{table_name}'. "
+            f"It may append to it, but not replace or delete rows of it."
+            f"{_reason(role_tables, table_name)}"
+        )
+
+
 def check_write_access(
     super_name: str,
     organization: str,
     role_name: str,
     table_name: str,
+    *,
+    keyed: bool = False,
 ) -> None:
     """
     Check whether *role_name* is allowed to WRITE to *table_name*.
+
+    With *keyed* the write replaces or deletes rows that are stored (an upsert,
+    a delete by key or of every row), which a role with a row filter or hidden
+    columns on the table may not do.
 
     Raises ``PermissionError`` if the role lacks the necessary permission.
 
@@ -648,7 +677,7 @@ def check_write_access(
         _guard_table_mutation(super_name, organization, label)
         _check_operation_access(
             super_name, organization, role_name, table_name,
-            Permission.WRITE, label,
+            Permission.WRITE, label, keyed,
         )
         return
 
@@ -658,6 +687,8 @@ def check_write_access(
     _require_permission(role_info, role_name, Permission.WRITE, label)
     role_tables = _role_tables(role_info)
     _check_table_access(role_tables, table_name, label, writing=True)
+    if keyed:
+        _check_keyed_write(role_info["role"], role_tables, role_name, table_name)
 
 
 def check_meta_access(

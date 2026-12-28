@@ -2589,6 +2589,20 @@ class DataWriter:
         except redis.RedisError:
             return {"operation_id": operation_id, "state": "unknown"}
 
+    def _was_made(self, role_name, simple_name, progress: _CommitProgress) -> bool:
+        """Whether a write that is refused now has its result already.
+
+        A role can be limited between a write and its retry.  What was
+        published before is answered from its receipt, or a job of several
+        writes (a replace is a delete of every row and its appends) could not
+        be finished and left the table empty.  Raises ``PermissionError`` for a
+        role that may not write to the table at all.
+        """
+        if progress.operation_id is None:
+            return False
+        receipt = self.get_operation_receipt(role_name, simple_name, progress.operation_id)
+        return receipt["state"] in ("published", "no_op")
+
     def _no_op_receipt(self, simple_name, token, progress, fingerprint, result):
         if progress.operation_id is None:
             return result
@@ -2669,12 +2683,19 @@ class DataWriter:
             logger.debug(lp(f"➡️ Starting write(overwrite_cols={overwrite_columns}, compression={compression_level}, newer_than={newer_than}, delete_only={delete_only})"))
 
             # --- Access control ------------------------------------------------
-            check_write_access(
-                 super_name=self.super_table.super_name,
-                 organization=self.super_table.organization,
-                 role_name=role_name,
-                 table_name=simple_name,
-            )
+            refused = None
+            try:
+                check_write_access(
+                     super_name=self.super_table.super_name,
+                     organization=self.super_table.organization,
+                     role_name=role_name,
+                     table_name=simple_name,
+                     keyed=bool(delete_only or overwrite_columns),
+                )
+            except PermissionError as error:
+                if not self._was_made(role_name, simple_name, progress):
+                    raise
+                refused = error
             mark("access")
             refuse_a_pool_without_threads(f"A write to table '{simple_name}'")
 
@@ -2724,6 +2745,8 @@ class DataWriter:
                 if prior is not None:
                     self._require_replicas_of_the_first_call(simple_name, token, progress)
                     return tuple(prior)
+                if refused is not None:
+                    raise refused
 
             # System columns are populated by the writer. With no user
             # columns, an append has no data to publish.

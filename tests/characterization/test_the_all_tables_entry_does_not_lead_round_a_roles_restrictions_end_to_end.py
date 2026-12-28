@@ -227,9 +227,11 @@ def test_a_stored_entry_that_only_narrows_reads_leaves_a_writer_its_tables(lake)
     for tables in ({"*": ALL, "hr_*": MASK}, {"*": ALL, "hr_salaries": MASK}):
         writer = lake.stored_role(tables, role="writer")
         check_write_access(lake.name, ORG, writer, "hr_salaries")
-        DataWriter(super_name=lake.name, organization=ORG).write(
-            role_name=writer, simple_name="hr_salaries", overwrite_columns=["id"],
-            data=pl.DataFrame({"id": [2], "salary": [50_000]}))
+        to_append = pl.DataFrame({"id": [3], "salary": [1]})
+        table = DataWriter(super_name=lake.name, organization=ORG)
+        table.write(role_name=writer, simple_name="hr_salaries", overwrite_columns=[], data=to_append)
+        with pytest.raises(PermissionError, match="may append"):       # (goes through the rows it is not shown)
+            table.write(role_name=writer, simple_name="hr_salaries", overwrite_columns=["id"], data=to_append)
 
     denied = lake.stored_role({"*": ALL, "hr_*": DENY}, role="writer")
     with pytest.raises(PermissionError, match="may be meant for this one"):

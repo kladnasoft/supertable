@@ -69,6 +69,9 @@ class SuperPipe:
         had no grant on. When the pipe already exists, WRITE on its *current*
         target is required too: you must be allowed to take it over as well as
         to point it somewhere.
+
+        A pipe with ``overwrite_columns`` is an upsert that others set off, so
+        it takes the role that may make one.
         """
         for table_name in {simple_name, self._pipe_table(pipe_name)}:
             check_write_access(
@@ -76,6 +79,7 @@ class SuperPipe:
                 organization=self.organization,
                 role_name=role_name,
                 table_name=table_name,
+                keyed=bool(overwrite_columns) and table_name == simple_name,
             )
 
         def _op():
@@ -135,12 +139,17 @@ class SuperPipe:
         return (meta or {}).get("simple_name") or "*"
 
     def set_enabled(self, pipe_name: str, enabled: bool, role_name: str) -> None:
-        """Updates the enabled status of a pipe in Redis."""
+        """Updates the enabled status of a pipe in Redis.
+
+        Turning on a pipe that upserts takes the role that may make one."""
+        stored = self.catalog.get_pipe_meta(
+            self.organization, self.super_name, self.staging_name, pipe_name) or {}
         check_write_access(
             super_name=self.super_name,
             organization=self.organization,
             role_name=role_name,
-            table_name=self._pipe_table(pipe_name),
+            table_name=stored.get("simple_name") or "*",
+            keyed=bool(enabled and stored.get("overwrite_columns")),
         )
 
         def _op():

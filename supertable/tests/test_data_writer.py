@@ -441,7 +441,7 @@ class TestWriteHappyPath:
 
         mock_check_write.assert_called_once_with(
             super_name="s1", organization="o1",
-            role_name="admin", table_name="my_tbl",
+            role_name="admin", table_name="my_tbl", keyed=True,
         )
         mock_cat.acquire_simple_lock.assert_called_once()
         mock_cat.release_simple_lock.assert_called_once()
@@ -1281,6 +1281,7 @@ class TestWriteAccessControl:
             organization="my_o",
             role_name="writer_role",
             table_name="target_tbl",
+            keyed=True,
         )
 
 

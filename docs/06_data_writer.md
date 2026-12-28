@@ -121,6 +121,8 @@ A delete or an upsert by key names the rows it removes by their row ID. A matchi
 
 Writes require the role's `WRITE` permission for the target table and pass through the read-only guard. `role_name` is a role name, not a user ID or access token. The guard and the role are decided on one read of Redis (`check_write_access`, through `RedisCatalog.rbac_access_read`): the lake's root, the state of the role store, and the role the name stands for. See [RBAC](11_rbac.md#6-enforcement-during-reads-and-writes) for when the five separate reads are made instead.
 
+A write that replaces or deletes rows (`overwrite_columns`, `delete_only=True`) takes a role that reads the whole table. It goes through every row, and its counts say whether a key is there. A role with a row filter, a column list or hidden columns on the table is refused with `PermissionError` before anything is read; it may append, and compact. Releases up to 4.0.1 made such a write.
+
 Validation rejects an empty or overlong table name, a name equal to the SuperTable name, characters outside the table-name pattern, an overwrite-column argument that is a string, missing overwrite columns, and invalid `newer_than` arguments. Redis key construction further restricts names: ordinary SimpleTable names must be lowercase, start with a letter, contain only letters/digits/underscores, and be at most 64 characters. Internal double-underscore names use the separate form documented in [Redis layout](16_redis_layout.md). The method does not enforce uniqueness or a primary-key declaration. New columns are taken; the types of columns the table already has are compared with its files, see [Column types](#column-types).
 
 Validation also rejects a frame two of whose columns differ only in the case of the letters A to Z (`ID` and `id`), with a `ValueError` that names them. A table's files are read by column name and the engine compares names without that case, so the two would be one column to a read. A column that is `__rowid__` or `__timestamp__` in another case (`__ROWID__`) is rejected the same way. Rename the column in the frame. Letters outside A to Z are compared as they are. Files of older releases can hold such pairs of names: disjoint spellings can be coalesced during a merge, and where the values are ambiguous they remain separate and mutations that name the column refuse them. See [upgrading mixed-version lakes](17_releases_of_two_ages.md#older-parquet-layouts).
@@ -212,6 +214,7 @@ The lock manager renews acquired leases with a background heartbeat. Ownership i
 | `CommitNotReplicatedError` (a `SecondaryOutputError`) | Only with `SUPERTABLE_REDIS_WAIT_REPLICAS` set. The snapshot is published, but not known to be on enough Redis replicas. Do not append the same input again; see [what Redis has to keep](05_redis_catalog.md#what-redis-has-to-keep). |
 | `DeletionInProgressError` | Check `storage_active`. If true, another worker has a live storage claim. Wait and retry the blocked operation. Otherwise a pending deletion blocks publication. Resolve the drop before submitting a new write. |
 | `PermissionError` for a linked share | The table is another lake's, narrowed by a row filter or column list. Nothing was read or written. Write to a table of this lake, or see `SUPERTABLE_LINKED_SHARE_WRITES` ([RBAC](11_rbac.md#7-boundaries-to-account-for-in-applications)). |
+| `PermissionError` for a role that reads a part of the table | The write replaces or deletes rows, and the role has a row filter or hidden columns on the table. Nothing was read or written. Append, or use a role that reads the whole table. |
 | `PermissionError` for a live replica | The replica root fenced publication. Submit the mutation to the writable source. |
 | `PermissionError` for a lake that was set read-only | The flag was set after the write had been let in. Nothing was published. |
 
@@ -261,6 +264,8 @@ receipt = writer.get_operation_receipt("superadmin", "orders", operation_id)
 ```
 
 For `compact`, prepare with `operation="compact"` and pass the ID to `compact(..., operation_id=operation_id)`. Preparation, mutation, and lookup require WRITE access. Each ID is scoped to the preparing role and table incarnation. The first attempt binds it to the typed input and options. A repeated request with the same intent returns the original result. A different request using the same ID raises `OperationReceiptError`.
+
+An upsert or a delete that was published before its role was [limited on the table](#validation-and-permissions) is still answered from its receipt, so a job that broke off between two writes can be finished. One that was not published is refused.
 
 The receipt reports `prepared`, `pending`, `fenced`, `published`, `no_op`, or `unknown`. A fenced attempt can resume with its original ID under a fresh lock. A published receipt includes the snapshot path and catalog versions. The write tuple or compaction summary is available in `result` for terminal receipts. Compaction timing for an ID-enabled request is recorded at primary publication. Schema and mirror refreshes follow separately.
 
