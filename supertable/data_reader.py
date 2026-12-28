@@ -24,7 +24,7 @@ from supertable.utils.sql_read import limited
 from supertable.plan_extender import extend_execution_plan
 from supertable.engine.plan_stats import PlanStats
 from supertable.rbac.access_control import (
-    policy_snapshot_columns, reads_every_table_whole, restrict_read_access,
+    policy_snapshot_columns, restrict_read_access, show_every_table_whole,
 )
 
 from supertable.engine.data_estimator import DataEstimator, share_markers_a_read_does_not_take
@@ -555,20 +555,21 @@ class DataReader:
         result, status, message = self._run(role_name, engine, fullscan, row_cap)
         return result, status, redact_text(message) if message is not None else None
 
-    def _failure_to_record(self, role_name: str, lakes: set, message: str) -> str:
+    @staticmethod
+    def _failure_to_record(scopes: Dict[str, Any], message: str) -> str:
         """*message*, the error of a read, as its monitoring record keeps it.
 
         The engine's text can quote a cell, and others than the reader read
-        the record.  It is kept for a role that reads every table of *lakes*
-        whole.  Of any other, and where that cannot be told, the record says
-        what kind of failure it was.  The reader itself is told *message*.
+        the record.  It is kept for a role that reads every table whole, in the
+        reader's SuperTable and in each other one the query names.  Of any
+        other the record says what kind of failure it was.  The reader itself
+        is told *message*.
+
+        *scopes* is the role as this read was let in under.  It is not asked
+        for again: a read may have failed because its lake was dropped, and
+        looking a role up in a lake without a role store makes one.
         """
-        try:
-            if all(reads_every_table_whole(lake, self.organization, role_name) for lake in lakes):
-                return message
-        except Exception as error:
-            logger.debug(f"{self._log_ctx}The role's access is not known: {redact_text(error)}")
-        return failure_sentence(message)
+        return message if show_every_table_whole(scopes) else failure_sentence(message)
 
     def _run(
         self,
@@ -633,7 +634,6 @@ class DataReader:
             parser.row_cap = int(row_cap)
         tables = parser.get_table_tuples()
         physical_tables = parser.get_physical_tables()
-        lakes = {self.super_name, *(t.super_name or self.super_name for t in physical_tables)}
 
         # Read-path policy: reads never create. Verify every referenced
         # (super, simple) exists in the Redis catalog **before** anything
@@ -663,6 +663,7 @@ class DataReader:
         # PermissionError propagates to the caller (legacy behaviour).
         policy_snapshots = {}
         policy_catalog = None
+        scopes: Dict[str, Any] = {}
 
         def columns_for_policy(lake, table):
             nonlocal policy_catalog
@@ -682,6 +683,7 @@ class DataReader:
             tables=tables,
             physical_tables=physical_tables,
             policy_columns=columns_for_policy,
+            scopes=scopes,
         )
 
         try:
@@ -929,7 +931,7 @@ class DataReader:
                         # words of the engine.
                         if error not in (getattr(closing, "_cancelled_for", None),
                                          getattr(closing, "_stopped_for", None)):
-                            ended = self._failure_to_record(role_name, lakes, ended)
+                            ended = self._failure_to_record(scopes, ended)
                     try:
                         extend_execution_plan(
                             query_plan_manager=query_plan_manager,
@@ -973,7 +975,7 @@ class DataReader:
                 plan_stats=plan_stats,
                 status=str(status.value),
                 message=message if status is Status.OK
-                else self._failure_to_record(role_name, lakes, message),
+                else self._failure_to_record(scopes, message),
                 result_shape=result_df.shape,
             )
         except Exception as e:

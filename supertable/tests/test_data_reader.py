@@ -350,6 +350,7 @@ class TestExecuteHappyPath:
             tables=["table_def_1"],
             physical_tables=mock_parser.get_physical_tables.return_value,
             policy_columns=ANY,
+            scopes={},
         )
         assert callable(mock_restrict.call_args.kwargs["policy_columns"])
 
@@ -731,7 +732,7 @@ class TestExecuteExecutorError:
         assert "DuckDB out of memory" in message
         assert df.is_empty()
 
-    @patch(f"{_MOD}.reads_every_table_whole", new=lambda *_args: True)
+    @patch(f"{_MOD}.show_every_table_whole", new=lambda _scopes: True)
     @patch(_PATCH_EXTEND_PLAN)
     @patch(_PATCH_EXECUTOR)
     @patch(_PATCH_DATA_ESTIMATOR)
@@ -1063,7 +1064,7 @@ class TestExecuteExtendPlanArgs:
         assert call_kwargs["message"] is None
         assert call_kwargs["result_shape"] == (3, 1)
 
-    @patch(f"{_MOD}.reads_every_table_whole", new=lambda *_args: True)
+    @patch(f"{_MOD}.show_every_table_whole", new=lambda _scopes: True)
     @patch(_PATCH_EXTEND_PLAN)
     @patch(_PATCH_EXECUTOR)
     @patch(_PATCH_DATA_ESTIMATOR)

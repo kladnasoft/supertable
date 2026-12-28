@@ -20,7 +20,7 @@ from supertable.data_reader import DataReader, Status, engine
 from supertable.data_writer import DataWriter
 from supertable.engine import duckdb as engine_duckdb
 from supertable.engine import executor as executor_module
-from supertable.rbac.access_control import reads_every_table_whole
+from supertable.rbac import access_control
 from supertable.rbac.role_manager import RoleManager
 from supertable.super_table import SuperTable
 from supertable.utils.diagnostic_redaction import failure_sentence
@@ -114,7 +114,6 @@ def test_the_record_of_a_limited_role_quotes_no_value(lake, recorded, tables, ho
                                           ("reader", {"*": ALL}), ("writer", {"*": ALL, "payroll": ALL})])
 def test_the_record_of_a_role_that_reads_everything_keeps_the_text(lake, recorded, kind, tables, how):
     role = kind if tables is None else lake.role(tables, kind)
-    assert reads_every_table_whole(lake.name, ORG, role)
     _told(lake, role, CONVERTS, how)
     [row] = recorded
     assert row["status"] == "error"
@@ -131,21 +130,31 @@ def test_a_query_over_two_lakes_takes_a_role_that_reads_both(lake, recorded):
     _told(lake, limited, sql, "execute")
     _told(lake, whole, sql, "execute")
     _told(lake, limited, CONVERTS, "execute")
+    # Through the lake where the role is limited, a query of the other one only.
+    _told(other, limited, f"SELECT CAST(ssn AS INTEGER) AS n FROM {lake.name}.customers", "execute")
 
-    of_two, of_two_whole, of_one = (row["message"] for row in recorded)
-    assert of_two == STATEMENT
+    of_two, of_two_whole, of_one, through_the_other = (row["message"] for row in recorded)
+    assert of_two == through_the_other == STATEMENT
     assert "S-" in of_two_whole and "S-" in of_one
 
 
 def test_what_the_role_reads_not_being_known_is_no_leave_to_keep_the_text(lake, recorded, monkeypatch):
-    monkeypatch.setattr(data_reader, "reads_every_table_whole",
-                        lambda *_args: (_ for _ in ()).throw(ConnectionError("no Redis")))
+    check = data_reader.restrict_read_access
+    monkeypatch.setattr(data_reader, "restrict_read_access", lambda scopes, **asked: check(**asked))
     assert "S-" in _told(lake, "superadmin", CONVERTS, "execute")
     assert [row["message"] for row in recorded] == [STATEMENT]
 
 
-def test_a_read_that_answers_is_recorded_as_it_was_and_asks_nothing_more(lake, recorded, monkeypatch):
-    monkeypatch.setattr(data_reader, "reads_every_table_whole", None)
+def test_a_failed_read_asks_for_its_role_once(lake, recorded, monkeypatch):
+    """The record goes by the role as the read was let in under, whatever became of it since."""
+    asked, read = [], access_control._read_scope
+    monkeypatch.setattr(access_control, "_read_scope", lambda *a, **k: (asked.append(a), read(*a, **k))[1])
+    _told(lake, lake.role({"*": ALL}), CONVERTS, "execute")
+    assert len(asked) == 1 and "S-" in recorded[0]["message"]
+
+
+def test_a_read_that_answers_is_recorded_as_it_was(lake, recorded, monkeypatch):
+    monkeypatch.setattr(data_reader, "show_every_table_whole", None)
     role = lake.role(LIMITED["this table, whole"])
     reader = DataReader(super_name=lake.name, organization=ORG, query="SELECT id FROM customers")
     assert reader.execute(role_name=role, engine=engine.DUCKDB)[1] is Status.OK
@@ -170,6 +179,44 @@ def test_a_stream_that_breaks_off_under_way_is_recorded_so_too(lake, recorded, m
     assert (of_limited["status"], of_limited["message"]) == ("error", STATEMENT)
     assert "S-1" in of_whole["message"]
     assert of_limited["result_rows"] == of_whole["result_rows"] > 0
+
+
+@pytest.mark.parametrize("tables", [None, {"*": ALL}, {"long": ALL}])
+@pytest.mark.parametrize("how", ["execute", "stream"])
+def test_a_read_that_fails_since_the_lake_was_dropped_leaves_nothing_of_the_lake(
+        lake, recorded, hermetic_fakeredis, monkeypatch, how, tables):
+    """A read does not create, a failed one neither.  The role was asked for again
+    after the failure, and a lake that is gone was given a role store anew."""
+    monkeypatch.setenv("SUPERTABLE_DUCKDB_THREADS", "1")
+    DataWriter(super_name=lake.name, organization=ORG).write(
+        "superadmin", "long", pa.table({"ssn": ["1"] * 599_999 + ["S-1"]}), [])
+    role = lake.role(tables) if tables else "superadmin"
+    reader = DataReader(super_name=lake.name, organization=ORG, query="SELECT CAST(ssn AS INTEGER) AS n FROM long")
+    assert any(hermetic_fakeredis.scan_iter(f"*{lake.name}*"))
+
+    def drop():
+        SuperTable(lake.name, ORG).delete("superadmin")
+        assert not list(hermetic_fakeredis.scan_iter(f"*{lake.name}*"))
+
+    if how == "stream":
+        with reader.stream(role_name=role, engine=engine.DUCKDB, batch_rows=10_000) as handle:
+            batches = iter(handle.batches())
+            next(batches)
+            drop()
+            with pytest.raises(Exception) as failure:
+                list(batches)
+        told = str(failure.value)
+    else:
+        run = data_reader.Executor.execute
+        monkeypatch.setattr(data_reader.Executor, "execute", lambda self, **kwargs: (drop(), run(self, **kwargs))[1])
+        _frame, status, told = reader.execute(role_name=role, engine=engine.DUCKDB)
+        assert status is Status.ERROR
+
+    assert not list(hermetic_fakeredis.scan_iter(f"*{lake.name}*"))
+    [row] = recorded
+    assert row["status"] == "error"
+    assert row["message"] == (failure_sentence(told) if tables and "*" not in tables else told)
+    assert failure_sentence(told) != told
 
 
 @pytest.mark.parametrize("failed, row", [

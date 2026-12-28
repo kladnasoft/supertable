@@ -801,14 +801,16 @@ def _read_scope(
     return role_tables, not uses_exact_policy_identifiers(role_info)
 
 
-def reads_every_table_whole(super_name: str, organization: str, role_name: str) -> bool:
-    """Whether *role_name* reads every row and column of every table of
-    *super_name*, also of the tables that are yet to come.
-
-    Raises ``PermissionError`` for a role that cannot read there at all.
+def show_every_table_whole(scopes: Dict[str, Any]) -> bool:
+    """Whether *scopes*, as :func:`restrict_read_access` fills them in, show
+    every row and column of every table, also of the tables that are yet to
+    come, in each of their SuperTables.  Without a scope it is not known, and
+    ``False``.
     """
-    scope = _read_scope(super_name, organization, role_name)
-    return scope is None or ("*" in scope[0] and not any(map(restricts_its_table, scope[0].values())))
+    return bool(scopes) and all(
+        scope is None or ("*" in scope[0] and not any(map(restricts_its_table, scope[0].values())))
+        for scope in scopes.values()
+    )
 
 
 def restrict_read_access(
@@ -818,6 +820,7 @@ def restrict_read_access(
         tables: List[TableDefinition],
         physical_tables: List[TableDefinition],
         *, policy_columns=None,
+        scopes: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, "RbacViewDef"]:
     """
     Check whether *role_name* can read the requested tables/columns.
@@ -841,6 +844,12 @@ def restrict_read_access(
     A table of another SuperTable (``other.orders`` in a query read through
     this one) is held to the role named *role_name* in THAT SuperTable, and
     refused when it has none: see the comment at the top of the body.
+
+    *scopes*, an empty dict, is filled in with what the role was found to read
+    in each of those SuperTables, for a caller that needs it once more
+    (:func:`show_every_table_whole`).  Looked up again later, the role can be
+    another one, and a lookup in a lake that was dropped since makes that lake
+    a new role store.
 
     Role table definition format::
 
@@ -867,7 +876,8 @@ def restrict_read_access(
     # read), whether the query names a table of it or not.  Each other
     # SuperTable the query names is then asked for the role of the same
     # name: the answer is the one a reader of that SuperTable would get.
-    scopes: Dict[str, Any] = {super_name: _read_scope(super_name, organization, role_name)}
+    scopes = {} if scopes is None else scopes
+    scopes[super_name] = _read_scope(super_name, organization, role_name)
     for pt in physical_tables:
         lake = pt.super_name or super_name
         if lake not in scopes:
