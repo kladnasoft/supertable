@@ -25,6 +25,7 @@ from supertable.errors import OperationReceiptError
 from supertable.rbac.access_control import check_write_access
 from supertable.rbac.role_manager import RoleManager
 from supertable.redis_catalog import RedisCatalog
+from supertable.simple_table import SimpleTable
 from supertable.super_pipe import SuperPipe
 from supertable.super_table import SuperTable
 
@@ -139,6 +140,13 @@ def test_a_role_that_reads_the_whole_table_writes_by_key_as_before(lake, looked_
 def test_the_superadmin_is_held_by_no_entry(lake, looked_up):
     lake.roles.update_role(lake.roles.get_superadmin_role_id(), {"tables": {"*": ALL, "customers": {"filters": EU}}})
     assert lake.writer.write("superadmin", "customers", _frame((2, "US", "new")), ["id"])[2:] == (1, 1)
+
+
+def test_a_limited_writer_drops_its_table_as_before(lake):
+    """Dropping a table goes by the table's grant, as making it does (docs/11_rbac.md, section 6)."""
+    role = lake.role(LIMITED["a table beside all others"])
+    SimpleTable(SuperTable(lake.name, ORG), "customers").delete(role)
+    assert RedisCatalog().get_leaf(ORG, lake.name, "customers") is None
 
 
 def test_an_entry_that_may_be_meant_for_the_table_holds_a_write_by_key(lake, looked_up):
