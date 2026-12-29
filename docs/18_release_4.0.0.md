@@ -4,6 +4,21 @@ This page compares 4.0.0 with 3.5.8. It is a major version because calls that 3.
 
 Before you upgrade, read [upgrading mixed-version lakes](17_releases_of_two_ages.md): the order of the steps, what processes of both versions do to each other, and how to go back. The changed defaults are listed in [configuration](02_configuration.md#what-to-check-when-upgrading-to-400). This page has the changes a caller or an operator can meet.
 
+## 4.0.2
+
+Three repairs of what a role with limits may read and change. A limit is a list of columns, a hidden column, a row filter, or a list of tables without `"*"`. Everything else on this page holds for 4.0.2 as well. Take 4.0.2 wherever such roles are in use. It reads and writes the same lakes as 4.0.0 and 4.0.1, and processes of the three can run side by side, but only a 4.0.2 process keeps to these limits: replace them all.
+
+**An admin is held to its entries.** Up to 4.0.1 a role of type `admin` read every row and column of every table unless one of its entries denied a table or excluded a column. A column list, a row filter or a list of tables did not hold it. It now reads what its entries say, on every way to the rows: queries, streams, jobs, OData feeds, statistics and staged files. An admin without any entry, or with one `"*"` entry that limits nothing, reads everything as before, and so does a superadmin. Entries that are stored and cannot be read cover no table. See [administrative reads](11_rbac.md#administrative-read-behavior).
+
+**A role that reads a part of a table only appends to it.** An upsert, a delete by key and a delete of every row go through all rows of the table, also those the role may not see. Their counts told whether a key was there, and the hidden rows were changed. Such a write is now refused with a `PermissionError` before anything is read. Appends and compaction stay, and so does dropping a table the role has a grant for. A pipe that upserts is created and turned on only by a role that may upsert. A retry of a write that was published before the role was limited is still answered from its receipt. See [validation and permissions](06_data_writer.md#validation-and-permissions).
+
+**The record of a failed read quotes no value.** The engine's error text can quote a cell (`Could not convert string 'S-1' to INT32`), and others than the reader see the monitoring. For a role that does not read every table of the lakes in the query whole, the record now says only what kind of failure it was. The caller of the read is told what it was told before, and a role that reads everything keeps the full text in its records. Records that are already stored keep their text.
+
+Before you upgrade:
+
+- Look through the roles of type `admin` that have table entries: they show less. Give such a role `{"*": {"columns": ["*"], "filters": ["*"]}}` where it was meant to read everything.
+- Look for jobs and pipes that upsert, replace or delete under a role with limits: they stop with a `PermissionError`. Let them run under a role that reads the whole table.
+
 ## 4.0.1
 
 Two repairs; everything else on this page holds for 4.0.1 as well. Take 4.0.1 wherever people write their own SQL: with either fault one short query stops a service for everybody. It reads and writes the same lakes as 4.0.0, and processes of the two can run side by side.
